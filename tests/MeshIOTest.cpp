@@ -457,16 +457,18 @@ const std::vector<double>& ExpectedYUpMatrix()
 // for a file from some other exporter.  Positions are written verbatim, so the
 // caller controls exactly what frame the file claims to be in.
 bool WriteMinimalGLTF(const std::string& path, const std::vector<float>& positions,
-                      const std::vector<uint32_t>& indices, const std::vector<double>& nodeMatrix)
+                      const std::vector<uint32_t>& indices, const std::vector<double>& nodeMatrix,
+                      size_t idxStride = sizeof(uint32_t))
 {
 	tinygltf::Model model;
 
 	tinygltf::Buffer buffer;
 	const size_t posBytes = positions.size() * sizeof(float);
-	const size_t idxBytes = indices.size() * sizeof(uint32_t);
-	buffer.data.resize(posBytes + idxBytes);
+	const size_t idxBytes = (indices.size() - 1) * idxStride + sizeof(uint32_t);
+	buffer.data.assign(posBytes + idxBytes, 0);
 	std::memcpy(buffer.data.data(), positions.data(), posBytes);
-	std::memcpy(buffer.data.data() + posBytes, indices.data(), idxBytes);
+	for (size_t i = 0; i < indices.size(); ++i)
+		std::memcpy(buffer.data.data() + posBytes + i * idxStride, &indices[i], sizeof(uint32_t));
 	model.buffers.push_back(std::move(buffer));
 
 	tinygltf::BufferView posView;
@@ -477,6 +479,8 @@ bool WriteMinimalGLTF(const std::string& path, const std::vector<float>& positio
 	idxView.buffer = 0;
 	idxView.byteOffset = posBytes;
 	idxView.byteLength = idxBytes;
+	if (idxStride != sizeof(uint32_t))
+		idxView.byteStride = idxStride;
 	model.bufferViews = {std::move(posView), std::move(idxView)};
 
 	// POSITION accessors are required to carry min/max, and tinygltf's writer
@@ -529,6 +533,30 @@ bool WriteMinimalGLTF(const std::string& path, const std::vector<float>& positio
 }
 
 } // anonymous namespace
+
+// An index accessor whose bufferView byteStride exceeds the element size must
+// still decode every index in full (values above 255 catch a one-byte read).
+TEST(MeshIoTest, GLTFStridedUint32Indices)
+{
+	std::vector<float> positions;
+	for (int v = 0; v < 300; ++v)
+		positions.insert(positions.end(), {static_cast<float>(v), static_cast<float>(v % 7), 0.f});
+	const std::vector<uint32_t> indices = {0, 257, 299};
+	const std::vector<double> identity = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+	for (size_t stride : {size_t(8), size_t(12)}) {
+		SCOPED_TRACE("byteStride " + std::to_string(stride));
+		const std::string path = (std::filesystem::temp_directory_path() / "halfmesh_strided_idx.gltf").string();
+		ASSERT_TRUE(WriteMinimalGLTF(path, positions, indices, identity, stride));
+		halfmesh::Mesh mesh;
+		ASSERT_TRUE(mesh.Load(path));
+		ASSERT_EQ(mesh.faces.size(), 1u);
+		std::vector<uint32_t> got;
+		for (int c = 0; c < 3; ++c)
+			got.push_back(mesh.faces[0][c]);
+		std::sort(got.begin(), got.end());
+		EXPECT_EQ(got, indices);
+	}
+}
 
 // Save -> Load must be an identity.  mesh.ply carries no UVs, so SaveGLTF takes
 // its no-split path and vertex *indices* survive too, which lets this compare

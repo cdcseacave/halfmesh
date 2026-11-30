@@ -832,21 +832,27 @@ std::vector<uint32_t> ReadIndices(const tinygltf::Model& model, const tinygltf::
 	if (!base)
 		return out;
 	out.resize(acc.count);
-	// Fast paths for the standard tightly-packed index types (value-identical to
-	// the generic switch, which round-trips through double): bulk 32-bit copy and
-	// a tight 16-bit widen.  Exact for uint16/uint32 (both integral in double).
-	if (acc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT && stride == static_cast<int>(sizeof(uint32_t))) {
-		if (acc.count > 0)
-			std::memcpy(out.data(), base, acc.count * sizeof(uint32_t));
-		return out;
-	}
-	if (acc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
+	// The three legal index types decoded straight to uint32 (exact, no double
+	// round trip); bulk copy when uint32 is tightly packed.
+	switch (acc.componentType) {
+	case TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT:
+		if (stride == static_cast<int>(sizeof(uint32_t))) {
+			if (acc.count > 0)
+				std::memcpy(out.data(), base, acc.count * sizeof(uint32_t));
+		} else {
+			for (size_t i = 0; i < acc.count; ++i)
+				out[i] = ReadUnaligned<uint32_t>(base + i * stride);
+		}
+		break;
+	case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT:
 		for (size_t i = 0; i < acc.count; ++i)
 			out[i] = ReadUnaligned<uint16_t>(base + i * stride);
-		return out;
+		break;
+	default: // UNSIGNED_BYTE (the guard above admits no other type)
+		for (size_t i = 0; i < acc.count; ++i)
+			out[i] = base[i * stride];
+		break;
 	}
-	for (size_t i = 0; i < acc.count; ++i)
-		out[i] = base[i * stride];
 	return out;
 }
 
