@@ -1624,16 +1624,31 @@ int WorstInteriorVertex(const ChartMesh& cm, const std::vector<char>& onBoundary
 	return best;
 }
 
-// Make a chart a topological disk by slitting: open a closed chart, then merge
-// every extra boundary loop into the outer loop via a shortest interior path.
-// Returns true iff it ends with exactly one boundary loop. Genus (handles) is not
-// removed here — those rare charts fall through to the flip safety net. The ≤256
-// merge guard bounds wall-time on a giant hole-riddled chart (15.3M-mesh risk).
+// Make a chart a topological disk by slitting: split its pinch vertices, open a
+// closed chart, then merge every extra boundary loop into the outer loop via a
+// shortest interior path. Returns true iff it ends with exactly one boundary loop
+// (false for a chart that falls apart at a pinch: no cut joins its pieces). Genus
+// (handles) is not removed here — those rare charts fall through to the flip
+// safety net. The ≤256 merge guard bounds wall-time on a giant hole-riddled chart
+// (15.3M-mesh risk).
 bool CutChartToDisk(ChartMesh& cm)
 {
+	std::vector<std::vector<int>> loops = AllBoundaryLoops(cm);
+	// Loops meeting at a pinch vertex are pieces of one boundary of the unpinched
+	// chart: splitting the pinch merges them seam-free, whereas a chord cut between
+	// two such pieces (even via a third loop) would sever the chart.
+	size_t loopVerts = 0;
+	std::unordered_set<int> onLoop;
+	for (const auto& L : loops) {
+		loopVerts += L.size();
+		onLoop.insert(L.begin(), L.end());
+	}
+	if (onLoop.size() != loopVerts) {
+		CutAlongEdges(cm, {});
+		loops = AllBoundaryLoops(cm);
+	}
 	std::vector<std::vector<int>> adj;
 	ChartVertexAdjacency(cm, adj);
-	std::vector<std::vector<int>> loops = AllBoundaryLoops(cm);
 	if (loops.empty()) {
 		// closed chart: slit between the two farthest vertices to open a boundary.
 		if (cm.verts.size() < 3)
@@ -1662,14 +1677,6 @@ bool CutChartToDisk(ChartMesh& cm)
 				inner = i;
 		const std::unordered_set<int> src(loops[inner].begin(), loops[inner].end());
 		const std::unordered_set<int> dst(loops[outer].begin(), loops[outer].end());
-		// If the two loops already share a pinch vertex, splitting that vertex
-		// merges them without cutting an interior chord (which could sever a lobe).
-		if (std::any_of(src.begin(), src.end(), [&](int v) { return dst.count(v) != 0; })) {
-			CutAlongEdges(cm, {});
-			ChartVertexAdjacency(cm, adj);
-			loops = AllBoundaryLoops(cm);
-			continue;
-		}
 		// block all OTHER boundary vertices so the cut path doesn't pass through a
 		// third loop (which would create a pinch).
 		std::unordered_set<int> blocked;
@@ -1679,7 +1686,7 @@ bool CutChartToDisk(ChartMesh& cm)
 					blocked.insert(v);
 		const auto cut = ShortestCutEdges(cm, src, dst, adj, blocked);
 		if (cut.empty())
-			break; // disconnected (should not happen) — bail to the safety net
+			break; // the loops lie on separate pieces — bail to the safety net
 		CutAlongEdges(cm, cut);
 		ChartVertexAdjacency(cm, adj);
 		loops = AllBoundaryLoops(cm);
@@ -2385,6 +2392,20 @@ std::vector<std::vector<int>> AllBoundaryLoopsForTest(const std::vector<Eigen::V
 	cm.verts.assign(static_cast<size_t>(numVerts), Vec3::Zero());
 	cm.faces = faces;
 	return AllBoundaryLoops(cm);
+}
+
+// Test-only seam: CutChartToDisk on a chart with these vertices and faces, which
+// are replaced by the cut chart's.
+bool CutChartToDiskForTest(std::vector<Eigen::Vector3d>& verts, std::vector<Eigen::Vector3i>& faces)
+{
+	ChartMesh cm;
+	cm.verts = verts;
+	cm.faces = faces;
+	cm.globalVid.assign(verts.size(), 0);
+	const bool disk = CutChartToDisk(cm);
+	verts = std::move(cm.verts);
+	faces = std::move(cm.faces);
+	return disk;
 }
 #endif
 
