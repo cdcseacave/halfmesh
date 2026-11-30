@@ -700,8 +700,10 @@ unsigned Mesh::FixNonManifold(float thMoveDuplicate, std::vector<VIndex>* duplic
 	vertexFaces = std::vector<VertexFaces>();
 	if (numNonManifold > 0) {
 		halfMesh.Clear();
+		// moved vertices make both the face cache and the authored normals stale
 		if (thMoveDuplicate > 0) {
 			faceNormals.clear();
+			InvalidateVertexNormals();
 		}
 	}
 	REPORT_STATUS_NOW("Fixed {} non-manifold issues ({})",

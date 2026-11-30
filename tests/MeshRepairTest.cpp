@@ -1465,7 +1465,7 @@ TEST(MeshRepairTest, RemoveSpikesDispatchAttributePolicy)
 
 // vertexNormals rides the same per-vertex lockstep as vertexColors: the bowtie
 // split copy inherits the source normal (Mesh::VertexAttributesAppendFrom), so
-// the array stays parallel to `vertices`.
+// the array stays parallel to `vertices` while nothing moves.
 TEST(MeshRepairTest, FixNonManifoldKeepsVertexNormalsInLockstep)
 {
 	Mesh m;
@@ -1480,7 +1480,7 @@ TEST(MeshRepairTest, FixNonManifoldKeepsVertexNormalsInLockstep)
 	for (int i = 0; i < 5; ++i)
 		m.vertexNormals.emplace_back(float(i), 0.f, 1.f); // vertex i tagged by x
 
-	ASSERT_GE(m.FixNonManifold(/*thMoveDuplicate=*/0.01f), 1u);
+	ASSERT_GE(m.FixNonManifold(/*thMoveDuplicate=*/0.f), 1u);
 
 	ASSERT_EQ(m.vertexNormals.size(), m.vertices.size());
 	EXPECT_TRUE(m.ValidateInvariants());
@@ -1489,6 +1489,46 @@ TEST(MeshRepairTest, FixNonManifoldKeepsVertexNormalsInLockstep)
 		EXPECT_FLOAT_EQ(m.vertexNormals[i].x(), float(i)) << "original at slot " << i;
 	for (size_t i = 5; i < m.vertexNormals.size(); ++i)
 		EXPECT_FLOAT_EQ(m.vertexNormals[i].x(), 0.f) << "split copy of v0 at slot " << i;
+}
+
+// Normals follow the vertex-moving contract: a split alone keeps both arrays
+// aligned and valid; moving the copies drops both, never leaving stale values.
+TEST(MeshRepairTest, FixNonManifoldNormalsFollowMoveContract)
+{
+	struct Arm
+	{
+		float thMove;
+		bool keep;
+	};
+	for (const Arm& arm : {Arm{0.f, true}, Arm{0.01f, false}}) {
+		SCOPED_TRACE(arm.thMove);
+		Mesh m;
+		m.vertices = {
+		    {0.f, 0.f, 0.f}, // v0: bowtie centre
+		    {1.f, 1.f, 0.f},
+		    {-1.f, 1.f, 0.f},
+		    {1.f, -1.f, 0.f},
+		    {-1.f, -1.f, 0.f},
+		};
+		m.faces = {{0, 1, 2}, {0, 3, 4}};
+		m.ComputeFaceNormals();
+		m.vertexNormals = m.ComputeVertexNormals();
+
+		ASSERT_GE(m.FixNonManifold(arm.thMove), 1u);
+
+		EXPECT_TRUE(m.ValidateInvariants());
+		if (arm.keep) {
+			ASSERT_EQ(m.faceNormals.size(), m.faces.size());
+			ASSERT_EQ(m.vertexNormals.size(), m.vertices.size());
+			const std::vector<Mesh::Normal> cached = m.faceNormals;
+			m.ComputeFaceNormals();
+			for (size_t i = 0; i < cached.size(); ++i)
+				EXPECT_TRUE(cached[i].isApprox(m.faceNormals[i])) << "face " << i;
+		} else {
+			EXPECT_TRUE(m.faceNormals.empty());
+			EXPECT_TRUE(m.vertexNormals.empty());
+		}
+	}
 }
 
 // Welding renumbers vertices but never moves them, so an authored normal stays

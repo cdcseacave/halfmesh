@@ -509,6 +509,8 @@ class Mesh
 	//      the average vector from the non manifold vertex to the barycenter
 	//      of the incident faces (0 - duplicate only)
 	//  - duplicatedVertices: return the indices of the duplicated vertices
+	// split copies inherit the source's per-vertex attributes; moving vertices
+	// (thMoveDuplicate > 0) clears faceNormals and vertexNormals
 	// return number of fixes performed
 	unsigned FixNonManifold(float thMoveDuplicate = 0.01f, std::vector<VIndex>* duplicatedVertices = NULL);
 
