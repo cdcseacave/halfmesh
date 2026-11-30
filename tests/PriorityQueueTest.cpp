@@ -252,6 +252,25 @@ TEST(QuadricTest, ComputeOptimalPointIllConditionedStaysNearEdge)
 	    << "ill-conditioned Cramer solve produced a spike at " << opt.transpose();
 }
 
+TEST(QuadricTest, ComputeOptimalPointNearSingularCreaseStaysNearEdge)
+{
+	// A crease: two orthogonal planes x=0 and z=0 pin the point onto the y axis, and a
+	// third plane tilted 1e-3 off z=0 is all that pins it along that axis. The 3x3 block
+	// has one tiny eigenvalue (condition number ~1e6), the pattern a det-vs-||A||^3 test
+	// still admits, while its Cramer solution, the 3-plane intersection (0, 10, 0), lies
+	// 100 segment-lengths away along the crease.
+	const double tilt = 1e-3;
+	const Eigen::Vector3d nTilted = Eigen::Vector3d(0.0, tilt, 1.0).normalized();
+	const halfmesh::TQuadric<double> q = halfmesh::TQuadric<double>(Eigen::Vector3d(1.0, 0.0, 0.0), Eigen::Vector3d::Zero())
+	                                     + halfmesh::TQuadric<double>(Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d::Zero())
+	                                     + halfmesh::TQuadric<double>(nTilted, Eigen::Vector3d(0.0, 0.0, 10.0 * tilt));
+	const Eigen::Vector3d p0(0.0, -0.05, 0.0);
+	const Eigen::Vector3d p1(0.0, 0.05, 0.0);
+	const Eigen::Vector3d opt = q.ComputeOptimalPoint(p0, p1);
+	EXPECT_LE((opt - 0.5 * (p0 + p1)).norm(), (p1 - p0).norm())
+	    << "near-singular crease solve slid along the crease to " << opt.transpose();
+}
+
 TEST(QuadricTest, DefaultConstructedIsZero)
 {
 	halfmesh::TQuadric<double> q;

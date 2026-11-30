@@ -12,8 +12,6 @@
 #include <halfmesh/Types.h>
 #include <halfmesh/Util/Maths.h>
 
-#include <limits>
-
 namespace halfmesh {
 
 // Store and use a quadric as half symmetric 4x4 matrix.
@@ -92,13 +90,21 @@ class TQuadric
 	Point3 ComputeOptimalPoint(const Point3& p0, const Point3& p1) const
 	{
 		const Scalar det = Determinant<0, 1, 2, 1, 4, 5, 2, 5, 7>();
-		// Scale-relative conditioning test, |det| > sqrt(eps)*||A||_F^3: for a
-		// well-formed corner |det| ~ ||A||^3, while an absolute epsilon admits
-		// nearly-coplanar plane sets whose Cramer solution lies arbitrarily far
-		// from the edge (spike vertices); those fall through to the segment
-		// parabola below, which is inherently edge-bounded.
-		const Scalar norm2 = m[0] * m[0] + m[4] * m[4] + m[7] * m[7] + 2 * (m[1] * m[1] + m[2] * m[2] + m[5] * m[5]);
-		if (det * det > std::numeric_limits<Scalar>::epsilon() * norm2 * norm2 * norm2) {
+		// Trust Cramer's rule only on a well-conditioned 3x3 block A: a near-singular one
+		// leaves the point free along a near-flat error valley (a flat patch, or a crease
+		// whose third eigenvalue is float noise), so its solution lies arbitrarily far
+		// from the edge (spike vertices); those fall through to the segment parabola
+		// below, which is inherently edge-bounded. For a PSD A, trace * e2 / det (e2 = sum
+		// of the principal 2x2 minors) is within 9x of the condition number: the trace is
+		// within 3x of the largest eigenvalue, det/e2 = 1/sum(1/lambda) of the smallest.
+		// A det-vs-||A||^3 test is no substitute: its implied cap moves by orders of
+		// magnitude between flat patches (two small eigenvalues) and creases (one).
+		// The cap asks the unit plane normals to lean ~1e-2 rad (rms) into every direction,
+		// far above the tilt noise of planes built from float vertices.
+		constexpr Scalar maxConditionNumber = 1e4;
+		const Scalar trace = m[0] + m[4] + m[7];
+		const Scalar minors = m[0] * m[4] - m[1] * m[1] + m[0] * m[7] - m[2] * m[2] + m[4] * m[7] - m[5] * m[5];
+		if (det > 0 && trace * minors < maxConditionNumber * det) {
 			// invertible (and well-conditioned)
 			return Point3(
 			    -Determinant<1, 2, 3, 4, 5, 6, 5, 7, 8>() / det,
