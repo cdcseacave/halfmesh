@@ -68,9 +68,10 @@ if(HALFMESH_BUILD_PYTHON)
 	# Note: the triplet is CACHEd, so toggling HALFMESH_BUILD_PYTHON back OFF in
 	# a reused build directory keeps building deps as x64-linux-pic (harmless —
 	# only adds -fPIC — but use a fresh build dir to return to plain x64-linux).
+	# CMAKE_HOST_SYSTEM_PROCESSOR is empty before project(); query the platform directly.
+	cmake_host_system_information(RESULT _hm_host_arch QUERY OS_PLATFORM)
 	if(NOT DEFINED VCPKG_TARGET_TRIPLET AND NOT DEFINED ENV{VCPKG_DEFAULT_TRIPLET}
-	   AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux"
-	   AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+	   AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND _hm_host_arch STREQUAL "x86_64")
 		set(_hm_pic_triplet_dir "${CMAKE_CURRENT_SOURCE_DIR}/cmake/triplets")
 		if(DEFINED VCPKG_OVERLAY_TRIPLETS)
 			list(APPEND VCPKG_OVERLAY_TRIPLETS "${_hm_pic_triplet_dir}")
@@ -83,6 +84,7 @@ if(HALFMESH_BUILD_PYTHON)
 		unset(_hm_pic_triplet_dir)
 		set(VCPKG_TARGET_TRIPLET "x64-linux-pic" CACHE STRING "")
 	endif()
+	unset(_hm_host_arch)
 endif()
 if(HALFMESH_BUILD_CROSSCHECKS)
 	list(APPEND VCPKG_MANIFEST_FEATURES "crosschecks")
