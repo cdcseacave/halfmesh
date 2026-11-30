@@ -106,8 +106,28 @@ class Mesh
 	// whole set parallel to `vertices` instead of naming one array at a time.
 	// Positions stay with the caller: the removers need the vacated slot for their
 	// own bookkeeping, and the order they do it in differs.
-	// Mirror the vertices' swap-pop: move the last entry into `idx` and shrink.
-	void VertexAttributesSwapPop(VIndex idx);
+	// Layout of faceTexcoords / faceTexblobs, keyed by face or by vertex
+	// (ToTexCoordPerVertex). A remover classifies it once, before shrinking
+	// anything, and carries it through: sizes probed mid-loop misread an array
+	// once a shrinking count happens to match the other layout. A tie at entry
+	// goes to the primary per-face layout (V == 3F for UVs; V == F for blobs,
+	// unless the UVs are per vertex, which the blobs then follow).
+	enum class TexKeying : uint8_t {
+		None,
+		Face, // per corner for the UVs, per face for the blobs
+		Vertex,
+	};
+	struct TexLayout
+	{
+		// no member initializers: `{}` value-initializes both to None, and an
+		// initializer would bar `TexLayout{}` as a default argument in this class
+		TexKeying uvs;
+		TexKeying blobs;
+	};
+	TexLayout ClassifyTexLayout() const;
+	// Mirror the vertices' swap-pop: move the last entry into `idx` and shrink
+	// (the texture arrays too, where `tex` says they are per vertex).
+	void VertexAttributesSwapPop(VIndex idx, TexLayout tex = {});
 	// Append a copy of `source`'s entries, for a vertex split.
 	void VertexAttributesAppendFrom(VIndex source);
 	// Drop the attributes that moving a vertex invalidates; call this from any
@@ -474,6 +494,8 @@ class Mesh
 
 	private:
 	bool RemoveFacesHalfEdgeImpl(std::vector<FIndex>&, std::vector<VIndex>& removedVerts, std::vector<VIndex>& splitSrcVerts);
+	// RemoveFaces with the texture layout its caller classified before shrinking
+	void RemoveFacesImpl(std::vector<FIndex>&, bool updateLists, TexLayout tex);
 
 	public:
 	// removes all faces outside the given oriented bounding-box

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <vector>
 #include <set>
 
@@ -1242,16 +1243,101 @@ TEST(MeshCoreTest, RemoveVertices_UpdatesDegenerateFaceAllCorners)
 	EXPECT_EQ(m.faces[0][2], 1u);
 }
 
-TEST(MeshCoreTest, RemoveFaces_PreservesPerVertexTexcoords)
+// RemoveFaces / RemoveVertices keep faceTexcoords and faceTexblobs aligned in the
+// layout they held at entry, even when a shrinking count passes through the other
+// layout's size mid-loop (V == 3F for UVs, V == F for blobs). Vertex v sits at
+// x == v, so every entry is tagged by the x of its vertex (per vertex) or by its
+// original face and corner x (per face).
+TEST(MeshCore, RemoversKeepTextureLayoutAligned)
 {
-	Mesh m = BuildMesh(
-	    {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}},
-	    {{0, 1, 2}, {1, 3, 2}});
-	m.faceTexcoords = {{0.f, 0.f}, {1.f, 0.f}, {0.f, 1.f}, {1.f, 1.f}}; // per-vertex (4 != 2*3)
-	std::vector<Mesh::FIndex> rmF = {0};
-	m.RemoveFaces(rmF);
-	EXPECT_EQ(m.faces.size(), 1u);
-	EXPECT_EQ(m.faceTexcoords.size(), m.vertices.size());
+	enum class K { None,
+		           Face,
+		           Vertex };
+	using Tris = std::vector<std::array<uint32_t, 3>>;
+	const Tris strip4 = {{0, 1, 2}, {1, 2, 3}, {2, 3, 4}, {3, 4, 5}};
+	const Tris six = {{0, 1, 2}, {1, 2, 3}, {2, 3, 4}, {0, 2, 4}, {0, 1, 3}, {1, 3, 4}};
+	const Tris tet = {{0, 1, 2}, {0, 2, 3}, {0, 3, 1}, {1, 3, 2}};
+	struct Case
+	{
+		const char* name;
+		uint32_t numVertices;
+		Tris tris;
+		K uvs, blobs;
+		std::vector<Mesh::FIndex> faceRemoves;
+		std::vector<Mesh::VIndex> vertexRemoves;
+	};
+	const std::vector<Case> cases = {
+	    {"per-corner UVs, per-face blobs", 6, strip4, K::Face, K::Face, {0, 2}, {}},
+	    {"per-corner UVs, no blobs", 6, strip4, K::Face, K::None, {1}, {}},
+	    {"untextured", 6, strip4, K::None, K::None, {1, 3}, {}},
+	    {"per-vertex UVs reach V == 3F", 9, strip4, K::Vertex, K::Vertex, {0, 1}, {}},
+	    {"per-vertex blobs reach V == F", 5, six, K::Vertex, K::Vertex, {0, 1}, {}},
+	    {"tie V == 3F at entry: per-corner", 9, {{0, 1, 2}, {1, 2, 3}, {2, 3, 4}}, K::Face, K::Face, {1}, {}},
+	    {"tie V == F at entry: blobs follow per-vertex UVs", 4, tet, K::Vertex, K::Vertex, {0}, {}},
+	    {"RemoveVertices, per-corner", 6, strip4, K::Face, K::Face, {}, {0}},
+	    {"RemoveVertices, per-vertex reaching V == 3F", 10, strip4, K::Vertex, K::Vertex, {}, {2}},
+	};
+	const auto x = [](const Mesh& m, Mesh::VIndex v) { return static_cast<uint32_t>(m.vertices[v].x()); };
+	const auto key = [&x](const Mesh& m, const Mesh::Face& f) { return std::array<uint32_t, 3>{x(m, f[0]), x(m, f[1]), x(m, f[2])}; };
+	// one call per row, so a failed ASSERT ends only its own row
+	const auto check = [&](const Case& c, bool updateLists) {
+		SCOPED_TRACE(::testing::Message() << c.name << (updateLists ? ", updateLists" : ""));
+		std::vector<Mesh::Vertex> verts;
+		for (uint32_t v = 0; v < c.numVertices; ++v)
+			verts.emplace_back(float(v), float(v * v % 5), 0.f);
+		Mesh m = BuildMesh(verts, c.tris);
+		std::map<std::array<uint32_t, 3>, uint32_t> origFace; // corner x's -> original face
+		for (uint32_t f = 0; f < m.faces.size(); ++f) {
+			origFace[key(m, m.faces[f])] = f;
+			for (int k = 0; k < 3 && c.uvs == K::Face; ++k)
+				m.faceTexcoords.emplace_back(float(x(m, m.faces[f][k])), float(f));
+			if (c.blobs == K::Face)
+				m.faceTexblobs.emplace_back(Mesh::TexIndex(200 + f));
+		}
+		for (uint32_t v = 0; v < m.vertices.size(); ++v) {
+			if (c.uvs == K::Vertex)
+				m.faceTexcoords.emplace_back(float(v), -1.f);
+			if (c.blobs == K::Vertex)
+				m.faceTexblobs.emplace_back(Mesh::TexIndex(100 + v));
+		}
+		if (c.vertexRemoves.empty()) {
+			if (updateLists)
+				m.ListVertexFaces();
+			std::vector<Mesh::FIndex> removes = c.faceRemoves;
+			m.RemoveFaces(removes, updateLists);
+			ASSERT_EQ(m.faces.size(), c.tris.size() - c.faceRemoves.size());
+		} else {
+			std::vector<Mesh::VIndex> removes = c.vertexRemoves;
+			m.RemoveVertices(removes, updateLists);
+			ASSERT_EQ(m.vertices.size(), c.numVertices - c.vertexRemoves.size());
+		}
+		const auto expectedSize = [&m](K keying, size_t perFace) -> size_t {
+			if (keying == K::None)
+				return 0;
+			return keying == K::Face ? perFace : m.vertices.size();
+		};
+		ASSERT_EQ(m.faceTexcoords.size(), expectedSize(c.uvs, m.faces.size() * 3));
+		ASSERT_EQ(m.faceTexblobs.size(), expectedSize(c.blobs, m.faces.size()));
+		for (uint32_t v = 0; v < m.vertices.size(); ++v) {
+			if (c.uvs == K::Vertex)
+				EXPECT_EQ(m.faceTexcoords[v], Mesh::TexCoord(float(x(m, v)), -1.f)) << "vertex " << v;
+			if (c.blobs == K::Vertex)
+				EXPECT_EQ(m.faceTexblobs[v], Mesh::TexIndex(100 + x(m, v))) << "vertex " << v;
+		}
+		for (uint32_t f = 0; f < m.faces.size(); ++f) {
+			const auto it = origFace.find(key(m, m.faces[f]));
+			ASSERT_NE(it, origFace.end()) << "face " << f;
+			for (int k = 0; k < 3 && c.uvs == K::Face; ++k)
+				EXPECT_EQ(m.faceTexcoords[f * 3 + k], Mesh::TexCoord(float(x(m, m.faces[f][k])), float(it->second))) << "face " << f;
+			if (c.blobs == K::Face)
+				EXPECT_EQ(m.faceTexblobs[f], Mesh::TexIndex(200 + it->second)) << "face " << f;
+		}
+	};
+	for (const Case& c : cases) {
+		check(c, true);
+		if (c.vertexRemoves.empty()) // without updateLists RemoveVertices leaves faces dangling
+			check(c, false);
+	}
 }
 
 TEST(MeshCoreTest, FSameVertices_WorksAfterInvalidateFacesAndDistinguishesMultisets)

@@ -127,6 +127,14 @@ is the single call any new vertex-moving pass must make;
 `VertexAttributesSwapPop()` / `VertexAttributesAppendFrom()` keep the whole
 per-vertex attribute set in lockstep so a remover names the set, not the array.
 
+`faceTexcoords` / `faceTexblobs` are keyed per face (per corner for the UVs) or,
+after `ToTexCoordPerVertex()`, per vertex; their sizes are the only tag.
+`ClassifyTexLayout()` reads it once, before a remover shrinks anything, and the
+removers carry that answer through (per-vertex arrays then swap-pop with the
+vertices): a count shrinking mid-loop can match the other layout's size. A tie
+at entry is per face (`V == 3F` for UVs; `V == F` for blobs, unless the UVs are
+per vertex, which the blobs then follow).
+
 Topology has three valid representation states: arrays-only, half-edge-only,
 or both-and-consistent. Once `halfMesh` has been built it is authoritative and
 `faces` is a derived snapshot. Native topology mutators keep `halfMesh` live,
