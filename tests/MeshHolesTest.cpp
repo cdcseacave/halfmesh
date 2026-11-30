@@ -1465,9 +1465,9 @@ TEST(MeshHolesTest, CloseHolesBoundedOnNeedleAndZeroAreaRim)
 	const Eigen::AlignedBox<float, 3> boxBefore = needle.ComputeAABBox();
 	std::vector<std::vector<Mesh::FIndex>> holesFaces;
 	const unsigned closed = needle.CloseHoles(SmallestHoleEdges(needle), &holesFaces);
-	EXPECT_EQ(closed, 1u);
+	ASSERT_EQ(closed, 1u);
 	ASSERT_EQ(holesFaces.size(), 1u);
-	EXPECT_GT(needle.vertices.size(), vertsBefore) << "Refine must add interior vertices so Fairing runs";
+	ASSERT_GT(needle.vertices.size(), vertsBefore) << "Refine must add interior vertices so Fairing runs";
 
 	const Eigen::AlignedBox<float, 3> expanded(
 	    boxBefore.min() - Mesh::Vertex::Constant(0.5f),
@@ -1482,10 +1482,10 @@ TEST(MeshHolesTest, CloseHolesBoundedOnNeedleAndZeroAreaRim)
 	}
 }
 
-TEST(MeshHolesTest, CloseHolesAndRemoveVerticesAndFillStayManifold)
+// Smoke: a 2x2-cell hole in a bumpy grid fills to a valid half-edge mesh while
+// the grid's own outline stays open.
+TEST(MeshHolesTest, CloseHolesSmallGridHoleStaysManifold)
 {
-	// Grid with a 2x2 center hole AND surrounding vertices connected across a bridge,
-	// ensuring parent interior-edge guard prevents duplicate edges and ValidateInvariants holds.
 	Mesh grid;
 	const int N = 5;
 	for (int y = 0; y < N; ++y)
@@ -1500,22 +1500,45 @@ TEST(MeshHolesTest, CloseHolesAndRemoveVerticesAndFillStayManifold)
 			grid.faces.emplace_back(v00, v11, v01);
 		}
 	grid.RemoveUnreferencedVertices();
-	EXPECT_GE(grid.CloseHoles(20), 1u);
-	EXPECT_TRUE(grid.ValidateInvariants());
+	EXPECT_EQ(grid.CloseHoles(20), 1u);
+	EXPECT_TRUE(grid.ValidateHalfMesh());
+}
 
-	// RemoveVerticesAndFill on a solid grid center keeps an outline-free manifold fill.
-	Mesh disk;
+// RemoveVerticesAndFill leaves a loop that outlines its own component open, as
+// CloseHoles does: removing the top interior of a closed two-sided sheet leaves
+// the bottom sheet, whose border spans its whole area. Filling it would just
+// re-cap the sheet with a flat copy of itself.
+TEST(MeshHolesTest, RemoveVerticesAndFillLeavesOutlineOpen)
+{
+	const int N = 5; // N x N vertices per side; the sides share the border ring
+	Mesh sheet;
 	for (int y = 0; y < N; ++y)
 		for (int x = 0; x < N; ++x)
-			disk.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.f);
-	for (int y = 0; y < N - 1; ++y)
-		for (int x = 0; x < N - 1; ++x) {
-			const int v00 = y * N + x, v10 = v00 + 1, v01 = v00 + N, v11 = v01 + 1;
-			disk.faces.emplace_back(v00, v10, v11);
-			disk.faces.emplace_back(v00, v11, v01);
+			sheet.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.f);
+	std::vector<int> top(N * N);
+	std::vector<Mesh::VIndex> topInterior;
+	for (int y = 0; y < N; ++y)
+		for (int x = 0; x < N; ++x) {
+			if (x == 0 || y == 0 || x == N - 1 || y == N - 1) {
+				top[y * N + x] = y * N + x;
+				continue;
+			}
+			top[y * N + x] = static_cast<int>(sheet.vertices.size());
+			topInterior.push_back(static_cast<Mesh::VIndex>(sheet.vertices.size()));
+			sheet.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.5f);
 		}
-	disk.RemoveVerticesAndFill({2 * N + 2});
-	EXPECT_TRUE(disk.ValidateInvariants());
+	for (int y = 0; y + 1 < N; ++y)
+		for (int x = 0; x + 1 < N; ++x) {
+			const int a = y * N + x, b = a + 1, c = a + N, d = c + 1;
+			sheet.faces.emplace_back(a, d, b); // bottom, facing -z
+			sheet.faces.emplace_back(a, c, d);
+			sheet.faces.emplace_back(top[a], top[b], top[c]); // top, facing +z; the other
+			sheet.faces.emplace_back(top[b], top[d], top[c]); // diagonal, so no face repeats
+		}
+	ASSERT_TRUE(sheet.IsWatertight());
+	EXPECT_EQ(sheet.RemoveVerticesAndFill(topInterior), 0u);
+	EXPECT_FALSE(sheet.IsWatertight());
+	EXPECT_TRUE(sheet.ValidateHalfMesh());
 }
 
 } // namespace
