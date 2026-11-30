@@ -118,10 +118,10 @@ not a cache*: nothing in the library ever recomputes it, so an empty array means
 "derive them yourself" rather than "not built yet" (`ComputeVertexNormals()`
 returns a fresh array and never writes this one). It survives every operation
 that merely renumbers vertices — duplicate/unreferenced-vertex removal,
-non-manifold repair, face removal — and is dropped outright by every operation
+non-manifold repair with `thMoveDuplicate == 0`, face removal — and is dropped outright by every operation
 that *moves* a vertex, since a normal that no longer matches its surface is
 worse than no normal at all: `Simplify`, `SmoothHCLaplacian`, `SmoothTaubin`,
-`RemeshIsotropic`, degenerate-face collapse, and hole filling (which appends
+`RemeshIsotropic`, `FixNonManifold` with `thMoveDuplicate > 0`, degenerate-face collapse, and hole filling (which appends
 interior vertices no authored normal covers). `Mesh::InvalidateVertexNormals()`
 is the single call any new vertex-moving pass must make;
 `VertexAttributesSwapPop()` / `VertexAttributesAppendFrom()` keep the whole
