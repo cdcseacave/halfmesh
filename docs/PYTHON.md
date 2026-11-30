@@ -176,8 +176,9 @@ Remove the selected vertices together with every face touching them, then close
 only the holes that removal created, by Liepa triangulation. Unlike
 `close_holes`, the patch is **not** refined, so no vertex is added and the
 vertex count always shrinks. That makes it a targeted decimation. Holes that
-were already there stay open, and so does a removed region that reaches an
-existing boundary. `filled` is the number of new holes closed.
+were already there stay open, as do a removed region that reaches an existing
+boundary and a created loop that outlines its own connected component (as in
+`close_holes`). `filled` is the number of new holes closed.
 
 `vertex_indices` is a 1-D **integer** array of indices into `vertices`;
 duplicates are harmless. Anything else raises `ValueError`:

@@ -520,9 +520,11 @@ vertices with their incident faces and spans **only the boundary loops that
 removal created**, without refining, so the vertex count is guaranteed to
 shrink and pre-existing holes are never filled. A removed region that already
 touches an existing boundary widens that boundary rather than opening a hole,
-so what it leaves behind is left open. Which loops qualify is decided on the
-connectivity before the removal — no face snapshot is read or produced, so the
-whole call is free of both a rebuild and a harvest.
+so what it leaves behind is left open. A created loop that outlines its own
+component stays open too, by the same rule as `CloseHoles` (removing a
+tetrahedron's apex leaves its base triangle, not a doubled one). Which loops
+the removal opened is decided on the connectivity before it — no face snapshot
+is read or produced, so the whole call is free of both a rebuild and a harvest.
 
 Lower-level building blocks are also public: `HalfMesh::EnumerateHoles()`,
 `HalfMesh::TriangulateHole()`, and `HalfMesh::FAddDisk()`.
