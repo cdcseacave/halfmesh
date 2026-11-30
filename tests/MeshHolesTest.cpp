@@ -1423,5 +1423,100 @@ TEST(MeshHolesTest, DropsVertexNormalsOnlyWhenFilling)
 	EXPECT_TRUE(capped.ValidateInvariants());
 }
 
+// Reproduces CloseHoles catapulting fill vertices when a hole's rim carries
+// needle and zero-area triangles (e.g. raw marching-tetrahedra extractions).
+TEST(MeshHolesTest, CloseHolesBoundedOnNeedleAndZeroAreaRim)
+{
+	Mesh needle;
+	const int W = 10, H = 10, nx = W + 1;
+	auto vid = [nx](int x, int y) { return y * nx + x; };
+	for (int y = 0; y <= H; ++y)
+		for (int x = 0; x <= W; ++x)
+			needle.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y),
+			                             0.2f * static_cast<float>(x * x));
+	for (int y = 0; y < H; ++y) {
+		for (int x = 0; x < W; ++x) {
+			const int v00 = vid(x, y), v10 = vid(x + 1, y);
+			const int v01 = vid(x, y + 1), v11 = vid(x + 1, y + 1);
+			needle.faces.emplace_back(v00, v10, v11);
+			needle.faces.emplace_back(v00, v11, v01);
+		}
+	}
+	// Carve a 3x3-vertex hole in the center so Refine inserts interior vertices
+	// and Fairing() runs.
+	auto inHole = [&](int v) {
+		const int x = v % nx, y = v / nx;
+		return x >= 4 && x <= 6 && y >= 4 && y <= 6;
+	};
+	std::vector<Mesh::FIndex> rm;
+	for (Mesh::FIndex f = 0; f < needle.faces.size(); ++f) {
+		const auto& fc = needle.faces[f];
+		if (inHole(fc[0]) || inHole(fc[1]) || inHole(fc[2]))
+			rm.push_back(f);
+	}
+	// Perturb (5, 2) (adjacent to mid-rim vertex (5, 3)) almost onto the segment
+	// (4, 2)-(5, 3) so a rim-adjacent triangle in ringFaces is an extreme needle.
+	needle.vertices[vid(5, 2)] =
+	    0.5f * (needle.vertices[vid(4, 2)] + needle.vertices[vid(5, 3)]) + Mesh::Vertex(0.f, 1e-5f, 0.f);
+	needle.RemoveFaces(rm);
+	needle.RemoveUnreferencedVertices();
+
+	const size_t vertsBefore = needle.vertices.size();
+	const Eigen::AlignedBox<float, 3> boxBefore = needle.ComputeAABBox();
+	std::vector<std::vector<Mesh::FIndex>> holesFaces;
+	const unsigned closed = needle.CloseHoles(SmallestHoleEdges(needle), &holesFaces);
+	EXPECT_EQ(closed, 1u);
+	ASSERT_EQ(holesFaces.size(), 1u);
+	EXPECT_GT(needle.vertices.size(), vertsBefore) << "Refine must add interior vertices so Fairing runs";
+
+	const Eigen::AlignedBox<float, 3> expanded(
+	    boxBefore.min() - Mesh::Vertex::Constant(0.5f),
+	    boxBefore.max() + Mesh::Vertex::Constant(0.5f));
+	for (Mesh::FIndex f : holesFaces[0]) {
+		for (int k = 0; k < 3; ++k) {
+			const Mesh::Vertex& v = needle.vertices[needle.faces[f][k]];
+			EXPECT_TRUE(v.allFinite());
+			EXPECT_TRUE(expanded.contains(v))
+			    << "fill vertex escaped mesh bounds: " << v.transpose();
+		}
+	}
+}
+
+TEST(MeshHolesTest, CloseHolesAndRemoveVerticesAndFillStayManifold)
+{
+	// Grid with a 2x2 center hole AND surrounding vertices connected across a bridge,
+	// ensuring parent interior-edge guard prevents duplicate edges and ValidateInvariants holds.
+	Mesh grid;
+	const int N = 5;
+	for (int y = 0; y < N; ++y)
+		for (int x = 0; x < N; ++x)
+			grid.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.1f * ((x + y) % 2));
+	for (int y = 0; y < N - 1; ++y)
+		for (int x = 0; x < N - 1; ++x) {
+			if (x >= 1 && x <= 2 && y >= 1 && y <= 2)
+				continue;
+			const int v00 = y * N + x, v10 = v00 + 1, v01 = v00 + N, v11 = v01 + 1;
+			grid.faces.emplace_back(v00, v10, v11);
+			grid.faces.emplace_back(v00, v11, v01);
+		}
+	grid.RemoveUnreferencedVertices();
+	EXPECT_GE(grid.CloseHoles(20), 1u);
+	EXPECT_TRUE(grid.ValidateInvariants());
+
+	// RemoveVerticesAndFill on a solid grid center keeps an outline-free manifold fill.
+	Mesh disk;
+	for (int y = 0; y < N; ++y)
+		for (int x = 0; x < N; ++x)
+			disk.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.f);
+	for (int y = 0; y < N - 1; ++y)
+		for (int x = 0; x < N - 1; ++x) {
+			const int v00 = y * N + x, v10 = v00 + 1, v01 = v00 + N, v11 = v01 + 1;
+			disk.faces.emplace_back(v00, v10, v11);
+			disk.faces.emplace_back(v00, v11, v01);
+		}
+	disk.RemoveVerticesAndFill({2 * N + 2});
+	EXPECT_TRUE(disk.ValidateInvariants());
+}
+
 } // namespace
 } // namespace halfmesh

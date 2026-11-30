@@ -43,6 +43,7 @@
 #include <halfmesh/Types.h>
 
 #include "MeshRemeshShared.h"
+#include "ParallelFor.h"
 
 #include <BS_thread_pool.hpp>
 
@@ -773,6 +774,11 @@ class HoleFilling
 				++j;
 			}
 		}
+		if (keep < nb) {
+			for (const int w : nr)
+				if (w < nb && w != keep && IsInteriorEdge(keep, w))
+					return false;
+		}
 		// Fold-over / degeneracy: only triangles incident to `remove` can change.
 		// Iterating v2t[remove] (ascending triangle index) visits exactly the same
 		// triangles in the same order as the old full-tris scan filtered by
@@ -847,8 +853,8 @@ class HoleFilling
 				const int d = OppositeCorner(t1, a, b);
 				if (c < 0 || d < 0 || c == d)
 					continue;
-				if (EdgeExists(tbl, c, d))
-					continue; // new edge already present
+				if (EdgeExists(tbl, c, d) || (c < nb && d < nb && IsInteriorEdge(c, d)))
+					continue; // new edge already present in patch or parent mesh
 				if (!FlipImprovesValence(a, b, c, d, valence))
 					continue;
 				if (!FlipGeometryOk(t0, t1, a, b, c, d))
@@ -984,7 +990,7 @@ class HoleFilling
 			const double a1 = (points[a] - points[vd]).normalized().dot((points[b] - points[vd]).normalized());
 			const double amin = std::min(a0, a1);
 			if (amin < aa) {
-				if (EdgeExists(tbl, vb, vd))
+				if (EdgeExists(tbl, vb, vd) || (vb < nb && vd < nb && IsInteriorEdge(vb, vd)))
 					continue;
 				if (!FlipGeometryOk(t0, t1, a, b, vb, vd))
 					continue;
@@ -1191,11 +1197,9 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 	}
 	std::vector<char> ok(hfs.size(), 0);
 	BS::light_thread_pool pool;
-	pool.detach_blocks(std::size_t(0), hfs.size(), [&](std::size_t b, std::size_t e) {
-		for (std::size_t j = b; j < e; ++j)
-			ok[j] = hfs[j].Fill(refine, refine);
+	detail::ParallelForPool(pool, hfs.size(), [&](std::size_t j) {
+		ok[j] = hfs[j].Fill(refine, refine);
 	});
-	pool.wait();
 
 	unsigned closed = 0;
 	for (std::size_t j = 0; j < hfs.size(); ++j) {
@@ -1587,11 +1591,12 @@ unsigned Mesh::RemoveVerticesAndFill(std::vector<VIndex> vertexRemoves)
 
 	std::vector<BoundaryLoop> loops;
 	EnumerateBoundaryLoops(halfMesh, vertices, loops);
+	const std::vector<char> outline = OutlineLoops(halfMesh, vertices, loops, std::numeric_limits<unsigned>::max());
 	std::vector<unsigned> candidates;
 	LoopSimplicity simplicity(halfMesh.VSize());
 	for (unsigned idxLoop = 0; idxLoop < loops.size(); ++idxLoop) {
 		const BoundaryLoop& loop = loops[idxLoop];
-		if (loop.verts.size() < 3 || !simplicity.IsSimple(loop.verts))
+		if (loop.verts.size() < 3 || outline[idxLoop] || !simplicity.IsSimple(loop.verts))
 			continue;
 		uint8_t seen = 0;
 		for (std::size_t i = 0; i < loop.verts.size(); ++i) {
