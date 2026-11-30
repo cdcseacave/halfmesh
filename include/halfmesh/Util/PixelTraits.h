@@ -59,14 +59,15 @@ inline Acc AccumCast(const S& s)
 }
 
 // Round-and-clamp an accumulator back to a stored pixel T. Integral channels are
-// rounded to nearest and clamped to their representable range (no wrap); floating
+// rounded to nearest and clamped to their representable range (no wrap), so +-inf
+// saturate; NaN has no value and stores 0 (casting it would be UB). Floating
 // channels pass through.
 template <typename Ch, typename V>
 inline Ch StoreChannel(V v)
 {
 	if constexpr (std::is_integral_v<Ch>) {
 		const double r = std::round(static_cast<double>(v));
-		if (!std::isfinite(r))
+		if (r != r)
 			return Ch(0);
 		return static_cast<Ch>(std::clamp(
 		    r,

@@ -376,6 +376,44 @@ TEST(RasterSampler, NonFiniteAndExtremeCoordsDoNotCrash)
 	EXPECT_DOUBLE_EQ(halfmesh::SampleImage(img, Eigen::Vector2d(nan, 1.0)), 0.0);
 	EXPECT_DOUBLE_EQ(halfmesh::SampleImage(img, Eigen::Vector2d(inf, 1.0)), 0.0);
 	EXPECT_DOUBLE_EQ(halfmesh::SampleImage(img, Eigen::Vector2d(1e30, 1.0)), 0.0);
-	EXPECT_EQ(halfmesh::detail::StoreChannel<uint8_t>(nan), 0);
-	EXPECT_EQ(halfmesh::detail::StoreChannel<uint8_t>(inf), 0);
+}
+
+// NaN has no meaningful value (0); infinities saturate like any out-of-range value.
+template <typename Ch, typename V>
+static void CheckStoreChannelTable()
+{
+	const V inf = std::numeric_limits<V>::infinity();
+	const V nan = std::numeric_limits<V>::quiet_NaN();
+	const Ch lo = std::numeric_limits<Ch>::lowest();
+	const Ch hi = std::numeric_limits<Ch>::max();
+	const struct
+	{
+		const char* name;
+		V in;
+		Ch expect;
+	} table[] = {
+	    {"nan", nan, Ch(0)},
+	    {"+inf", inf, hi},
+	    {"-inf", -inf, lo},
+	    {"below-min", V(-1e30), lo},
+	    {"above-max", V(1e30), hi},
+	    {"in-range", V(42.4), Ch(42)},
+	};
+	for (const auto& row : table) {
+		SCOPED_TRACE(row.name);
+		EXPECT_EQ(halfmesh::detail::StoreChannel<Ch>(row.in), row.expect);
+	}
+}
+
+TEST(PixelTraitsTest, StoreChannelNonFiniteSaturates)
+{
+	CheckStoreChannelTable<uint8_t, float>();
+	CheckStoreChannelTable<uint8_t, double>();
+	CheckStoreChannelTable<int8_t, float>();
+	CheckStoreChannelTable<uint16_t, float>();
+	CheckStoreChannelTable<uint16_t, double>();
+	CheckStoreChannelTable<int16_t, double>();
+	CheckStoreChannelTable<int32_t, double>();
+	// floating channels pass through untouched
+	EXPECT_TRUE(std::isinf(halfmesh::detail::StoreChannel<float>(std::numeric_limits<double>::infinity())));
 }
