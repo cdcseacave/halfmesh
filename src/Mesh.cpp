@@ -51,16 +51,36 @@ void Mesh::ReleaseOptional()
 	vertexFaces = std::vector<VertexFaces>();
 }
 
-void Mesh::VertexAttributesSwapPop(VIndex idx)
+Mesh::TexLayout Mesh::ClassifyTexLayout() const
 {
-	if (!vertexColors.empty()) {
-		vertexColors[idx] = vertexColors.back();
-		vertexColors.pop_back();
+	const size_t numFaces = faces.size(), numVertices = vertices.size();
+	TexLayout tex{};
+	if (!faceTexcoords.empty())
+		tex.uvs = faceTexcoords.size() == numFaces * 3 ? TexKeying::Face : faceTexcoords.size() == numVertices ? TexKeying::Vertex
+		                                                                                                       : TexKeying::None;
+	if (!faceTexblobs.empty()) {
+		const bool perVertex = faceTexblobs.size() == numVertices && (tex.uvs == TexKeying::Vertex || faceTexblobs.size() != numFaces);
+		tex.blobs = perVertex ? TexKeying::Vertex : faceTexblobs.size() == numFaces ? TexKeying::Face
+		                                                                            : TexKeying::None;
 	}
-	if (!vertexNormals.empty()) {
-		vertexNormals[idx] = vertexNormals.back();
-		vertexNormals.pop_back();
-	}
+	ASSERT((faceTexcoords.empty() || tex.uvs != TexKeying::None) && (faceTexblobs.empty() || tex.blobs != TexKeying::None));
+	return tex;
+}
+
+void Mesh::VertexAttributesSwapPop(VIndex idx, TexLayout tex)
+{
+	const auto swapPop = [idx](auto& values) {
+		values[idx] = values.back();
+		values.pop_back();
+	};
+	if (!vertexColors.empty())
+		swapPop(vertexColors);
+	if (!vertexNormals.empty())
+		swapPop(vertexNormals);
+	if (tex.uvs == TexKeying::Vertex)
+		swapPop(faceTexcoords);
+	if (tex.blobs == TexKeying::Vertex)
+		swapPop(faceTexblobs);
 }
 
 void Mesh::VertexAttributesAppendFrom(VIndex source)
@@ -955,6 +975,7 @@ Mesh::VIndex Mesh::RemoveUnreferencedVerticesArrays()
 {
 	if (vertexFaces.size() != vertices.size())
 		ListVertexFaces();
+	const TexLayout tex = ClassifyTexLayout();
 	VIndex numVerticesRemoved = 0;
 	RFOREACHIDX (VIndex, idxVert, vertices) {
 		if (vertexFaces[idxVert].empty()) {
@@ -970,7 +991,7 @@ Mesh::VIndex Mesh::RemoveUnreferencedVerticesArrays()
 			vertices.pop_back();
 			vertexFaces[idxVert] = std::move(vertexFaces.back());
 			vertexFaces.pop_back();
-			VertexAttributesSwapPop(idxVert);
+			VertexAttributesSwapPop(idxVert, tex);
 			++numVerticesRemoved;
 		}
 	}
@@ -1001,8 +1022,10 @@ Mesh::VIndex Mesh::RemoveUnreferencedVerticesHalfEdge()
 
 void Mesh::RemoveVertices(std::vector<VIndex>& vertexRemoves, bool updateLists)
 {
+	SyncFaces();
 	if (vertexFaces.size() != vertices.size())
 		ListVertexFaces();
+	const TexLayout tex = ClassifyTexLayout();
 	std::sort(vertexRemoves.begin(), vertexRemoves.end());
 	VIndex idxVertLast = NO_ID;
 	if (!updateLists) {
@@ -1025,7 +1048,7 @@ void Mesh::RemoveVertices(std::vector<VIndex>& vertexRemoves, bool updateLists)
 			vertexFaces.pop_back();
 			vertices[idxVert] = vertices.back();
 			vertices.pop_back();
-			VertexAttributesSwapPop(idxVert);
+			VertexAttributesSwapPop(idxVert, tex);
 			idxVertLast = idxVert;
 		}
 		if (!vertexRemoves.empty())
@@ -1053,10 +1076,10 @@ void Mesh::RemoveVertices(std::vector<VIndex>& vertexRemoves, bool updateLists)
 		vertexFaces.pop_back();
 		vertices[idxVert] = vertices.back();
 		vertices.pop_back();
-		VertexAttributesSwapPop(idxVert);
+		VertexAttributesSwapPop(idxVert, tex);
 		idxVertLast = idxVert;
 	}
-	RemoveFaces(faceRemoves);
+	RemoveFacesImpl(faceRemoves, false, tex);
 	if (!vertexRemoves.empty())
 		halfMesh.Clear();
 }
@@ -1064,9 +1087,15 @@ void Mesh::RemoveVertices(std::vector<VIndex>& vertexRemoves, bool updateLists)
 void Mesh::RemoveFaces(std::vector<FIndex>& faceRemoves, bool updateLists)
 {
 	SyncFaces();
-	const auto RemoveAt = [this](FIndex idxFace) {
+	RemoveFacesImpl(faceRemoves, updateLists, ClassifyTexLayout());
+}
+
+void Mesh::RemoveFacesImpl(std::vector<FIndex>& faceRemoves, bool updateLists, TexLayout tex)
+{
+	// per-vertex texture arrays are untouched: removing faces keeps every vertex
+	const auto RemoveAt = [this, tex](FIndex idxFace) {
 		ASSERT(idxFace < faces.size());
-		if (faceTexcoords.size() == faces.size() * 3) {
+		if (tex.uvs == TexKeying::Face) {
 			const size_t idxT = static_cast<size_t>(idxFace) * 3;
 			// swap this face's 3 per-corner UVs with the last face's, then drop
 			// the tail; must index the corner slot (idxT + i), not the face id.
@@ -1074,17 +1103,12 @@ void Mesh::RemoveFaces(std::vector<FIndex>& faceRemoves, bool updateLists)
 				faceTexcoords[idxT + i] = faceTexcoords.back();
 				faceTexcoords.pop_back();
 			}
-		} else {
-			ASSERT(faceTexcoords.empty() || faceTexcoords.size() == vertices.size());
 		}
 		// faceTexblobs is independent of faceTexcoords: a single-texture mesh
-		// has per-corner UVs but an EMPTY texblob array (empty == all blob 0), so
-		// guard it on its own or we index an empty vector.
-		if (faceTexblobs.size() == faces.size()) {
+		// has per-corner UVs but an EMPTY texblob array (empty == all blob 0).
+		if (tex.blobs == TexKeying::Face) {
 			faceTexblobs[idxFace] = faceTexblobs.back();
 			faceTexblobs.pop_back();
-		} else {
-			ASSERT(faceTexblobs.empty() || faceTexblobs.size() == vertices.size());
 		}
 		if (!faceNormals.empty()) {
 			faceNormals[idxFace] = faceNormals.back();
