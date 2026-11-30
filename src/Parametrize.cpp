@@ -1662,6 +1662,14 @@ bool CutChartToDisk(ChartMesh& cm)
 				inner = i;
 		const std::unordered_set<int> src(loops[inner].begin(), loops[inner].end());
 		const std::unordered_set<int> dst(loops[outer].begin(), loops[outer].end());
+		// If the two loops already share a pinch vertex, splitting that vertex
+		// merges them without cutting an interior chord (which could sever a lobe).
+		if (std::any_of(src.begin(), src.end(), [&](int v) { return dst.count(v) != 0; })) {
+			CutAlongEdges(cm, {});
+			ChartVertexAdjacency(cm, adj);
+			loops = AllBoundaryLoops(cm);
+			continue;
+		}
 		// block all OTHER boundary vertices so the cut path doesn't pass through a
 		// third loop (which would create a pinch).
 		std::unordered_set<int> blocked;
@@ -1871,7 +1879,9 @@ bool FlattenChart(ChartMesh& cm, const ParametrizeParams& params,
 		// loop on the opened mesh. ChartFolds' fast path runs this IDENTICAL block, so
 		// the repair verdict matches the shipped map (see ChartFolds).
 		if (params.cutToDisk && (!hasB || numLoops != 1)) {
-			if (CutChartToDisk(cm)) {
+			ChartMesh cut = cm;
+			if (CutChartToDisk(cut)) {
+				cm = std::move(cut);
 				hasB = BuildBoundaryLoop(cm, numLoops);
 				HM_FLATTEN_TALLY(gFlatCut);
 			}
@@ -2414,11 +2424,11 @@ void ParametrizeCharts(Mesh& mesh, const std::vector<unsigned>& faceChart,
 	mesh.faceTexcoords.assign(nf * 3, Mesh::TexCoord::Zero());
 	if (nf == 0 || numCharts == 0)
 		return;
-
-	// Ensure adjacency exists (used for chart vertex/face structure; the
-	// flattener itself works on the extracted local submesh).
-	if (mesh.halfMesh.Empty())
-		mesh.ListHalfEdges();
+	if (faceChart.size() != nf) {
+		REPORT_WARNING("ParametrizeCharts: faceChart size ({}) != faces ({}); leaving zero UVs",
+		               faceChart.size(), nf);
+		return;
+	}
 
 	std::vector<ChartMesh> charts = ExtractCharts(mesh, faceChart, numCharts);
 

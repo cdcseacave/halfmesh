@@ -66,6 +66,8 @@ inline Ch StoreChannel(V v)
 {
 	if constexpr (std::is_integral_v<Ch>) {
 		const double r = std::round(static_cast<double>(v));
+		if (!std::isfinite(r))
+			return Ch(0);
 		return static_cast<Ch>(std::clamp(
 		    r,
 		    static_cast<double>(std::numeric_limits<Ch>::lowest()),

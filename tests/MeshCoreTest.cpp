@@ -1225,5 +1225,71 @@ TEST(MeshCore, SubMesh_FirstReferenceOrderAttributesAndTextures)
 	EXPECT_TRUE(grid.SubMesh(std::vector<Mesh::FIndex>()).vertices.empty());
 }
 
+TEST(MeshCoreTest, RemoveVertices_UpdatesDegenerateFaceAllCorners)
+{
+	// Degenerate face references last vertex 3 twice; removing vertex 1 swap-pops
+	// vertex 3 -> 1 in every corner of the face, not only the first match.
+	Mesh m = BuildMesh(
+	    {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {0, 1, 0}},
+	    {{0, 1, 2}, {0, 3, 3}});
+	std::vector<Mesh::VIndex> rmV = {1};
+	m.RemoveVertices(rmV);
+	ASSERT_EQ(m.faces.size(), 1u);
+	for (int k = 0; k < 3; ++k)
+		EXPECT_LT(m.faces[0][k], m.vertices.size());
+	EXPECT_EQ(m.faces[0][0], 0u);
+	EXPECT_EQ(m.faces[0][1], 1u);
+	EXPECT_EQ(m.faces[0][2], 1u);
+}
+
+TEST(MeshCoreTest, RemoveFaces_PreservesPerVertexTexcoords)
+{
+	Mesh m = BuildMesh(
+	    {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}},
+	    {{0, 1, 2}, {1, 3, 2}});
+	m.faceTexcoords = {{0.f, 0.f}, {1.f, 0.f}, {0.f, 1.f}, {1.f, 1.f}}; // per-vertex (4 != 2*3)
+	std::vector<Mesh::FIndex> rmF = {0};
+	m.RemoveFaces(rmF);
+	EXPECT_EQ(m.faces.size(), 1u);
+	EXPECT_EQ(m.faceTexcoords.size(), m.vertices.size());
+}
+
+TEST(MeshCoreTest, FSameVertices_WorksAfterInvalidateFacesAndDistinguishesMultisets)
+{
+	{
+		Mesh m = BuildMesh(
+		    {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}},
+		    {{0, 0, 1}, {0, 1, 1}});
+		EXPECT_FALSE(m.FSameVertices(0, 1));
+	}
+	{
+		Mesh m = BuildMesh(
+		    {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}},
+		    {{0, 1, 2}, {2, 1, 3}});
+		m.BeginHalfEdgePipeline();
+		m.ListHalfEdges();
+		m.InvalidateFaces();
+		EXPECT_TRUE(m.FSameVertices(0, 0));
+		EXPECT_FALSE(m.FSameVertices(0, 1));
+		m.EndHalfEdgePipeline();
+	}
+}
+
+TEST(MeshCoreTest, Join_IntoEmptyMeshPreservesDeferFaceSync)
+{
+	Mesh dst;
+	dst.BeginHalfEdgePipeline();
+	Mesh src = BuildMesh({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, {{0, 1, 2}});
+	dst.Join(src);
+	EXPECT_EQ(dst.vertices.size(), 3u);
+	dst.ListHalfEdges();
+	dst.InvalidateFaces();
+	// Inside BeginHalfEdgePipeline(), SyncFacesOnPublicExit() in mutators stays deferred.
+	dst.CloseHoles(30);
+	EXPECT_TRUE(dst.faces.empty());
+	dst.EndHalfEdgePipeline();
+	EXPECT_EQ(dst.faces.size(), 1u);
+}
+
 } // namespace
 } // namespace halfmesh

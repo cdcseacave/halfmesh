@@ -23,6 +23,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -37,19 +38,21 @@ int main(int argc, char* argv[])
 
 	const std::string inPath = argv[1];
 	const std::string outPath = argv[2];
-	long resolution = 1024;
-	long padding = 2;
+	long long resolution = 1024;
+	long long padding = 2;
 	try {
 		if (argc >= 4)
-			resolution = std::stol(argv[3]);
+			resolution = std::stoll(argv[3]);
 		if (argc == 5)
-			padding = std::stol(argv[4]);
+			padding = std::stoll(argv[4]);
 	} catch (const std::exception&) {
 		std::cerr << "Error: resolution and padding must be integers\n";
 		return EXIT_FAILURE;
 	}
-	if (resolution <= 0 || padding < 0 || 2 * padding >= resolution) {
-		std::cerr << "Error: need resolution > 0 and 0 <= 2*padding < resolution, or no chart fits the page\n";
+	constexpr long long maxU = std::numeric_limits<unsigned>::max();
+	if (resolution <= 0 || resolution > maxU || padding < 0 || padding > maxU || 2 * padding >= resolution) {
+		std::cerr << "Error: need 0 < resolution <= " << maxU
+		          << " and 0 <= 2*padding < resolution, or no chart fits the page\n";
 		return EXIT_FAILURE;
 	}
 
@@ -77,8 +80,8 @@ int main(int argc, char* argv[])
 	// Default segmentation / flattening settings work well for most meshes.
 
 	halfmesh::AtlasParams aparams;
-	aparams.resolution = resolution;
-	aparams.padding = padding;
+	aparams.resolution = static_cast<unsigned>(resolution);
+	aparams.padding = static_cast<unsigned>(padding);
 	aparams.allowRotation = true;
 
 	const halfmesh::AtlasResult result =

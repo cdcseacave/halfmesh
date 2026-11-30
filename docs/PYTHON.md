@@ -301,7 +301,8 @@ with triangles.
 multiple of the base length. **They matter**: the underlying struct defaults
 both to `1.0`, which pins the field flat and makes `adapt` a no-op, so the
 binding defaults them to the usable `0.25` / `4.0` range instead. Setting
-`min_adaptive_mult=1.0` reproduces the uniform result exactly.
+`min_adaptive_mult=1.0, max_adaptive_mult=1.0` reproduces the uniform result
+exactly.
 
 ```python
 # stay within 1 mm of the input surface, at whatever density that costs
@@ -336,7 +337,8 @@ array ops above.
   container follows the extension (`.glb` binary, `.gltf` JSON) and OBJ is
   always text. Raises `RuntimeError` on failure.
 - `join(other)` — append a copy of `other`: its vertices and faces after this
-  mesh's, indices shifted, nothing welded. An attribute (colors, normals,
+  mesh's, indices shifted, nothing welded. When this mesh is empty, all of
+  `other`'s attributes are preserved; otherwise an attribute (colors, normals,
   texture) survives only when both meshes carry it; textures are concatenated
   and `other`'s blob ids shifted.
 - `n_vertices: int`, `n_faces: int` — read-only counts.
@@ -350,7 +352,7 @@ array ops above.
 Area-uniform random points on the surface (Turk, Graphics Gems 1990): each face
 gets `floor(area * density)` points plus one more with the probability of the
 fraction left, each uniform in its triangle. Deterministic for a given `seed`.
-Returns `[N,3] float32` points. Raises `ValueError` for a negative density.
+Returns `[N,3] float32` points. Raises `ValueError` for a negative or non-finite density.
 
 ### `is_watertight(vertices, faces) -> bool`
 
@@ -606,7 +608,7 @@ returns new arrays — the mesh may have been re-indexed under the hood.
 
 ## Threading and the GIL
 
-Every array op and `Mesh.load`/`Mesh.save`/`unwrap` release the GIL for the
+Every array op and `Mesh.load`/`Mesh.save`/`Mesh.join`/`unwrap` release the GIL for the
 duration of the native call (`py::gil_scoped_release`), so a single
 long-running halfmesh call does not block other Python threads. That said,
 **halfmesh already parallelizes its own heavy phases internally** — remeshing,

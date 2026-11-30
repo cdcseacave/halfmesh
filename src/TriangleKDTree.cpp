@@ -87,7 +87,13 @@ void TriangleKdTree::BuildRecurse(NodeLeaf& node, unsigned maxTriangles, unsigne
 		scratch[ci++] = (mesh.vertices[face[0]][axis] + mesh.vertices[face[1]][axis] + mesh.vertices[face[2]][axis]) / Scalar(3);
 	}
 	const std::ptrdiff_t mid = static_cast<std::ptrdiff_t>(scratch.size() / 2);
-	std::nth_element(scratch.begin(), scratch.begin() + mid, scratch.end());
+	std::nth_element(scratch.begin(), scratch.begin() + mid, scratch.end(), [](Scalar a, Scalar b) {
+		const bool na = std::isnan(a);
+		const bool nb = std::isnan(b);
+		if (na != nb)
+			return !na;
+		return !na && a < b;
+	});
 	const Scalar split = scratch[static_cast<std::size_t>(mid)];
 
 	// create children

@@ -28,6 +28,7 @@
 #include <halfmesh/AtlasPacking.h>
 
 #include "ChartFlattenCache.h" // ChartFacesFold bridge + flatten-artifact reuse
+#include "ParallelFor.h"
 
 #include <Eigen/Dense>
 
@@ -1026,8 +1027,11 @@ unsigned ConeLloydSegment(const SegmentState& s, const ParametrizeParams& params
 			seeds[r] = f;
 		}
 	}
-	const unsigned extra = static_cast<unsigned>(
-	    std::lround(static_cast<float>(numRegions) * params.seedExtraMult));
+	const unsigned extra = (std::isfinite(params.seedExtraMult) && params.seedExtraMult > 0.f)
+	                           ? static_cast<unsigned>(std::min<double>(
+	                                 std::round(static_cast<double>(numRegions) * params.seedExtraMult),
+	                                 static_cast<double>(nf)))
+	                           : 0u;
 	AddFarthestSeeds(s, seeds, extra);
 
 	ConeMoments m;
@@ -1063,7 +1067,7 @@ unsigned ConeLloydSegment(const SegmentState& s, const ParametrizeParams& params
 		for (unsigned c = 0; c < k; ++c)
 			if (m.error(c) > F_max && worstf[c] != NONE)
 				add.push_back(worstf[c]);
-				// cap-blocked / unreached faces must be re-seeded (they cover real geometry).
+		// cap-blocked / unreached faces must be re-seeded (they cover real geometry).
 #ifdef HM_ATLAS_DEBUG
 		unsigned blocked = 0;
 #endif
@@ -1307,14 +1311,11 @@ unsigned RepairDevelopableFlips(SegmentState& s, const ParametrizeParams& params
 		// is on, so an off caller pays zero cost (empty vector, nullptr passed
 		// below). Disjoint slot per frontier index — same write discipline as folds/slots.
 		std::vector<detail::FoldDiagnosis> diags(params.repairCarveRings > 0 ? fn : std::size_t{0});
-		pool.detach_blocks(std::size_t{0}, fn, [&](std::size_t begin, std::size_t end) {
-			for (std::size_t i = begin; i < end; ++i) {
-				const unsigned c = frontier[i];
-				if (fl[c].size() > 2 && detail::ChartFacesFold(mesh, fl[c], params, cache != nullptr ? &slots[i] : nullptr, params.repairCarveRings > 0 ? &diags[i] : nullptr))
-					folds[i] = 1; // ≤2 faces cannot fold → skip the flatten
-			}
+		detail::ParallelForPool(pool, fn, [&](std::size_t i) {
+			const unsigned c = frontier[i];
+			if (fl[c].size() > 2 && detail::ChartFacesFold(mesh, fl[c], params, cache != nullptr ? &slots[i] : nullptr, params.repairCarveRings > 0 ? &diags[i] : nullptr))
+				folds[i] = 1; // ≤2 faces cannot fold → skip the flatten
 		});
-		pool.wait();
 		// Serial harvest in fixed frontier order: bisect every folder, split each half
 		// into topo-connected components, re-queue the pieces for the next wave.
 		// Accepted charts (their face set is now FINAL — they never re-enter a
@@ -1564,8 +1565,11 @@ std::vector<Mesh::FIndex> ComputeSegmentationSeeds(Mesh& mesh, const Parametrize
 			seeds[r] = f;
 		}
 	}
-	const unsigned extra = static_cast<unsigned>(
-	    std::lround(static_cast<float>(numRegions) * params.seedExtraMult));
+	const unsigned extra = (std::isfinite(params.seedExtraMult) && params.seedExtraMult > 0.f)
+	                           ? static_cast<unsigned>(std::min<double>(
+	                                 std::round(static_cast<double>(numRegions) * params.seedExtraMult),
+	                                 static_cast<double>(s.numFaces)))
+	                           : 0u;
 	AddFarthestSeeds(s, seeds, extra);
 	return seeds;
 }

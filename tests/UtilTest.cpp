@@ -17,6 +17,9 @@
 #include <halfmesh/Util/Log.h>
 #include <halfmesh/Util/Loop.h>
 #include <halfmesh/Util/Maths.h>
+#include <halfmesh/Util/PixelTraits.h>
+#include <halfmesh/Util/Raster.h>
+#include <halfmesh/Util/Sampler.h>
 
 #include <cmath>
 #include <limits>
@@ -356,4 +359,23 @@ TEST(Log, StatusLogRedirectAndSilence)
 
 	halfmesh::SetStatusLog(&std::cout); // restore the default for other tests
 	EXPECT_EQ(halfmesh::GetStatusLog(), &std::cout);
+}
+
+TEST(RasterSampler, NonFiniteAndExtremeCoordsDoNotCrash)
+{
+	const float inf = std::numeric_limits<float>::infinity();
+	const float nan = std::numeric_limits<float>::quiet_NaN();
+	int hits = 0;
+	halfmesh::RasterizeTriangleBary<float>(
+	    {nan, 0.f}, {1.f, 0.f}, {0.f, 1.f}, 8, 8, [&](int, int, const Eigen::Vector3f&) { ++hits; });
+	halfmesh::RasterizeTriangleBary<float>(
+	    {0.f, 0.f}, {1e30f, 0.f}, {0.f, 1e30f}, 8, 8, [&](int, int, const Eigen::Vector3f&) { ++hits; });
+	EXPECT_GE(hits, 0);
+
+	cv::Mat_<uint8_t> img(4, 4, uint8_t(128));
+	EXPECT_DOUBLE_EQ(halfmesh::SampleImage(img, Eigen::Vector2d(nan, 1.0)), 0.0);
+	EXPECT_DOUBLE_EQ(halfmesh::SampleImage(img, Eigen::Vector2d(inf, 1.0)), 0.0);
+	EXPECT_DOUBLE_EQ(halfmesh::SampleImage(img, Eigen::Vector2d(1e30, 1.0)), 0.0);
+	EXPECT_EQ(halfmesh::detail::StoreChannel<uint8_t>(nan), 0);
+	EXPECT_EQ(halfmesh::detail::StoreChannel<uint8_t>(inf), 0);
 }

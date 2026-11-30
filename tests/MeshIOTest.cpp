@@ -639,9 +639,15 @@ TEST(MeshIoTest, GLTFExportDeclaresYUpOnTheRootNode)
 TEST(MeshIoTest, GLTFForeignYUpFileLoadsIntoZUpFrame)
 {
 	const std::vector<float> positions{
-	    0.f, 0.f, 0.f, // -> yup (1,2,3) -> zup (1,-3,2)
-	    1.f, 0.f, 0.f, // -> yup (3,2,3) -> zup (3,-3,2)
-	    0.f, 1.f, 0.f, // -> yup (1,4,3) -> zup (1,-3,4)
+	    0.f,
+	    0.f,
+	    0.f, // -> yup (1,2,3) -> zup (1,-3,2)
+	    1.f,
+	    0.f,
+	    0.f, // -> yup (3,2,3) -> zup (3,-3,2)
+	    0.f,
+	    1.f,
+	    0.f, // -> yup (1,4,3) -> zup (1,-3,4)
 	};
 	const std::vector<uint32_t> indices{0, 1, 2};
 	const std::vector<double> nodeMatrix{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 1, 2, 3, 1};
@@ -684,7 +690,9 @@ TEST(MeshIoTest, GLTFUVOnlyRoundTrip)
 	};
 	mesh.faces = {halfmesh::Mesh::Face(0, 1, 2), halfmesh::Mesh::Face(0, 2, 3)};
 	mesh.faceTexcoords = {
-	    {0.f, 0.f}, {1.f, 0.f}, {1.f, 1.f}, // face 0
+	    {0.f, 0.f},
+	    {1.f, 0.f},
+	    {1.f, 1.f}, // face 0
 	    {0.f, 0.f},
 	    {1.f, 1.f},
 	    {0.f, 1.f}, // face 1
@@ -1773,5 +1781,126 @@ TEST(MeshIoObj, BlocksAndChunksJoinSeamlessly)
 		}
 	}
 	EXPECT_TRUE(exact);
+	std::filesystem::remove_all(dir);
+}
+
+TEST(MeshIoEdgeCases, ObjMinInt64PlyTruncatedPerVertexUVAndGltfEdgeCases)
+{
+	const std::filesystem::path dir = ObjTestDir("halfmesh_io_edgecases");
+
+	// OBJ INT64_MIN index must fail cleanly without signed-negation UB.
+	WriteText(dir / "min_int64.obj",
+	          "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -9223372036854775808 2 3\n");
+	{
+		halfmesh::Mesh m;
+		EXPECT_FALSE(m.LoadOBJ((dir / "min_int64.obj").string()));
+	}
+
+	// Truncated binary PLY must fail and leave the mesh cleared.
+	{
+		std::ofstream ply(dir / "truncated.ply", std::ios::binary);
+		const char hdr[] =
+		    "ply\nformat binary_little_endian 1.0\n"
+		    "element vertex 4\nproperty float x\nproperty float y\nproperty float z\n"
+		    "element face 1\nproperty list uchar int vertex_indices\nend_header\n";
+		ply.write(hdr, sizeof(hdr) - 1);
+		const float partial[3] = {0.f, 0.f, 0.f};
+		ply.write(reinterpret_cast<const char*>(partial), sizeof(partial));
+		ply.close();
+		halfmesh::Mesh m;
+		EXPECT_FALSE(m.LoadPLY((dir / "truncated.ply").string()));
+		EXPECT_TRUE(m.vertices.empty());
+	}
+
+	// SavePLY and SaveGLTF must support per-vertex UVs (size == vertices.size()).
+	{
+		halfmesh::Mesh m;
+		m.vertices = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+		m.faces = {{0, 1, 2}, {0, 2, 3}};
+		m.faceTexcoords = {{0.f, 0.f}, {1.f, 0.f}, {1.f, 1.f}, {0.f, 1.f}};
+		EXPECT_TRUE(m.SavePLY((dir / "per_vert_uv.ply").string()));
+		EXPECT_TRUE(m.SaveGLTF((dir / "per_vert_uv.gltf").string(), /*binary=*/false));
+		halfmesh::Mesh loadedGltf;
+		ASSERT_TRUE(loadedGltf.LoadGLTF((dir / "per_vert_uv.gltf").string()));
+		EXPECT_EQ(loadedGltf.faces.size(), 2u);
+	}
+
+	// glTF: cyclic node hierarchy fails cleanly; OOB accessor fails; det < 0 flips winding.
+	WriteText(dir / "cycle.gltf",
+	          R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"children":[0]}]})");
+	{
+		halfmesh::Mesh m;
+		EXPECT_FALSE(m.LoadGLTF((dir / "cycle.gltf").string()));
+	}
+
+	WriteText(dir / "oob.gltf",
+	          R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":12,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAA"}],)"
+	          R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12}],"accessors":[{"bufferView":0,"byteOffset":100,"componentType":5126,"count":3,"type":"VEC3"}],)"
+	          R"("meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scene":0,"scenes":[{"nodes":[0]}]})");
+	{
+		halfmesh::Mesh m;
+		EXPECT_FALSE(m.LoadGLTF((dir / "oob.gltf").string()));
+	}
+
+	// 3 vertices (36 bytes: (0,0,0),(1,0,0),(0,1,0)) + 3 uint16 indices (6 bytes) -> 42 bytes base64
+	// Use tinygltf::Model directly via GltfImageCodec or simple raw ASCII-free tinygltf save:
+	{
+		tinygltf::Model gm;
+		gm.asset.version = "2.0";
+		tinygltf::Buffer buf;
+		const float pos[9] = {0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f, 0.f};
+		const uint16_t idx[3] = {0, 1, 2};
+		buf.data.resize(sizeof(pos) + sizeof(idx));
+		std::memcpy(buf.data.data(), pos, sizeof(pos));
+		std::memcpy(buf.data.data() + sizeof(pos), idx, sizeof(idx));
+		gm.buffers.push_back(std::move(buf));
+
+		tinygltf::BufferView bvPos, bvIdx;
+		bvPos.buffer = 0;
+		bvPos.byteOffset = 0;
+		bvPos.byteLength = sizeof(pos);
+		bvIdx.buffer = 0;
+		bvIdx.byteOffset = sizeof(pos);
+		bvIdx.byteLength = sizeof(idx);
+		gm.bufferViews = {bvPos, bvIdx};
+
+		tinygltf::Accessor acPos, acIdx;
+		acPos.bufferView = 0;
+		acPos.componentType = TINYGLTF_COMPONENT_TYPE_FLOAT;
+		acPos.count = 3;
+		acPos.type = TINYGLTF_TYPE_VEC3;
+		acIdx.bufferView = 1;
+		acIdx.componentType = TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT;
+		acIdx.count = 3;
+		acIdx.type = TINYGLTF_TYPE_SCALAR;
+		gm.accessors = {acPos, acIdx};
+
+		tinygltf::Primitive prim;
+		prim.attributes["POSITION"] = 0;
+		prim.indices = 1;
+		tinygltf::Mesh mesh;
+		mesh.primitives.push_back(prim);
+		gm.meshes.push_back(mesh);
+
+		tinygltf::Node node;
+		node.mesh = 0;
+		node.scale = {-1.0, 1.0, 1.0};
+		gm.nodes.push_back(node);
+		tinygltf::Scene scene;
+		scene.nodes = {0};
+		gm.scenes.push_back(scene);
+		gm.defaultScene = 0;
+
+		tinygltf::TinyGLTF writer;
+		ASSERT_TRUE(writer.WriteGltfSceneToFile(&gm, (dir / "mirrored.gltf").string(), true, true, true, false));
+
+		halfmesh::Mesh loaded;
+		ASSERT_TRUE(loaded.LoadGLTF((dir / "mirrored.gltf").string()));
+		ASSERT_EQ(loaded.faces.size(), 1u);
+		// Winding must flip so the mirrored triangle normal keeps positive Z (0,0,1).
+		const halfmesh::Mesh::Normal n = loaded.ComputeFaceNormal(loaded.faces[0]);
+		EXPECT_GT(n.z(), 0.f);
+	}
+
 	std::filesystem::remove_all(dir);
 }

@@ -81,6 +81,8 @@ struct OBB
 	// compute the minimum AABB that contains this OBB
 	AABB3 GetAABB() const
 	{
+		if (IsEmpty())
+			return AABB3();
 		const std::array<Vector3, numCorners> corners = GetCorners();
 		AABB3 aabb;
 		for (const Vector3& corner : corners) {

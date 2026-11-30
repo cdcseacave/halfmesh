@@ -379,3 +379,13 @@ TEST(TriangleKdTreeTest, BoundedQueriesRespectMaxDist)
 	const auto rayTootight = tree.IntersectedPoint(ray, rayUnbounded.dist * 0.5f);
 	EXPECT_FALSE(rayTootight.IsValid());
 }
+
+TEST(TriangleKdTreeTest, NaNVertexCoordsBuildWithoutUB)
+{
+	halfmesh::Mesh mesh = BuildGridMesh(6);
+	mesh.vertices[0].x() = std::numeric_limits<float>::quiet_NaN();
+	mesh.vertices[mesh.vertices.size() / 2].z() = std::numeric_limits<float>::quiet_NaN();
+	const halfmesh::TriangleKdTree tree(mesh);
+	const auto nn = tree.NearestPoint(halfmesh::Mesh::Vertex(3.f, 1.f, 3.f));
+	EXPECT_TRUE(nn.IsValid());
+}

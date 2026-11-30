@@ -80,10 +80,17 @@ int main(int argc, char* argv[])
 	const auto vertsBefore = static_cast<unsigned>(mesh.vertices.size());
 	const auto facesBefore = static_cast<unsigned>(mesh.faces.size());
 	const auto aabbBefore = mesh.ComputeAABBox();
-	const double diagBefore = aabbBefore.diagonal().norm();
+	const double diagBefore = aabbBefore.isEmpty() ? 0.0 : aabbBefore.diagonal().norm();
 	const halfmesh::Mesh::Vertex centroidBefore = Centroid(mesh.vertices);
 	const double radiusBefore = MeanRadius(mesh.vertices, centroidBefore);
 	std::cout << "Loaded:   " << vertsBefore << " vertices, " << facesBefore << " faces\n";
+
+	// Weld coincident vertices and drop degenerate/orphaned geometry first.
+	// Unwelded input (glTF always, some PLYs) leaves every edge a boundary, so
+	// smoothing treats every triangle as an isolated island and tears the surface.
+	mesh.RemoveDuplicateVertices(0);
+	mesh.RemoveDegenerateFaces(0.f);
+	mesh.RemoveUnreferencedVertices();
 
 	// both methods go through the unified Smooth() convenience entry point
 	if (algo == "taubin")
@@ -98,7 +105,7 @@ int main(int argc, char* argv[])
 	const auto vertsAfter = static_cast<unsigned>(mesh.vertices.size());
 	const auto facesAfter = static_cast<unsigned>(mesh.faces.size());
 	const auto aabbAfter = mesh.ComputeAABBox();
-	const double diagAfter = aabbAfter.diagonal().norm();
+	const double diagAfter = aabbAfter.isEmpty() ? 0.0 : aabbAfter.diagonal().norm();
 	// centroid is recomputed post-smoothing: HC Laplacian can repair (weld/remove) the
 	// input, so the vertex set — and therefore its centroid — may differ from before.
 	const halfmesh::Mesh::Vertex centroidAfter = Centroid(mesh.vertices);

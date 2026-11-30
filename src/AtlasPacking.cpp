@@ -192,11 +192,13 @@ inline int64_t PaddedExtent(int extent, unsigned padding)
 	return static_cast<int64_t>(extent) + 2 * static_cast<int64_t>(padding);
 }
 
-// Round up to next power-of-two >= v.
+// Round up to next power-of-two >= v (clamped at 2^31 to avoid wrapping unsigned to 0).
 inline unsigned NextPow2(unsigned v)
 {
 	if (v == 0)
 		return 1;
+	if (v > (1u << 31))
+		return 1u << 31;
 	--v;
 	v |= v >> 1;
 	v |= v >> 2;
@@ -204,6 +206,16 @@ inline unsigned NextPow2(unsigned v)
 	v |= v >> 8;
 	v |= v >> 16;
 	return v + 1;
+}
+
+// Signed-int power-of-two helper capped at 2^30 (largest positive 32-bit int power of two).
+inline int NextPow2Int(int v)
+{
+	if (v <= 1)
+		return 1;
+	if (v >= (1 << 30))
+		return 1 << 30;
+	return static_cast<int>(NextPow2(static_cast<unsigned>(v)));
 }
 
 inline double Cross2(const Eigen::Vector2d& o, const Eigen::Vector2d& a, const Eigen::Vector2d& b)
@@ -543,7 +555,7 @@ void ChartFootprints(BS::light_thread_pool& pool, const Mesh& mesh, const std::v
 		const float w = cr.degenerate ? cr.w : cr.w * scale, h = cr.degenerate ? cr.h : cr.h * scale;
 		const int g = static_cast<int>(std::ceil(ChartPad(params, w, h, chartFaces[c], pad)));
 		gutters[c] = g;
-		cv::Mat mask(static_cast<int>(std::ceil(h)) + 2 * g, static_cast<int>(std::ceil(w)) + 2 * g, CV_8UC1, cv::Scalar(0));
+		cv::Mat mask(static_cast<int>(std::ceil(h)) + 1 + 2 * g, static_cast<int>(std::ceil(w)) + 1 + 2 * g, CV_8UC1, cv::Scalar(0));
 		if (cr.degenerate) {
 			mask.setTo(255);
 			masks[c] = mask;
@@ -628,8 +640,8 @@ RectPackResult PackRectangles(const std::vector<cv::Rect>& rects,
 		}
 		const auto NormalizePageSize = [&](int& width, int& height) {
 			if (params.powerOfTwo) {
-				width = static_cast<int>(NextPow2(static_cast<unsigned>(width)));
-				height = static_cast<int>(NextPow2(static_cast<unsigned>(height)));
+				width = NextPow2Int(width);
+				height = NextPow2Int(height);
 			}
 			if (params.square)
 				width = height = std::max(width, height);
@@ -641,10 +653,10 @@ RectPackResult PackRectangles(const std::vector<cv::Rect>& rects,
 		NormalizePageSize(pageW, pageH);
 		const int64_t maxPageW = params.maxPageSize.width > 0
 		                             ? params.maxPageSize.width
-		                             : std::numeric_limits<int>::max();
+		                             : (params.powerOfTwo ? (1 << 30) : std::numeric_limits<int>::max());
 		const int64_t maxPageH = params.maxPageSize.height > 0
 		                             ? params.maxPageSize.height
-		                             : std::numeric_limits<int>::max();
+		                             : (params.powerOfTwo ? (1 << 30) : std::numeric_limits<int>::max());
 		const bool impossible = std::any_of(rects.begin(), rects.end(), [&](const cv::Rect& rect) {
 			if (rect.width <= 0 || rect.height <= 0)
 				return false;
@@ -673,11 +685,11 @@ RectPackResult PackRectangles(const std::vector<cv::Rect>& rects,
 	}
 
 	// Fixed-size core, also used by every GrowSinglePage probe above.
-	unsigned pageW = static_cast<unsigned>(std::max(params.pageSize.width, 1));
-	unsigned pageH = static_cast<unsigned>(std::max(params.pageSize.height, 1));
+	int pageW = std::max(params.pageSize.width, 1);
+	int pageH = std::max(params.pageSize.height, 1);
 	if (params.powerOfTwo) {
-		pageW = NextPow2(pageW);
-		pageH = NextPow2(pageH);
+		pageW = NextPow2Int(pageW);
+		pageH = NextPow2Int(pageH);
 	}
 	if (params.square)
 		pageW = pageH = std::max(pageW, pageH);
@@ -732,12 +744,14 @@ int EstimateSquareTextureSize(const std::vector<cv::Rect>& rects,
 		area += static_cast<uint64_t>(rect.width) * rect.height;
 		maxSide = std::max(maxSide, std::max(rect.width, rect.height));
 	}
-	const int side = std::max(
-	    static_cast<int>(std::ceil(std::sqrt(static_cast<double>(area) / targetOccupancy))),
+	const int64_t side = std::max<int64_t>(
+	    static_cast<int64_t>(std::ceil(std::sqrt(static_cast<double>(area) / targetOccupancy))),
 	    maxSide);
-	if (multiple > 0)
-		return ((side + multiple - 1) / multiple) * multiple;
-	return static_cast<int>(NextPow2(static_cast<unsigned>(side)));
+	if (multiple > 0) {
+		const int64_t rounded = ((side + multiple - 1) / multiple) * multiple;
+		return static_cast<int>(std::min<int64_t>(rounded, std::numeric_limits<int>::max()));
+	}
+	return side > (1 << 30) ? (1 << 30) : NextPow2Int(static_cast<int>(side));
 }
 
 // ---------------------------------------------------------------------------
@@ -902,7 +916,10 @@ AtlasResult PackAtlas(Mesh& mesh,
 	//      several pages, then scale UVs + chart rects by the solved k.
 	// ------------------------------------------------------------------
 	if (params.fitToResolution && numCharts > 0) {
-		const double R = static_cast<double>(params.resolution);
+		const unsigned targetRes = (params.powerOfTwo && params.resolution > 0)
+		                               ? NextPow2(params.resolution)
+		                               : params.resolution;
+		const double R = static_cast<double>(targetRes);
 		const double targetFill = 0.82; // leave slack for packing gaps → ~1 page
 
 		// Solve Σ (k·w + 2·pad_c)(k·h + 2·pad_c) = targetFill·R² for k, pricing each
@@ -1008,14 +1025,14 @@ AtlasResult PackAtlas(Mesh& mesh,
 					// the footprints at this scale, in one page of the resolution
 					uint64_t area = 0;
 					ChartFootprints(pool, mesh, chartFaceList, crects, kk, params, pad, chartFaces, masks, gutters);
-					const bool fit = detail::FootprintsFitOnePage(masks, ChartFootprintParams(static_cast<int>(params.resolution), params.allowRotation), area);
+					const bool fit = detail::FootprintsFitOnePage(masks, ChartFootprintParams(static_cast<int>(targetRes), params.allowRotation), area);
 					probeArea = static_cast<float>(area);
 					return fit;
 				}
 				PackRects(trial, numCharts, params, pad, chartFaces, probe, probePages, probePw, probePh, probeArea);
 				// Page COUNT is not enough: PackRects grows a page to swallow an
 				// oversized rect, so the dimensions have to be checked too.
-				return probePages <= 1 && probePw <= params.resolution && probePh <= params.resolution;
+				return probePages <= 1 && probePw <= targetRes && probePh <= targetRes;
 			};
 			double kFit = 0.0, kOver = 0.0; // kFit packs, kOver does not
 			if (fits(kf)) {

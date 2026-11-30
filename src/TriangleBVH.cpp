@@ -197,7 +197,11 @@ void TriangleBVH::Subdivide(uint32_t nodeIdx, uint32_t first, uint32_t count,
 		std::nth_element(begin, begin + half, end, [&](uint32_t a, uint32_t b) {
 			const Scalar ca = centroids[a][axis];
 			const Scalar cb = centroids[b][axis];
-			if (ca != cb)
+			const bool na = std::isnan(ca);
+			const bool nb = std::isnan(cb);
+			if (na != nb)
+				return !na; // NaNs sort last so the comparator stays a strict weak order
+			if (!na && ca != cb)
 				return ca < cb;
 			return a < b; // deterministic tie handling
 		});
@@ -226,7 +230,10 @@ void TriangleBVH::Subdivide(uint32_t nodeIdx, uint32_t first, uint32_t count,
 			bn.count = 0;
 		}
 		auto binOf = [&](uint32_t p) -> int {
-			int b = static_cast<int>((centroids[p][axis] - cmin) * scale);
+			const Scalar v = (centroids[p][axis] - cmin) * scale;
+			if (!std::isfinite(v))
+				return 0;
+			int b = static_cast<int>(v);
 			if (b < 0)
 				b = 0;
 			else if (b >= SAH_BINS)

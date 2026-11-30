@@ -2445,5 +2445,73 @@ TEST(FootprintPacking, LeftOverOnlyWhenThePageHasNoPlace)
 	EXPECT_EQ(CountFootprintOverlaps(square, result, placements), 0u);
 }
 
+TEST(PackAtlas, FitToResolutionPowerOfTwoAndRotatedFootprintPadding)
+{
+	// Two unit-square charts normalized + packed with fitToResolution + powerOfTwo
+	// at a non-POT resolution (250 -> NextPow2 == 256) must fit within 256x256.
+	Mesh two;
+	two.vertices = {
+	    {0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {5, 0, 0}, {6, 0, 0}, {6, 1, 0}, {5, 1, 0}};
+	two.faces = {{0, 1, 2}, {0, 2, 3}, {4, 5, 6}, {4, 6, 7}};
+	std::vector<unsigned> faceChart{0, 0, 1, 1};
+	ParametrizeParams pparams;
+	ParametrizeCharts(two, faceChart, 2, pparams);
+
+	AtlasParams aparams;
+	aparams.resolution = 250;
+	aparams.fitToResolution = true;
+	aparams.powerOfTwo = true;
+	aparams.packFootprints = false;
+	Mesh pot = two;
+	NormalizeChartDensity(pot, faceChart, 2, aparams);
+	const AtlasResult res = PackAtlas(pot, faceChart, 2, aparams);
+	EXPECT_EQ(res.numPages, 1u);
+	EXPECT_LE(res.width, 256u);
+	EXPECT_LE(res.height, 256u);
+	EXPECT_EQ(res.width & (res.width - 1), 0u);
+	EXPECT_EQ(res.height & (res.height - 1), 0u);
+
+	// Rotated right-triangle charts packed via footprints with padding 0 and 1 stay in [0,1].
+	Mesh slant;
+	slant.vertices = {
+	    {0, 0, 0}, {2, 1, 0}, {0.1f, 0.3f, 0}, {5, 0, 0}, {7, 1, 0}, {5.1f, 0.3f, 0}};
+	slant.faces = {{0, 1, 2}, {3, 4, 5}};
+	std::vector<unsigned> slantCharts{0, 1};
+	for (unsigned pad : {0u, 1u}) {
+		Mesh copy = slant;
+		ParametrizeCharts(copy, slantCharts, 2, pparams);
+		AtlasParams ap;
+		ap.resolution = 64;
+		ap.padding = pad;
+		ap.allowRotation = true;
+		ap.orientCharts = true;
+		ap.packFootprints = true;
+		NormalizeChartDensity(copy, slantCharts, 2, ap);
+		const AtlasResult ar = PackAtlas(copy, slantCharts, 2, ap);
+		EXPECT_GE(ar.numPages, 1u);
+		for (const auto& uv : copy.faceTexcoords) {
+			EXPECT_TRUE(uv.allFinite());
+			EXPECT_GE(uv.x(), -1e-5f);
+			EXPECT_LE(uv.x(), 1.f + 1e-5f);
+			EXPECT_GE(uv.y(), -1e-5f);
+			EXPECT_LE(uv.y(), 1.f + 1e-5f);
+		}
+	}
+}
+
+TEST(FootprintPacking, LargePageAreaDoesNotOverflow32Bit)
+{
+	FootprintPackParams params;
+	params.blockSize = 2;
+	params.maxPageSize = 50000;
+	params.sizeMultiple = 46342; // 46342^2 > INT32_MAX
+	params.allowRotation = false;
+	std::vector<FootprintPlacement> placements;
+	const std::vector<cv::Mat> masks{cv::Mat(2, 2, CV_8UC1, cv::Scalar(255))};
+	const FootprintPackResult result = PackFootprints(masks, params, placements);
+	EXPECT_EQ(result.numPacked, 1u);
+	EXPECT_EQ(result.pageSizes.size(), 1u);
+}
+
 } // namespace
 } // namespace halfmesh

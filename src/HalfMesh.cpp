@@ -486,6 +486,8 @@ void HalfMesh::TriangulateHole(HIndex iHeStart, const std::vector<Vertex>& verti
 			Weight minW;
 			VIndex minIV = NO_ID;
 			for (uint32_t m = i + 1; m < k; ++m) {
+				if ((m > i + 1 && indices(i, m) == NO_ID) || (k > m + 1 && indices(m, k) == NO_ID))
+					continue;
 				const Weight w = weights(i, m) + ComputeWeight(i, m, k) + weights(m, k);
 				if (w < minW) {
 					minW = w;
@@ -525,27 +527,37 @@ void HalfMesh::TriangulateHole(HIndex iHeStart, const std::vector<Vertex>& verti
 		stack.push_back(IRange(split, r.second));
 	}
 	while (!queue.empty()) {
+		const size_t before = queue.size();
 		RFOREACH (i, queue) {
 			if (FAdd(queue[i]) != NO_ID) {
 				queue[i] = queue.back();
 				queue.pop_back();
 			}
 		}
+		if (queue.size() == before)
+			break;
 	}
 }
 
 #if HALFMESH_TRIS
 HalfMesh::HIndex HalfMesh::HeRemove(HIndex iHe)
 {
-	if (vHalfedges[heVertices[iHe]] == iHe) {
+	const VIndex v = heVertices[iHe];
+	const bool vWasRep = (vHalfedges[v] == iHe);
+	HIndex repCandidate = iHe;
+	if (vWasRep) {
 		HIndex iHeNext = iHe;
 		do {
+			if (heNexts[HeTwin(iHeNext)] == NO_ID)
+				break;
 			iHeNext = HeNextOutgoingHalfedge(iHeNext);
 		} while (EHeIsBoundary(iHeNext) && iHeNext != iHe);
-		ASSERT(heVertices[iHe] == heVertices[iHeNext]);
-		vHalfedges[heVertices[iHe]] = iHeNext;
+		ASSERT(heVertices[iHeNext] == v);
+		repCandidate = iHeNext;
 	}
 	if (iHe & 1) {
+		if (vWasRep)
+			vHalfedges[v] = repCandidate;
 		// full edge, half-edge already positioned correctly;
 		// just mark it as border
 		ASSERT(!EHeIsBoundary(iHe));
@@ -555,19 +567,39 @@ HalfMesh::HIndex HalfMesh::HeRemove(HIndex iHe)
 	}
 	const HIndex iHeTwin = HeTwin(iHe);
 	if (HeIsBoundary(iHeTwin)) {
+		if (vWasRep)
+			vHalfedges[v] = repCandidate;
 		// edge already on the border, so removing this half-edge
 		// removes the entire edge;
 		// move last edge in its place and update links
 		ASSERT(vHalfedges[heVertices[iHeTwin]] != iHeTwin);
 		const HIndex iHeTwinPrev = HePrev(iHeTwin);
 		ASSERT(heNexts[iHeTwinPrev] == iHeTwin);
+		const HIndex lastEven = static_cast<HIndex>(heNexts.size()) - 2;
+		const HIndex lastOdd = lastEven + 1;
+		// Restore vHalfedges[v] only AFTER ERemoveOnly so HePrevBoundary
+		// for iHeLast stays valid during the swap-pop when vWasRep was true
+		// and iHeTwin preceded iHeLast along the boundary loop.
+		if (vWasRep)
+			vHalfedges[v] = iHe;
 		ERemoveOnly(HeEdge(iHe));
-		heNexts[iHeTwinPrev] = NO_ID;
+		if (vWasRep) {
+			if (repCandidate == lastEven)
+				vHalfedges[v] = iHe;
+			else if (repCandidate == lastOdd)
+				vHalfedges[v] = iHeTwin;
+			else
+				vHalfedges[v] = repCandidate;
+		}
+		heNexts[iHeTwinPrev == lastOdd ? iHeTwin : iHeTwinPrev] = NO_ID;
 		return NO_ID;
 	}
+	if (vWasRep)
+		vHalfedges[v] = repCandidate;
 	// edge becomes now a border edge, swap its twin half-edges
 	// in order to maintain the convention, and update links
-	ASSERT(vHalfedges[heVertices[iHeTwin]] != iHeTwin);
+	if (vHalfedges[heVertices[iHeTwin]] == iHeTwin)
+		vHalfedges[heVertices[iHeTwin]] = iHe;
 	if (fHalfedges[heFaces[iHeTwin]] == iHeTwin)
 		fHalfedges[heFaces[iHeTwin]] = iHe;
 	ASSERT(heNexts[HePrev(iHeTwin)] == iHeTwin);
@@ -674,6 +706,8 @@ HalfMesh::FIndex HalfMesh::FAddImpl(const Face& face, AddUndo& undo)
 	for (unsigned v = 0; v < numVertices; ++v) {
 		if (face[v] >= VSize())
 			return NO_ID;
+	}
+	for (unsigned v = 0; v < numVertices; ++v) {
 		isolated[v] = VHalfedge(face[v]) == NO_ID;
 		if (!isolated[v] && !VIsBoundary(face[v]))
 			return NO_ID;
@@ -825,13 +859,23 @@ void HalfMesh::FRemove(FIndex iF)
 		return;
 	}
 	// remove face half-edges
-	const HIndex iHeStart = fHalfedges[iF];
+	HIndex iHeStart = fHalfedges[iF];
 	HIndex iHe = HeNext(iHeStart);
 	while (true) {
-		const HIndex iHeNext = HeNext(iHe);
-		HeRemove(iHe);
+		HIndex iHeNext = HeNext(iHe);
+		const HIndex lastEven = static_cast<HIndex>(heNexts.size()) - 2;
+		const HIndex removed = HeRemove(iHe);
 		if (iHe == iHeStart)
 			break;
+		if (removed == NO_ID) {
+			const HIndex dstEven = iHe & ~HIndex(1);
+			if (dstEven != lastEven) {
+				if ((iHeNext & ~HIndex(1)) == lastEven)
+					iHeNext = dstEven | (iHeNext & HIndex(1));
+				if ((iHeStart & ~HIndex(1)) == lastEven)
+					iHeStart = dstEven | (iHeStart & HIndex(1));
+			}
+		}
 		iHe = iHeNext;
 	}
 	// remove face
@@ -1077,7 +1121,7 @@ bool HalfMesh::FRemoveCorner(FIndex iF, RemovedData& removedData)
 	}
 	VRemoveOnly(removedData.verts, removedData.numVerts);
 	ERemoveOnly(removedData.edges, removedData.numEdges);
-	FRemoveOnly(iF);
+	FRemoveOnly(removedData.faces[removedData.numFaces++] = iF);
 	return false;
 }
 #endif
@@ -1339,7 +1383,9 @@ HalfMesh::VIndex HalfMesh::ERemove(EIndex iE, RemovedData& removedData)
 		if (EHeIsBoundary(v1VL) || EHeIsBoundary(vLV0)) {
 			[[maybe_unused]] const bool cornerFace = FRemoveCorner(HeFace(v0V1), removedData);
 			ASSERT(cornerFace);
-			return (v0 == removedData.verts[0] && v1 < vHalfedges.size()) ? v1 : v0;
+			const VIndex removed = removedData.verts[0];
+			const VIndex kept = (v0 == removed) ? v1 : v0;
+			return kept < vHalfedges.size() ? kept : removed;
 		}
 		// update border half-edge connections
 		ASSERT(HeNext(HeTwin(vHalfedges[v1])) == v1V0);
@@ -1568,7 +1614,8 @@ void HalfMesh::ERemoveOnly(EIndex iE)
 			const HIndex iHePrev = HePrev(iHeLast);
 			ASSERT(heNexts[iHePrev] == iHeLast);
 			heNexts[iHe] = heNexts.back();
-			heNexts[iHePrev] = iHe;
+			if (iHePrev != iHe)
+				heNexts[iHePrev] = iHe;
 			heVertices[iHe] = heVertices.back();
 			if (vHalfedges[heVertices[iHe]] == iHeLast)
 				vHalfedges[heVertices[iHe]] = iHe;

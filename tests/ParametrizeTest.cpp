@@ -692,5 +692,47 @@ TEST(Parametrize, BoundaryLoopsSplitAtPinch)
 	EXPECT_EQ(loops[1], (std::vector<int>{3, 8, 5}));
 }
 
+TEST(Parametrize, EdgeCaseGuards_BadFaceChartNegativeSeedAndPinchedChart)
+{
+	Mesh tri;
+	tri.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+	tri.faces = {{0, 1, 2}};
+
+	// Wrong-sized faceChart must no-op and leave zero-initialized per-corner UVs.
+	{
+		Mesh m = tri;
+		ParametrizeParams p;
+		ParametrizeCharts(m, {0u, 0u}, 1u, p);
+		ASSERT_EQ(m.faceTexcoords.size(), 3u);
+		for (const auto& uv : m.faceTexcoords)
+			EXPECT_EQ(uv, Mesh::TexCoord::Zero());
+	}
+
+	// Negative / NaN seedExtraMult is clamped safely and produces valid charts.
+	{
+		Mesh sphere = hmtest::corpus::UVSphere(8, 12);
+		std::vector<unsigned> fc;
+		ParametrizeParams p;
+		p.seedExtraMult = -5.0f;
+		const unsigned nc = SegmentCharts(sphere, p, fc);
+		EXPECT_GE(nc, 1u);
+		EXPECT_EQ(fc.size(), sphere.faces.size());
+	}
+
+	// Pinched chart (two lobes meeting at vertex 0) flattens cleanly via ParametrizeCharts.
+	{
+		Mesh pinched;
+		pinched.vertices = {
+		    {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {-1, 0, 0}, {0, -1, 0}};
+		pinched.faces = {{0, 1, 2}, {0, 3, 4}};
+		std::vector<unsigned> fc = {0u, 0u};
+		ParametrizeParams p;
+		ParametrizeCharts(pinched, fc, 1u, p);
+		ASSERT_EQ(pinched.faceTexcoords.size(), 6u);
+		for (const auto& uv : pinched.faceTexcoords)
+			EXPECT_TRUE(uv.allFinite());
+	}
+}
+
 } // namespace
 } // namespace halfmesh

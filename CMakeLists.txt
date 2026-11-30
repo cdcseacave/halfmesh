@@ -69,8 +69,18 @@ if(HALFMESH_BUILD_PYTHON)
 	# a reused build directory keeps building deps as x64-linux-pic (harmless —
 	# only adds -fPIC — but use a fresh build dir to return to plain x64-linux).
 	if(NOT DEFINED VCPKG_TARGET_TRIPLET AND NOT DEFINED ENV{VCPKG_DEFAULT_TRIPLET}
-	   AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
-		set(VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/triplets" CACHE STRING "")
+	   AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux"
+	   AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+		set(_hm_pic_triplet_dir "${CMAKE_CURRENT_SOURCE_DIR}/cmake/triplets")
+		if(DEFINED VCPKG_OVERLAY_TRIPLETS)
+			list(APPEND VCPKG_OVERLAY_TRIPLETS "${_hm_pic_triplet_dir}")
+		elseif(DEFINED ENV{VCPKG_OVERLAY_TRIPLETS})
+			set(VCPKG_OVERLAY_TRIPLETS "$ENV{VCPKG_OVERLAY_TRIPLETS};${_hm_pic_triplet_dir}")
+		else()
+			set(VCPKG_OVERLAY_TRIPLETS "${_hm_pic_triplet_dir}")
+		endif()
+		set(VCPKG_OVERLAY_TRIPLETS "${VCPKG_OVERLAY_TRIPLETS}" CACHE STRING "" FORCE)
+		unset(_hm_pic_triplet_dir)
 		set(VCPKG_TARGET_TRIPLET "x64-linux-pic" CACHE STRING "")
 	endif()
 endif()
@@ -200,7 +210,7 @@ set(INSTALL_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/halfmesh")
 # Find dependencies
 # -----------------------------------------------------------------------
 find_package(Eigen3 CONFIG REQUIRED)
-find_package(OpenCV REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 find_package(tinyply CONFIG REQUIRED)
 # tinygltf is header-only; vcpkg installs tiny_gltf.h directly into the
 # include path — no CMake config/target is shipped by the port.
@@ -247,7 +257,8 @@ add_library(halfmesh::halfmesh ALIAS halfmesh)
 # No-op for the default static build.
 set_target_properties(halfmesh PROPERTIES
 	VERSION ${PROJECT_VERSION}
-	SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+	SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+	WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 # consumers build with at least the standard the library was built with
 target_compile_features(halfmesh PUBLIC cxx_std_${CMAKE_CXX_STANDARD})
@@ -267,7 +278,10 @@ target_include_directories(halfmesh
 target_link_libraries(halfmesh
 	PUBLIC
 		Eigen3::Eigen
-		${OpenCV_LIBS}
+		opencv_core
+	PRIVATE
+		opencv_imgproc
+		opencv_imgcodecs
 		tinyply        # tinyply exports the 'tinyply' target (confirmed from tinyplyTargets.cmake)
 )
 

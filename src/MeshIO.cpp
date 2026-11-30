@@ -67,13 +67,37 @@ enum class PlyCopy { Fast,
 	                 Narrowed,
 	                 Unsupported };
 
+size_t PlyTypeBytes(tinyply::Type t)
+{
+	switch (t) {
+	case tinyply::Type::INT8:
+	case tinyply::Type::UINT8: return 1;
+	case tinyply::Type::INT16:
+	case tinyply::Type::UINT16: return 2;
+	case tinyply::Type::INT32:
+	case tinyply::Type::UINT32:
+	case tinyply::Type::FLOAT32: return 4;
+	case tinyply::Type::FLOAT64: return 8;
+	default: return 0;
+	}
+}
+
+bool PlyHasElements(const tinyply::PlyData& d, size_t n)
+{
+	const size_t elemBytes = PlyTypeBytes(d.t);
+	return elemBytes > 0 && n <= d.buffer.size_bytes() / elemBytes;
+}
+
 // Copy n scalars from a tinyply buffer into a float destination.
 PlyCopy PlyCopyToFloat(const tinyply::PlyData& d, float* dst, size_t n)
 {
+	if (!PlyHasElements(d, n))
+		return PlyCopy::Unsupported;
 	const uint8_t* src = d.buffer.get_const();
 	switch (d.t) {
 	case tinyply::Type::FLOAT32:
-		std::memcpy(dst, src, n * sizeof(float));
+		if (n > 0)
+			std::memcpy(dst, src, n * sizeof(float));
 		return PlyCopy::Fast;
 	case tinyply::Type::FLOAT64: {
 		const double* s = reinterpret_cast<const double*>(src);
@@ -89,11 +113,14 @@ PlyCopy PlyCopyToFloat(const tinyply::PlyData& d, float* dst, size_t n)
 // Copy n scalars from a tinyply buffer into 32-bit indices (widening as needed).
 PlyCopy PlyCopyToIndex(const tinyply::PlyData& d, uint32_t* dst, size_t n)
 {
+	if (!PlyHasElements(d, n))
+		return PlyCopy::Unsupported;
 	const uint8_t* src = d.buffer.get_const();
 	switch (d.t) {
 	case tinyply::Type::UINT32:
 	case tinyply::Type::INT32:
-		std::memcpy(dst, src, n * sizeof(uint32_t));
+		if (n > 0)
+			std::memcpy(dst, src, n * sizeof(uint32_t));
 		return PlyCopy::Fast;
 	case tinyply::Type::UINT16:
 		for (size_t i = 0; i < n; ++i)
@@ -133,12 +160,20 @@ uint8_t PlyChannelU8(const tinyply::PlyData& d, size_t i, bool& narrowed)
 	case tinyply::Type::INT16:
 		narrowed = true;
 		return static_cast<uint8_t>(std::clamp<int>(reinterpret_cast<const int16_t*>(src)[i] >> 8, 0, 255));
-	case tinyply::Type::FLOAT32:
+	case tinyply::Type::FLOAT32: {
 		narrowed = true;
-		return static_cast<uint8_t>(std::clamp(reinterpret_cast<const float*>(src)[i] * 255.f + 0.5f, 0.f, 255.f));
-	case tinyply::Type::FLOAT64:
+		const float v = reinterpret_cast<const float*>(src)[i];
+		if (!std::isfinite(v))
+			return v > 0.f ? 255 : 0;
+		return static_cast<uint8_t>(std::clamp(v * 255.f + 0.5f, 0.f, 255.f));
+	}
+	case tinyply::Type::FLOAT64: {
 		narrowed = true;
-		return static_cast<uint8_t>(std::clamp(reinterpret_cast<const double*>(src)[i] * 255.0 + 0.5, 0.0, 255.0));
+		const double v = reinterpret_cast<const double*>(src)[i];
+		if (!std::isfinite(v))
+			return v > 0.0 ? 255 : 0;
+		return static_cast<uint8_t>(std::clamp(v * 255.0 + 0.5, 0.0, 255.0));
+	}
 	default:
 		narrowed = true;
 		return 0;
@@ -223,10 +258,10 @@ std::vector<Mesh> Mesh::ToOneMeshPerTexblob() const
 	ASSERT(HasTexture());
 	ASSERT(vertices.size() == faceTexcoords.size());
 	ASSERT(faceTexblobs.empty() || vertices.size() == faceTexblobs.size());
-	ASSERT((texturesDiffuse.size() == 1 && faceTexblobs.empty()) || texturesDiffuse.size() == *std::max_element(faceTexblobs.begin(), faceTexblobs.end()) + 1);
 	const size_t numMeshes(texturesDiffuse.size());
 	if (numMeshes == 1)
 		return std::vector<Mesh>{*this};
+	ASSERT(!faceTexblobs.empty() && *std::max_element(faceTexblobs.begin(), faceTexblobs.end()) < numMeshes);
 	std::vector<Mesh> meshes(numMeshes);
 	// Per-vertex UV layout guarantees each source vertex is referenced only by
 	// faces of its single blob (faceTexblobs is vertex-indexed, asserted below),
@@ -236,8 +271,8 @@ std::vector<Mesh> Mesh::ToOneMeshPerTexblob() const
 	// indices byte-identical.
 	std::vector<VIndex> mapVertices(vertices.size(), math::NO_ID);
 	for (const Face& face : faces) {
-		ASSERT(faceTexblobs[face[0]] == faceTexblobs[face[1]] && faceTexblobs[face[1]] == faceTexblobs[face[2]]);
-		const TexIndex tb = faceTexblobs[face[0]];
+		ASSERT(faceTexblobs.empty() || (faceTexblobs[face[0]] == faceTexblobs[face[1]] && faceTexblobs[face[1]] == faceTexblobs[face[2]]));
+		const TexIndex tb = (faceTexblobs.empty() || faceTexblobs[face[0]] >= numMeshes) ? TexIndex(0) : faceTexblobs[face[0]];
 		Mesh& mesh = meshes[tb];
 		Face newFace;
 		for (int v = 0; v < 3; ++v) {
@@ -385,16 +420,22 @@ bool Mesh::LoadPLY(const std::string& fileName)
 	// the previous mesh's length breaks the empty-or-parallel contract.
 	ReleaseOptional();
 	bool narrowed = false;
+	const auto failPLY = [this]() {
+		this->vertices.clear();
+		this->faces.clear();
+		ReleaseOptional();
+		return false;
+	};
 	{
 		this->vertices.resize(vertices->count);
 		const PlyCopy r = PlyCopyToFloat(*vertices, reinterpret_cast<float*>(this->vertices.data()), vertices->count * 3);
 		if (r == PlyCopy::Unsupported) {
-			REPORT_WARNING("unsupported vertex position type in {}", fileName);
-			return false;
+			REPORT_WARNING("unsupported or truncated vertex position data in {}", fileName);
+			return failPLY();
 		}
 		narrowed = narrowed || r == PlyCopy::Narrowed;
 	}
-	if (red && green && blue && red->count == vertices->count && green->count == vertices->count && blue->count == vertices->count) {
+	if (red && green && blue && red->count == vertices->count && green->count == vertices->count && blue->count == vertices->count && PlyHasElements(*red, vertices->count) && PlyHasElements(*green, vertices->count) && PlyHasElements(*blue, vertices->count)) {
 		vertexColors.resize(vertices->count);
 		for (size_t i = 0; i < vertices->count; ++i)
 			vertexColors[i] = Pixel(PlyChannelU8(*blue, i, narrowed),
@@ -406,38 +447,25 @@ bool Mesh::LoadPLY(const std::string& fileName)
 #if HALFMESH_TRIS
 		const PlyCopy r = PlyCopyToIndex(*faces, reinterpret_cast<uint32_t*>(this->faces.data()), faces->count * 3);
 		if (r == PlyCopy::Unsupported) {
-			REPORT_WARNING("unsupported face index type in {}", fileName);
-			return false;
+			REPORT_WARNING("unsupported or truncated face index data in {}", fileName);
+			return failPLY();
 		}
 		narrowed = narrowed || r == PlyCopy::Narrowed;
 #else
 		// Polygon (non-triangle) build: widen every index into a scratch buffer
 		// honoring the file's scalar type, then map row-major.
-		const auto plyTypeSize = [](tinyply::Type t) -> size_t {
-			switch (t) {
-			case tinyply::Type::INT8:
-			case tinyply::Type::UINT8: return 1;
-			case tinyply::Type::INT16:
-			case tinyply::Type::UINT16: return 2;
-			case tinyply::Type::INT32:
-			case tinyply::Type::UINT32:
-			case tinyply::Type::FLOAT32: return 4;
-			case tinyply::Type::FLOAT64: return 8;
-			default: return 0;
-			}
-		};
-		const size_t tsize = plyTypeSize(faces->t);
+		const size_t tsize = PlyTypeBytes(faces->t);
 		if (tsize == 0) {
 			REPORT_WARNING("unsupported face index type in {}", fileName);
-			return false;
+			return failPLY();
 		}
 		const size_t totalScalars = faces->buffer.size_bytes() / tsize;
-		const size_t k = totalScalars / faces->count;
+		const size_t k = faces->count > 0 ? totalScalars / faces->count : 0;
 		std::vector<uint32_t> widened(totalScalars);
 		const PlyCopy r = PlyCopyToIndex(*faces, widened.data(), totalScalars);
 		if (r == PlyCopy::Unsupported) {
 			REPORT_WARNING("unsupported face index type in {}", fileName);
-			return false;
+			return failPLY();
 		}
 		narrowed = narrowed || r == PlyCopy::Narrowed;
 		Eigen::Map<const Eigen::Matrix<VIndex, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> map(
@@ -448,17 +476,17 @@ bool Mesh::LoadPLY(const std::string& fileName)
 #endif
 	}
 	if (this->vertices.empty() || this->faces.empty())
-		return false;
+		return failPLY();
 	// file-supplied indices are untrusted: one past the vertex count would index
 	// out of every per-vertex array (the half-edge build writes through them)
 	for (const Face& face : this->faces)
 		if ((face.array() >= static_cast<VIndex>(this->vertices.size())).any()) {
 			REPORT_WARNING("{}: face vertex index out of range", fileName);
-			return false;
+			return failPLY();
 		}
 	// the texture ids come first: un-normalizing the UVs below scales each face
 	// by the size of its own texture
-	if (texnumber) {
+	if (texnumber && texnumber->count == faces->count) {
 		// faceTexblobs is a uint8 array, but PLY stores texnumber as a wider
 		// int and PlyCopyToIndex writes 32-bit scalars -- pointing it at the
 		// uint8 buffer would overrun it by 4x. Land the ids in a 32-bit
@@ -466,7 +494,7 @@ bool Mesh::LoadPLY(const std::string& fileName)
 		std::vector<uint32_t> texnumbers(texnumber->count);
 		const PlyCopy r = PlyCopyToIndex(*texnumber, texnumbers.data(), texnumber->count);
 		if (r == PlyCopy::Unsupported) {
-			REPORT_WARNING("unsupported texnumber type in {}; ignoring texture ids", fileName);
+			REPORT_WARNING("unsupported or truncated texnumber data in {}; ignoring texture ids", fileName);
 		} else {
 			narrowed = narrowed || r == PlyCopy::Narrowed;
 			const uint32_t maxId = texnumbers.empty()
@@ -482,11 +510,11 @@ bool Mesh::LoadPLY(const std::string& fileName)
 			}
 		}
 	}
-	if (texcoords) {
+	if (texcoords && texcoords->count == faces->count) {
 		this->faceTexcoords.resize(texcoords->count * 3);
 		const PlyCopy r = PlyCopyToFloat(*texcoords, reinterpret_cast<float*>(this->faceTexcoords.data()), texcoords->count * 6);
 		if (r == PlyCopy::Unsupported) {
-			REPORT_WARNING("unsupported texcoord type in {}; ignoring texture coordinates", fileName);
+			REPORT_WARNING("unsupported or truncated texcoord data in {}; ignoring texture coordinates", fileName);
 			this->faceTexcoords.clear();
 		} else {
 			narrowed = narrowed || r == PlyCopy::Narrowed;
@@ -580,6 +608,14 @@ bool Mesh::SavePLY(const std::string& fileName, bool binary) const
 	std::vector<int32_t> texnumbers;
 	if (HasTextureCoordinates()) {
 		normFaceTexcoords = FTexcoordsNormalizeFlipY();
+		if (normFaceTexcoords.size() == vertices.size() && normFaceTexcoords.size() != faces.size() * 3) {
+			// Per-vertex UV layout: expand to per-face-corner so PLY receives faces.size() * 3 UVs.
+			std::vector<TexCoord> expanded(faces.size() * 3);
+			FOREACHIDX (FIndex, f, faces)
+				for (int k = 0; k < 3; ++k)
+					expanded[static_cast<size_t>(f) * 3 + k] = normFaceTexcoords[faces[f][k]];
+			normFaceTexcoords.swap(expanded);
+		}
 		file.add_properties_to_element("face", {"texcoord"},
 		                               tinyply::Type::FLOAT32, faces.size(),
 		                               reinterpret_cast<const uint8_t*>(normFaceTexcoords.data()), tinyply::Type::UINT8, 2 * 3);
@@ -587,14 +623,24 @@ bool Mesh::SavePLY(const std::string& fileName, bool binary) const
 			// The blob ids are uint8 in memory now, but the PLY property stays
 			// INT32 so already-written files and their readers are unaffected;
 			// widen through the scratch rather than changing the on-disk type.
-			texnumbers.assign(faceTexblobs.begin(), faceTexblobs.end());
+			if (faceTexblobs.size() == faces.size()) {
+				texnumbers.assign(faceTexblobs.begin(), faceTexblobs.end());
+			} else {
+				ASSERT(faceTexblobs.size() == vertices.size());
+				texnumbers.resize(faces.size());
+				FOREACHIDX (FIndex, f, faces)
+					texnumbers[f] = static_cast<int32_t>(faceTexblobs[faces[f][0]]);
+			}
 			file.add_properties_to_element("face", {"texnumber"},
 			                               tinyply::Type::INT32 /*UINT32 breaks Meshlab*/, faces.size(),
 			                               reinterpret_cast<const uint8_t*>(texnumbers.data()), tinyply::Type::INVALID, 0);
 		}
 		const std::vector<int> codecParams{cv::IMWRITE_JPEG_QUALITY, 95};
-		const std::filesystem::path path(
-		    std::filesystem::weakly_canonical(std::filesystem::path(fileName)));
+		std::error_code canonEc;
+		std::filesystem::path path =
+		    std::filesystem::weakly_canonical(std::filesystem::path(fileName), canonEc);
+		if (canonEc)
+			path = std::filesystem::path(fileName);
 		// Append the TextureFile header comments serially (index order) BEFORE the
 		// parallel region so header order stays deterministic; then encode/write
 		// the independent sidecar JPEGs in parallel across blobs (same codec
@@ -646,7 +692,9 @@ bool Mesh::SavePLY(const std::string& fileName, bool binary) const
 	if (outstream.fail())
 		return false;
 	file.write(outstream, binary);
-	return true;
+	const bool flushed = static_cast<bool>(outstream.flush());
+	const bool closed = fb.close() != nullptr;
+	return flushed && closed;
 }
 
 // ---------------------------------------------------------------------------
@@ -714,19 +762,21 @@ const unsigned char* AccessorData(const tinygltf::Model& model,
 	if (stride <= 0)
 		return nullptr;
 	const tinygltf::Buffer& buf = model.buffers[bv.buffer];
-	// The bufferView itself must lie within its buffer (guards accessors that
-	// would otherwise read adjacent, unrelated bytes past the view's extent).
-	if (bv.byteOffset + bv.byteLength > buf.data.size())
+	// The bufferView itself must lie within its buffer (subtraction guards size_t overflow).
+	if (bv.byteOffset > buf.data.size() || bv.byteLength > buf.data.size() - bv.byteOffset)
 		return nullptr;
 	if (acc.count > 0) {
 		// glTF spec bound: byteOffset + stride*(count-1) + elementSize must fit
-		// within the bufferView.  This accepts spec-valid interleaved accessors
-		// whose last element ends before a full trailing stride (the old
-		// stride*count check over-rejected them and silently dropped geometry).
-		const size_t elemSize =
-		    static_cast<size_t>(tinygltf::GetNumComponentsInType(acc.type)) * static_cast<size_t>(tinygltf::GetComponentSizeInBytes(acc.componentType));
-		const size_t last = acc.byteOffset + static_cast<size_t>(stride) * (acc.count - 1) + elemSize;
-		if (last > bv.byteLength)
+		// within the bufferView (overflow-safe subtraction/division).
+		const int numComp = tinygltf::GetNumComponentsInType(acc.type);
+		const int compSize = tinygltf::GetComponentSizeInBytes(acc.componentType);
+		if (numComp <= 0 || compSize <= 0)
+			return nullptr;
+		const size_t elemSize = static_cast<size_t>(numComp) * static_cast<size_t>(compSize);
+		if (acc.byteOffset > bv.byteLength || elemSize > bv.byteLength - acc.byteOffset)
+			return nullptr;
+		const size_t avail = bv.byteLength - acc.byteOffset - elemSize;
+		if (acc.count - 1 > avail / static_cast<size_t>(stride))
 			return nullptr;
 	}
 	strideOut = stride;
@@ -775,6 +825,8 @@ std::vector<Eigen::Matrix<float, N, 1>> ReadAccessorVec(const tinygltf::Model& m
 std::vector<uint32_t> ReadIndices(const tinygltf::Model& model, const tinygltf::Accessor& acc)
 {
 	std::vector<uint32_t> out;
+	if (acc.componentType != TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE && acc.componentType != TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT && acc.componentType != TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT)
+		return out;
 	int stride = 0;
 	const unsigned char* base = AccessorData(model, acc, stride);
 	if (!base)
@@ -784,7 +836,8 @@ std::vector<uint32_t> ReadIndices(const tinygltf::Model& model, const tinygltf::
 	// the generic switch, which round-trips through double): bulk 32-bit copy and
 	// a tight 16-bit widen.  Exact for uint16/uint32 (both integral in double).
 	if (acc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT && stride == static_cast<int>(sizeof(uint32_t))) {
-		std::memcpy(out.data(), base, acc.count * sizeof(uint32_t));
+		if (acc.count > 0)
+			std::memcpy(out.data(), base, acc.count * sizeof(uint32_t));
 		return out;
 	}
 	if (acc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
@@ -793,7 +846,7 @@ std::vector<uint32_t> ReadIndices(const tinygltf::Model& model, const tinygltf::
 		return out;
 	}
 	for (size_t i = 0; i < acc.count; ++i)
-		out[i] = static_cast<uint32_t>(ReadGltfComponent(base + i * stride, acc.componentType, false));
+		out[i] = base[i * stride];
 	return out;
 }
 
@@ -843,6 +896,11 @@ Eigen::Matrix4d NodeLocalMatrix(const tinygltf::Node& node)
 cv::Mat GltfImageToBGR(const tinygltf::Image& gi)
 {
 	if (gi.image.empty() || gi.width <= 0 || gi.height <= 0 || gi.bits != 8)
+		return cv::Mat();
+	if (gi.component != 1 && gi.component != 3 && gi.component != 4)
+		return cv::Mat();
+	const size_t texels = static_cast<size_t>(gi.width) * static_cast<size_t>(gi.height);
+	if (texels > gi.image.size() / static_cast<size_t>(gi.component))
 		return cv::Mat();
 	const cv::Mat src(gi.height, gi.width, CV_8UC(gi.component),
 	                  const_cast<unsigned char*>(gi.image.data()));
@@ -916,6 +974,7 @@ bool Mesh::LoadGLTF(const std::string& fileName)
 	std::vector<Instance> instances;
 	{
 		std::vector<std::pair<int, Eigen::Matrix4d>> stack;
+		std::vector<uint8_t> visited(model.nodes.size(), 0);
 		const int sceneIdx = model.defaultScene >= 0 ? model.defaultScene : 0;
 		if (!model.scenes.empty() && sceneIdx < static_cast<int>(model.scenes.size()))
 			for (int root : model.scenes[sceneIdx].nodes)
@@ -923,8 +982,9 @@ bool Mesh::LoadGLTF(const std::string& fileName)
 		while (!stack.empty()) {
 			const auto [ni, parent] = stack.back();
 			stack.pop_back();
-			if (ni < 0 || ni >= static_cast<int>(model.nodes.size()))
+			if (ni < 0 || ni >= static_cast<int>(model.nodes.size()) || visited[ni])
 				continue;
+			visited[ni] = 1;
 			const tinygltf::Node& node = model.nodes[ni];
 			const Eigen::Matrix4d world = parent * NodeLocalMatrix(node);
 			if (node.mesh >= 0 && node.mesh < static_cast<int>(model.meshes.size()))
@@ -945,17 +1005,20 @@ bool Mesh::LoadGLTF(const std::string& fileName)
 	std::vector<int> texblobOfFace; // texturesDiffuse slot per face (-1 = none)
 	std::vector<int> gltfImageToSlot(model.images.size(), -1);
 
-	auto toU8 = [](float v) {
+	auto toU8 = [](float v) -> uint8_t {
+		if (!std::isfinite(v))
+			return v > 0.f ? 255 : 0;
 		return static_cast<uint8_t>(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f);
 	};
 
 	for (const Instance& inst : instances) {
 		const tinygltf::Mesh& gmesh = model.meshes[inst.mesh];
+		const bool flipWinding = inst.world.topLeftCorner<3, 3>().determinant() < 0.0;
 		for (const tinygltf::Primitive& prim : gmesh.primitives) {
 			if (prim.mode != TINYGLTF_MODE_TRIANGLES && prim.mode != -1)
 				continue; // only triangle soup is supported
 			const auto itPos = prim.attributes.find("POSITION");
-			if (itPos == prim.attributes.end())
+			if (itPos == prim.attributes.end() || itPos->second < 0 || itPos->second >= static_cast<int>(model.accessors.size()))
 				continue;
 			const std::vector<Eigen::Vector3f> P =
 			    ReadAccessorVec<3>(model, model.accessors[itPos->second]);
@@ -971,7 +1034,8 @@ bool Mesh::LoadGLTF(const std::string& fileName)
 			}
 
 			std::vector<Eigen::Vector2f> UV;
-			if (const auto it = prim.attributes.find("TEXCOORD_0"); it != prim.attributes.end()) {
+			if (const auto it = prim.attributes.find("TEXCOORD_0");
+			    it != prim.attributes.end() && it->second >= 0 && it->second < static_cast<int>(model.accessors.size())) {
 				UV = ReadAccessorVec<2>(model, model.accessors[it->second]);
 				if (UV.size() != P.size())
 					UV.clear();
@@ -979,7 +1043,8 @@ bool Mesh::LoadGLTF(const std::string& fileName)
 
 			if (allColored) {
 				std::vector<Eigen::Vector4f> C;
-				if (const auto it = prim.attributes.find("COLOR_0"); it != prim.attributes.end())
+				if (const auto it = prim.attributes.find("COLOR_0");
+				    it != prim.attributes.end() && it->second >= 0 && it->second < static_cast<int>(model.accessors.size()))
 					C = ReadAccessorVec<4>(model, model.accessors[it->second]);
 				if (C.size() == P.size()) {
 					vertexColors.resize(vertices.size());
@@ -991,9 +1056,15 @@ bool Mesh::LoadGLTF(const std::string& fileName)
 			}
 
 			std::vector<uint32_t> idx;
-			if (prim.indices >= 0 && prim.indices < static_cast<int>(model.accessors.size()))
+			if (prim.indices >= 0) {
+				if (prim.indices >= static_cast<int>(model.accessors.size())) {
+					REPORT_WARNING("glTF primitive has out-of-range indices accessor; skipping: {}", fileName);
+					continue;
+				}
 				idx = ReadIndices(model, model.accessors[prim.indices]);
-			else { // non-indexed: implicit 0,1,2,...
+				if (idx.empty())
+					continue;
+			} else { // non-indexed: implicit 0,1,2,...
 				idx.resize(P.size());
 				for (uint32_t i = 0; i < idx.size(); ++i)
 					idx[i] = i;
@@ -1051,7 +1122,9 @@ bool Mesh::LoadGLTF(const std::string& fileName)
 			const size_t ntri = idx.size() / 3;
 			faces.reserve(faces.size() + ntri);
 			for (size_t t = 0; t < ntri; ++t) {
-				const uint32_t i0 = idx[t * 3 + 0], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];
+				const uint32_t i0 = idx[t * 3 + 0];
+				const uint32_t i1 = idx[t * 3 + (flipWinding ? 2 : 1)];
+				const uint32_t i2 = idx[t * 3 + (flipWinding ? 1 : 2)];
 				faces.emplace_back(base + i0, base + i1, base + i2);
 				if (!UV.empty()) {
 					anyTexcoords = true;
@@ -1113,10 +1186,11 @@ void ExtendBufferGLTF(const std::vector<T>& src, tinygltf::Buffer& dst,
                       size_t& byteOffset, size_t& byteLength)
 {
 	byteOffset = dst.data.size();
-	byteLength = sizeof(T) * src.size();
-	byteLength = ((byteLength + 3) / 4) * 4;
+	const size_t rawBytes = sizeof(T) * src.size();
+	byteLength = ((rawBytes + 3) / 4) * 4;
 	dst.data.resize(byteOffset + byteLength);
-	memcpy(&dst.data[byteOffset], &src[0], byteLength);
+	if (rawBytes > 0)
+		std::memcpy(dst.data.data() + byteOffset, src.data(), rawBytes);
 }
 } // anonymous namespace
 
@@ -1189,10 +1263,15 @@ bool Mesh::SaveGLTF(const std::string& fileName, bool binary,
 	    imageFormat == ImageFormat::PNG ? "image/png" : "image/jpeg";
 	std::vector<Mesh> meshes;
 	if (HasTexture())
-		meshes = ToTexCoordPerVertex().ToOneMeshPerTexblob();
+		meshes = (faceTexcoords.size() == vertices.size() && faceTexcoords.size() != faces.size() * 3)
+		             ? ToOneMeshPerTexblob()
+		             : ToTexCoordPerVertex().ToOneMeshPerTexblob();
 	else if (HasTextureCoordinates())
 		// UV-only path: convert per-face-corner UVs to per-vertex (no image)
-		meshes.emplace_back(ToTexCoordPerVertexUVOnly());
+		meshes.emplace_back(
+		    (faceTexcoords.size() == vertices.size() && faceTexcoords.size() != faces.size() * 3)
+		        ? *this
+		        : ToTexCoordPerVertexUVOnly());
 	else
 		meshes.emplace_back(*this);
 	const bool doubleSided = true;
@@ -1205,6 +1284,8 @@ bool Mesh::SaveGLTF(const std::string& fileName, bool binary,
 
 	// assign one-mesh properties per primitive
 	for (const Mesh& mesh : meshes) {
+		if (mesh.vertices.empty() || mesh.faces.empty())
+			continue;
 		tinygltf::Primitive primitive;
 
 		{
@@ -1286,16 +1367,20 @@ bool Mesh::SaveGLTF(const std::string& fileName, bool binary,
 			// a base64 URI), but without it every blob would otherwise write to,
 			// and reference, one and the same file on disc.
 			gltfImage.name = HALFMESH_FORMAT("{}_diffuse{:02}", stem, gltfModel.images.size());
-			gltfImage.width = mesh.texturesDiffuse[0].cols;
-			gltfImage.height = mesh.texturesDiffuse[0].rows;
-			gltfImage.component = 3;
-			gltfImage.bits = 8;
-			gltfImage.pixel_type = TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE;
-			gltfImage.mimeType = imageMimeType;
-			gltfImage.image.resize(mesh.texturesDiffuse[0].size().area() * 3);
-			cv::cvtColor(mesh.texturesDiffuse[0],
-			             cv::Mat(mesh.texturesDiffuse[0].size(), CV_8UC3, gltfImage.image.data()),
-			             cv::COLOR_BGR2RGB);
+			if (!mesh.texturesDiffuse[0].empty()) {
+				gltfImage.width = mesh.texturesDiffuse[0].cols;
+				gltfImage.height = mesh.texturesDiffuse[0].rows;
+				gltfImage.component = 3;
+				gltfImage.bits = 8;
+				gltfImage.pixel_type = TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE;
+				gltfImage.mimeType = imageMimeType;
+				const size_t nbytes = static_cast<size_t>(mesh.texturesDiffuse[0].cols) * static_cast<size_t>(mesh.texturesDiffuse[0].rows) * 3;
+				gltfImage.image.resize(nbytes);
+				if (nbytes > 0)
+					cv::cvtColor(mesh.texturesDiffuse[0],
+					             cv::Mat(mesh.texturesDiffuse[0].size(), CV_8UC3, gltfImage.image.data()),
+					             cv::COLOR_BGR2RGB);
+			}
 			gltfModel.images.emplace_back(std::move(gltfImage));
 
 			tinygltf::Sampler gltfSampler;
@@ -1472,7 +1557,9 @@ bool Mesh::ExportSeamEdges(std::vector<std::pair<VIndex, VIndex>> seamEdges,
 	if (outstream.fail())
 		return false;
 	file.write(outstream, binary);
-	return true;
+	const bool flushed = static_cast<bool>(outstream.flush());
+	const bool closed = fb.close() != nullptr;
+	return flushed && closed;
 }
 
 // ---------------------------------------------------------------------------
@@ -1527,6 +1614,8 @@ uint32_t Mesh::ListTexPatchFaces(std::vector<uint32_t>& facePatchIds) const
 				const HIndex iHeAdj = halfMesh.HeTwin(iHe);
 				const FIndex iFAdj = halfMesh.HeFace(iHeAdj);
 				if (iFAdj == math::NO_ID || facePatchIds[iFAdj] != math::NO_ID)
+					continue;
+				if (!faceTexblobs.empty() && faceTexblobs[iF] != faceTexblobs[iFAdj])
 					continue;
 				const VIndex iV = halfMesh.FVertexIth(iHe, faces[iF]);
 				const VIndex iVAdj = halfMesh.FVertexIth(iHeAdj, faces[iFAdj]);

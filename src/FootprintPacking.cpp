@@ -337,8 +337,13 @@ FootprintPackResult PackFootprints(const std::vector<cv::Mat>& masks,
 		std::vector<uint32_t> bestLeftover;
 		cv::Size bestSize;
 		for (const int width : widths) {
-			if (!bestPage.empty() && bestLeftover.empty() && static_cast<int64_t>(bestSize.area()) <= static_cast<int64_t>(width) * RoundPageSize(std::max(static_cast<int>((area + width - 1) / width), 1), multiple))
-				continue; // this width cannot make a smaller page
+			const uint64_t minHeight = std::max<uint64_t>((area + width - 1) / width, 1);
+			if (!bestPage.empty() && bestLeftover.empty() && minHeight <= (1u << 30)) {
+				const int64_t bestArea = static_cast<int64_t>(bestSize.width) * static_cast<int64_t>(bestSize.height);
+				const int64_t boundArea = static_cast<int64_t>(width) * RoundPageSize(static_cast<int>(minHeight), multiple);
+				if (bestArea <= boundArea)
+					continue; // this width cannot make a smaller page
+			}
 			std::vector<Placed> page;
 			std::vector<uint32_t> leftover;
 			PackPage(footprints, remaining, width, maxHeight, block, params.allowRotation, false, page, leftover);
@@ -351,7 +356,9 @@ FootprintPackResult PackFootprints(const std::vector<cv::Mat>& masks,
 				extent.height = std::max(extent.height, placed.y * block + size.height);
 			}
 			const cv::Size size(std::min(RoundPageSize(extent.width, multiple), width), std::min(RoundPageSize(extent.height, multiple), maxHeight));
-			if (bestPage.empty() || leftover.size() < bestLeftover.size() || (leftover.size() == bestLeftover.size() && size.area() < bestSize.area())) {
+			const int64_t sizeArea = static_cast<int64_t>(size.width) * static_cast<int64_t>(size.height);
+			const int64_t bestArea = static_cast<int64_t>(bestSize.width) * static_cast<int64_t>(bestSize.height);
+			if (bestPage.empty() || leftover.size() < bestLeftover.size() || (leftover.size() == bestLeftover.size() && sizeArea < bestArea)) {
 				bestPage.swap(page);
 				bestLeftover.swap(leftover);
 				bestSize = size;

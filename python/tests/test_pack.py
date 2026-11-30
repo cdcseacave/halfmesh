@@ -177,3 +177,10 @@ def test_pack_footprints_rejects_bad_input():
 def test_pack_footprints_leaves_an_empty_mask_unpacked():
     result = hm.pack_footprints([np.zeros((0, 3), np.uint8), np.ones((2, 2), bool)])
     assert result["n_packed"] == 1 and list(result["packed"]) == [False, True]
+
+
+def test_pack_footprints_int32_value_256_nonzero():
+    mask = np.full((2, 2), 256, dtype=np.int32)
+    result = hm.pack_footprints([mask], block_size=1)
+    assert result["n_packed"] == 1
+    assert list(result["packed"]) == [True]

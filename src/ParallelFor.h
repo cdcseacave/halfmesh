@@ -50,17 +50,22 @@ void ParallelForPool(BS::light_thread_pool& pool, std::size_t n, Fn&& fn)
 	}
 	std::exception_ptr firstError = nullptr;
 	std::mutex errorMutex;
-	pool.detach_blocks(std::size_t(0), n,
-	                   [&](std::size_t begin, std::size_t end) {
-		                   try {
-			                   for (std::size_t i = begin; i < end; ++i)
-				                   fn(i);
-		                   } catch (...) {
-			                   const std::lock_guard<std::mutex> lock(errorMutex);
-			                   if (firstError == nullptr)
-				                   firstError = std::current_exception();
-		                   }
-	                   });
+	try {
+		pool.detach_blocks(std::size_t(0), n,
+		                   [&](std::size_t begin, std::size_t end) {
+			                   try {
+				                   for (std::size_t i = begin; i < end; ++i)
+					                   fn(i);
+			                   } catch (...) {
+				                   const std::lock_guard<std::mutex> lock(errorMutex);
+				                   if (firstError == nullptr)
+					                   firstError = std::current_exception();
+			                   }
+		                   });
+	} catch (...) {
+		pool.wait();
+		throw;
+	}
 	pool.wait();
 	if (firstError != nullptr)
 		std::rethrow_exception(firstError);

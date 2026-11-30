@@ -1521,5 +1521,48 @@ TEST(MeshRepairTest, RemoveDuplicateVerticesKeepsVertexNormals)
 	}
 }
 
+TEST(MeshRepairTest, NonFiniteAndBoundaryGuardNoOps)
+{
+	const float nan = std::numeric_limits<float>::quiet_NaN();
+	Mesh tri;
+	tri.vertices = {{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}};
+	tri.faces = {{0, 1, 2}};
+	{
+		Mesh m = tri;
+		EXPECT_EQ(m.RemoveLongEdgeFaces(nan), 0u);
+		EXPECT_EQ(m.RemoveLongEdgeFaces(-1.f), 0u);
+		EXPECT_EQ(m.RemoveSpuriousComponents(nan), 0u);
+		EXPECT_EQ(m.RemoveDuplicateVertices(nan), 0u);
+		EXPECT_EQ(m.faces.size(), 1u);
+	}
+	{
+		// Vertices-only mesh (no faces): RemoveSmallComponents/RemoveSpikes must not crash.
+		Mesh cloud;
+		cloud.vertices = {{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}};
+		cloud.RemoveSmallComponents(2u);
+		EXPECT_EQ(cloud.vertices.size(), 2u);
+		// Isolated valence-0 vertices have degree <= 1, so RemoveSpikes cleanly clears them.
+		cloud.RemoveSpikes();
+		EXPECT_TRUE(cloud.vertices.empty());
+	}
+	{
+		// All zero-length faces -> zero median edge length: RemoveLongEdgeFacesCapped must no-op.
+		Mesh deg;
+		deg.vertices = {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}};
+		deg.faces = {{0, 1, 2}};
+		EXPECT_EQ(deg.RemoveLongEdgeFacesCapped(1.5f, 10.f), 0u);
+		EXPECT_EQ(deg.faces.size(), 1u);
+	}
+	{
+		// Huge coordinates with tiny epsilon fall back safely without int overflow.
+		Mesh farMesh;
+		farMesh.vertices = {
+		    {1e30f, 0.f, 0.f}, {1e30f + 1e24f, 0.f, 0.f}, {1e30f, 1e24f, 0.f}, {1e30f, 0.f, 0.f}};
+		farMesh.faces = {{0, 1, 2}, {3, 1, 2}};
+		EXPECT_EQ(farMesh.RemoveDuplicateVertices(1e-6f), 1u);
+		EXPECT_EQ(farMesh.vertices.size(), 3u);
+	}
+}
+
 } // namespace
 } // namespace halfmesh

@@ -206,6 +206,7 @@ target_include_directories(mesh_io_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(mesh_io_test PRIVATE
     GTest::gtest
     GTest::gtest_main
+    opencv_imgcodecs
     halfmesh::halfmesh
 )
 halfmesh_discover_tests(mesh_io_test)
@@ -310,6 +311,7 @@ target_include_directories(atlas_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(atlas_test PRIVATE
     GTest::gtest
     GTest::gtest_main
+    opencv_imgproc
     halfmesh_corpus
     halfmesh::halfmesh
 )

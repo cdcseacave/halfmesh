@@ -1397,3 +1397,59 @@ TEST(TextureBakeTest, RebakeTextureIgnoresFaceMask)
 		EXPECT_EQ(diff, 0) << "page " << i;
 	}
 }
+
+TEST(TextureBakeTest, ListTexPatchFacesSeparatesBlobsAndDefragSurvivesDupFace)
+{
+	// Adjacent faces sharing continuous UVs across edge (0,2) but referencing
+	// different texture blobs must belong to different UV patches.
+	Mesh m = MakeQuad(8);
+	m.texturesDiffuse = {MakeGradient(8), MakeGradient(8)};
+	m.faceTexblobs = {0, 1};
+	m.ListHalfEdges();
+	std::vector<uint32_t> patchIds;
+	EXPECT_EQ(m.ListTexPatchFaces(patchIds), 2u);
+	ASSERT_EQ(patchIds.size(), 2u);
+	EXPECT_NE(patchIds[0], patchIds[1]);
+
+	// DefragmentTexture on a mesh containing a duplicate face before ListHalfEdges
+	// must run ListHalfEdges before snapshotting UVs so invariants remain intact.
+	Mesh dup = MakeQuad(16);
+	dup.texturesDiffuse = {MakeGradient(16)};
+	dup.faces.push_back(dup.faces[0]);
+	for (int k = 0; k < 3; ++k)
+		dup.faceTexcoords.push_back(dup.faceTexcoords[k]);
+	BakeParams params;
+	params.resolution = 16;
+	params.padding = 0;
+	const BakeResult res = DefragmentTexture(dup, params);
+	EXPECT_LE(res.numPages, 1u);
+	EXPECT_TRUE(dup.ValidateInvariants());
+}
+
+TEST(TextureBakeTest, SupersampleZeroAreaAndOffPageUVDeterminism)
+{
+	const Mesh source = MakeGridTextured(2, 16);
+	Mesh target = MakeGridTextured(2, 16);
+	// Make face 0's UVs degenerate (zero 2D area) and face 1's UVs off-page.
+	target.faceTexcoords[0] = Mesh::TexCoord(4.f, 4.f);
+	target.faceTexcoords[1] = Mesh::TexCoord(4.f, 4.f);
+	target.faceTexcoords[2] = Mesh::TexCoord(4.f, 4.f);
+	target.faceTexcoords[3] = Mesh::TexCoord(-10.f, -10.f);
+	target.faceTexcoords[4] = Mesh::TexCoord(-5.f, -10.f);
+	target.faceTexcoords[5] = Mesh::TexCoord(-10.f, -5.f);
+
+	Mesh serial = target;
+	Mesh parallel = target;
+	BakeParams params;
+	params.resolution = 16;
+	params.padding = 0;
+	params.supersample = 2;
+	params.correspondence = Correspondence::Nearest;
+
+	params.numThreads = 1;
+	EXPECT_EQ(BakeOntoAtlas(source, serial, params).numPages, 1u);
+	params.numThreads = 4;
+	EXPECT_EQ(BakeOntoAtlas(source, parallel, params).numPages, 1u);
+	ASSERT_EQ(serial.texturesDiffuse.size(), parallel.texturesDiffuse.size());
+	EXPECT_EQ(cv::norm(serial.texturesDiffuse[0], parallel.texturesDiffuse[0], cv::NORM_INF), 0.0);
+}

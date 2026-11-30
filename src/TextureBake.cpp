@@ -529,9 +529,10 @@ BakeResult BakeAtlas(Mesh& target, const std::vector<Image3u>& sourceImages,
 		// Sub-sample barycentrics are affine, so hoist the triangle area + its
 		// reciprocal out of the ss^2 inner loop (Barycentric2D recomputes both per
 		// call). inv reuses the single 1/area value, so each sub-sample's weights
-		// are bit-identical to Barycentric2D; the degenerate guard is redundant
-		// because RasterizeTriangleBary already rejected area==0 to reach here.
-		const double inv2d = ss > 1 ? 1.0 / EdgeFunction<double>(uv0, uv1, uv2) : 0.0;
+		// are bit-identical to Barycentric2D; guard area2d==0 so conservative mode
+		// or near-zero areas never divide by zero.
+		const double area2d = ss > 1 ? EdgeFunction<double>(uv0, uv1, uv2) : 0.0;
+		const double inv2d = area2d != 0.0 ? 1.0 / area2d : 0.0;
 		auto bary2d = [&](double px, double py) -> Vector3 {
 			const Point2 p(px, py);
 			return Vector3(EdgeFunction<double>(uv1, uv2, p) * inv2d,
@@ -680,14 +681,12 @@ BakeResult BakeAtlas(Mesh& target, const std::vector<Image3u>& sourceImages,
 		if (faceCov == 0) {
 			const double cxu = (uv0.x() + uv1.x() + uv2.x()) / 3.0;
 			const double cyu = (uv0.y() + uv1.y() + uv2.y()) / 3.0;
-			const int cx = std::min(W - 1, std::max(0, static_cast<int>(std::floor(cxu))));
-			const int cy = std::min(H - 1, std::max(0, static_cast<int>(std::floor(cyu))));
-			// Skip when the conservative pass already resolved the centroid texel
-			// (cstate!=0): the sliver's own half-pixel ring usually covers it now, so
-			// the fallback is only the safety net for a sliver too thin for even the
-			// conservative footprint to reach a texel. Only the centroid-owning band
-			// runs this, so serial and parallel stay identical.
-			if (cy >= yLo && cy < yHi && cstate(cy, cx) == 0
+			const int cx = static_cast<int>(std::floor(cxu));
+			const int cy = static_cast<int>(std::floor(cyu));
+			// Skip when the centroid lies off-page or when the conservative pass
+			// already resolved the centroid texel (cstate!=0). Only the
+			// centroid-owning band runs this, so serial and parallel stay identical.
+			if (cx >= 0 && cx < W && cy >= yLo && cy < yHi && cstate(cy, cx) == 0
 			    && !TriangleCoversAnyPixel(uv0, uv1, uv2, W, H)) {
 				++cov;
 				cstate(cy, cx) = 2;
@@ -855,6 +854,11 @@ BakeResult RebakeTexture(const Mesh& source, Mesh& target, const BakeParams& par
 		ap.fitToResolution = true;
 	}
 	const AtlasResult atlas = GenerateAtlas(target, pp, ap);
+	if (atlas.width == 0 || atlas.numPages == 0 || atlas.numPages > Mesh::MAX_TEXBLOBS) {
+		REPORT_WARNING("RebakeTexture: invalid packed atlas ({}x{}, {} pages); nothing baked",
+		               atlas.width, atlas.height, atlas.numPages);
+		return BakeResult{};
+	}
 	ApplyPackedLayout(target, atlas);
 
 	BakeParams bp = params;
@@ -919,22 +923,28 @@ BakeResult DefragmentTexture(Mesh& mesh, const BakeParams& params)
 		               mesh.faces.size() * 3, mesh.faceTexcoords.size(), mesh.texturesDiffuse.size());
 		return BakeResult{};
 	}
-	// Snapshot the original layout + textures BEFORE any modification, so the
-	// SameUV resolver can map each (unchanged) face back to its original texture.
+	// Existing UV islands are the charts (light defrag: no re-parametrization).
+	// Repair/manifoldize BEFORE snapshotting UVs/blobs so origUv/origBlob stay
+	// aligned with post-repair faces.
+	if (mesh.halfMesh.Empty())
+		mesh.ListHalfEdges(); // NOTE: auto-repairs (manifoldizes) non-manifold input in place
+	if (mesh.faces.empty() || mesh.halfMesh.Empty() || mesh.faceTexcoords.size() != mesh.faces.size() * 3) {
+		REPORT_WARNING("DefragmentTexture: mesh has no valid textured faces after manifoldization; nothing defragmented");
+		return BakeResult{};
+	}
+
+	// Snapshot the layout + textures BEFORE relayout, so the SameUV resolver can
+	// map each (unchanged) face back to its original texture.
 	std::vector<Mesh::TexCoord> origUv = mesh.faceTexcoords;
 	std::vector<Mesh::TexIndex> origBlob = mesh.faceTexblobs;
 	const std::vector<Image3u> origTex = mesh.texturesDiffuse;
 
-	// Decide the layout from the ORIGINAL (pre-relayout) UV/texture budget.
+	// Decide the layout from the pre-relayout UV/texture budget.
 	unsigned page;
 	bool multi;
 	double density;
 	DecideLayout(mesh, params, page, multi, density);
 
-	// Existing UV islands are the charts (light defrag: no re-parametrization).
-	if (mesh.halfMesh.Empty())
-		mesh.ListHalfEdges(); // NOTE: auto-repairs (manifoldizes) non-manifold
-	// input in place — see Mesh::ListHalfEdges
 	std::vector<unsigned> faceChart;
 	const unsigned numCharts = mesh.ListTexPatchFaces(faceChart);
 	// Guard against pathologically fragmented source atlases: the skyline
@@ -968,6 +978,11 @@ BakeResult DefragmentTexture(Mesh& mesh, const BakeParams& params)
 	}
 	NormalizeChartDensity(mesh, faceChart, numCharts, ap);
 	const AtlasResult atlas = PackAtlas(mesh, faceChart, numCharts, ap);
+	if (atlas.width == 0 || atlas.numPages == 0 || atlas.numPages > Mesh::MAX_TEXBLOBS) {
+		REPORT_WARNING("DefragmentTexture: invalid packed atlas ({}x{}, {} pages); nothing defragmented",
+		               atlas.width, atlas.height, atlas.numPages);
+		return BakeResult{};
+	}
 	ApplyPackedLayout(mesh, atlas);
 
 	std::vector<Eigen::Vector2i> dims;

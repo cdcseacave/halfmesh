@@ -16,6 +16,7 @@
 #include <halfmesh/Util/Sampler.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <unordered_set>
@@ -573,7 +574,9 @@ void Mesh::Join(const Mesh& other)
 	if (other.vertices.empty())
 		return;
 	if (vertices.empty()) {
+		const bool savedDefer = deferFaceSync;
 		*this = other;
+		deferFaceSync = savedDefer;
 		vertexFaces.clear();
 		return;
 	}
@@ -881,11 +884,12 @@ Mesh::VIndex Mesh::FVertexIdx(FIndex idxFace, VIndex iV) const
 
 bool Mesh::FSameVertices(FIndex idxFace0, FIndex idxFace1) const
 {
-	const Face& face0 = faces[idxFace0];
-	for (VIndex i = 0; i < 3; ++i)
-		if (FVertexIdx(idxFace1, face0[i]) == NO_ID)
-			return false;
-	return true;
+	SyncFacesConst();
+	std::array<VIndex, 3> a{faces[idxFace0][0], faces[idxFace0][1], faces[idxFace0][2]};
+	std::array<VIndex, 3> b{faces[idxFace1][0], faces[idxFace1][1], faces[idxFace1][2]};
+	std::sort(a.begin(), a.end());
+	std::sort(b.begin(), b.end());
+	return a == b;
 }
 
 bool Mesh::FEdgeOrientation(FIndex idxFace, VIndex iV0, VIndex iV1) const
@@ -1006,12 +1010,16 @@ void Mesh::RemoveVertices(std::vector<VIndex>& vertexRemoves, bool updateLists)
 			const VIndex idxVert = *ptrIdxVert;
 			if (idxVertLast == idxVert)
 				continue;
-			const VIndex idxVertMove = vertices.size() - 1;
+			const VIndex idxVertMove = static_cast<VIndex>(vertices.size() - 1);
 			if (idxVert < idxVertMove) {
-				// update all faces of the moved vertex
+				// update all faces of the moved vertex (all 3 corners in case of degeneracy)
 				const VertexFaces& vfs = vertexFaces[idxVertMove];
-				for (FIndex idxFace : vfs)
-					FVertex(idxFace, idxVertMove) = idxVert;
+				for (FIndex idxFace : vfs) {
+					Face& face = faces[idxFace];
+					for (int i = 0; i < 3; ++i)
+						if (face[i] == idxVertMove)
+							face[i] = idxVert;
+				}
 			}
 			vertexFaces[idxVert] = std::move(vertexFaces.back());
 			vertexFaces.pop_back();
@@ -1029,12 +1037,16 @@ void Mesh::RemoveVertices(std::vector<VIndex>& vertexRemoves, bool updateLists)
 		const VIndex idxVert = *ptrIdxVert;
 		if (idxVertLast == idxVert)
 			continue;
-		const VIndex idxVertMove = vertices.size() - 1;
+		const VIndex idxVertMove = static_cast<VIndex>(vertices.size() - 1);
 		if (idxVert < idxVertMove) {
-			// update all faces of the moved vertex
+			// update all faces of the moved vertex (all 3 corners in case of degeneracy)
 			const VertexFaces& vfs = vertexFaces[idxVertMove];
-			for (FIndex idxFace : vfs)
-				FVertex(idxFace, idxVertMove) = idxVert;
+			for (FIndex idxFace : vfs) {
+				Face& face = faces[idxFace];
+				for (int i = 0; i < 3; ++i)
+					if (face[i] == idxVertMove)
+						face[i] = idxVert;
+			}
 		}
 		faceRemoves.insert(faceRemoves.end(), vertexFaces[idxVert].begin(), vertexFaces[idxVert].end());
 		vertexFaces[idxVert] = std::move(vertexFaces.back());
@@ -1054,23 +1066,25 @@ void Mesh::RemoveFaces(std::vector<FIndex>& faceRemoves, bool updateLists)
 	SyncFaces();
 	const auto RemoveAt = [this](FIndex idxFace) {
 		ASSERT(idxFace < faces.size());
-		if (!faceTexcoords.empty()) {
-			const FIndex idxT(idxFace * 3);
-			ASSERT(faceTexcoords.size() == faces.size() * 3);
+		if (faceTexcoords.size() == faces.size() * 3) {
+			const size_t idxT = static_cast<size_t>(idxFace) * 3;
 			// swap this face's 3 per-corner UVs with the last face's, then drop
 			// the tail; must index the corner slot (idxT + i), not the face id.
 			for (int i = 2; i >= 0; --i) {
 				faceTexcoords[idxT + i] = faceTexcoords.back();
 				faceTexcoords.pop_back();
 			}
+		} else {
+			ASSERT(faceTexcoords.empty() || faceTexcoords.size() == vertices.size());
 		}
 		// faceTexblobs is independent of faceTexcoords: a single-texture mesh
 		// has per-corner UVs but an EMPTY texblob array (empty == all blob 0), so
 		// guard it on its own or we index an empty vector.
-		if (!faceTexblobs.empty()) {
-			ASSERT(faceTexblobs.size() == faces.size());
+		if (faceTexblobs.size() == faces.size()) {
 			faceTexblobs[idxFace] = faceTexblobs.back();
 			faceTexblobs.pop_back();
+		} else {
+			ASSERT(faceTexblobs.empty() || faceTexblobs.size() == vertices.size());
 		}
 		if (!faceNormals.empty()) {
 			faceNormals[idxFace] = faceNormals.back();

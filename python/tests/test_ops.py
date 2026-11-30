@@ -590,3 +590,21 @@ def test_sub_mesh_keeps_first_reference_order():
     np.testing.assert_array_equal(vmap[sf], f[[5, 2]])
     with pytest.raises(ValueError):
         hm.sub_mesh(v, f, np.array([len(f)]))
+
+
+def test_nonfinite_and_large_uint_validation():
+    v, f = _grid_mesh(n=4)
+    with pytest.raises(ValueError):
+        hm.remove_long_edge_faces(v, f, float("nan"))
+    with pytest.raises(ValueError):
+        hm.remove_long_edge_faces_local(v, f, float("inf"))
+    with pytest.raises(ValueError):
+        hm.remove_long_edge_faces_capped(v, f, reach=float("nan"))
+    with pytest.raises(ValueError):
+        hm.remove_spurious_components(v, f, float("nan"))
+    with pytest.raises(ValueError):
+        hm.sample_points(v, f, float("inf"))
+    with pytest.raises(ValueError):
+        hm.remesh(v, f, 0.25, adapt=True, max_adaptive_mult=float("inf"))
+    with pytest.raises(ValueError):
+        hm.unwrap("in.ply", "out.ply", resolution=1024, padding=2**31)

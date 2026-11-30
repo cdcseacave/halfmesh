@@ -170,7 +170,7 @@ class RemeshData
 	std::vector<Mesh::FIndex> projectHint; // per-vertex last nearest face (ProjectVerticesToSurface warm start; empty until first projection)
 	std::vector<uint8_t> vSelectionDirty; // dirty flag per vertex
 	std::vector<uint8_t> fvSelection; // selection per face-vertex (faces*3)
-	std::vector<uint8_t> vFeatureDegree; // # incident feature edges per vertex (ClassifyFeatureVertices)
+	std::vector<uint32_t> vFeatureDegree; // # incident feature edges per vertex (ClassifyFeatureVertices)
 	std::vector<std::vector<Mesh::VIndex>> vFeatureNbrs; // feature-edge neighbours per vertex
 	std::vector<float> sizing; // per-vertex target edge length (curvature and/or params.vertexSizing; empty if neither)
 	uint8_t vMarkDirty; // current "dirty" sentinel
@@ -204,13 +204,13 @@ void RemeshData::TagCreaseEdges(bool /*forceTag*/)
 		qualityOk[f] = q > thQualityRadii ? uint8_t(1) : uint8_t(0);
 	});
 	FOREACHRAWIDX (HalfMesh::FIndex, idxFace, m.FSize()) {
-		if (!qualityOk[idxFace])
-			continue;
 		for (HalfMesh::HIndex iHe : m.FAdjacentHalfedges(idxFace)) {
 			if (m.EHeIsBoundary(iHe)) {
 				FaceVertexMark(idxFace * 3 + m.FVertexIth(iHe, m.F(idxFace)));
 				continue;
 			}
+			if (!qualityOk[idxFace])
+				continue;
 			// check the value of the scalar prod to the cos of the crease threshold
 			const Mesh::FIndex idxFaceAdj = m.FAdjacent(iHe);
 			const Mesh::Vertex& normal = faceNormal[idxFace];
@@ -445,9 +445,12 @@ unsigned RemeshData::SplitLongEdges()
 			const Mesh::Type th = SplitThreshold(a, b);
 			if ((mesh.vertices[a] - mesh.vertices[b]).squaredNorm() <= th * th)
 				continue;
+			const Mesh::Vertex mid = (mesh.vertices[a] + mesh.vertices[b]) * Mesh::Type(0.5);
+			if (mid == mesh.vertices[a] || mid == mesh.vertices[b])
+				continue;
 			[[maybe_unused]] const HalfMesh::VIndex mNew = m.ESplit(iE);
 			ASSERT(mNew == static_cast<HalfMesh::VIndex>(mesh.vertices.size()));
-			mesh.vertices.push_back((mesh.vertices[a] + mesh.vertices[b]) * Mesh::Type(0.5));
+			mesh.vertices.push_back(mid);
 			if (!mesh.vertexColors.empty()) {
 				// the split vertex sits at the edge midpoint; its colour interpolates
 				// the same way the position does
@@ -491,8 +494,11 @@ bool RemeshData::CheckVertexCanMoveOnCollapse(HalfMesh::HIndex iHe, bool relaxed
 	const Mesh::Type cosMaxAngleBetweenAdjFaces = 0.9f;
 	const Mesh::FIndex idxFace = m.HeFace(iHe);
 	const Mesh::Face face = m.F(idxFace);
-	const Mesh::Vertex edgeVector =
-	    (mesh.vertices[m.HeTailVertex(iHe)] - mesh.vertices[m.HeHeadVertex(iHe)]).normalized();
+	const Mesh::Vertex edgeRaw = mesh.vertices[m.HeTailVertex(iHe)] - mesh.vertices[m.HeHeadVertex(iHe)];
+	const Mesh::Type edgeLenSq = edgeRaw.squaredNorm();
+	if (!(edgeLenSq > 0))
+		return false;
+	const Mesh::Vertex edgeVector = edgeRaw / std::sqrt(edgeLenSq);
 	for (HalfMesh::HIndex iHeAdj : m.VOutgoingHalfedges(m.HeVertex(iHe))) {
 		if (m.HeIsBoundary(iHeAdj))
 			continue;
@@ -500,9 +506,12 @@ bool RemeshData::CheckVertexCanMoveOnCollapse(HalfMesh::HIndex iHe, bool relaxed
 		const Mesh::Face faceAdj = m.F(idxFaceAdj);
 		if (IsFaceVertexMarked(idxFaceAdj * 3 + m.FVertexIth(iHeAdj, faceAdj)) && !IsSeen(m.HeHeadVertex(iHeAdj))) {
 			seen.push_back(m.HeHeadVertex(iHeAdj));
-			const Mesh::Vertex movingEdgeVector0 =
-			    (mesh.vertices[m.HeHeadVertex(iHeAdj)] - mesh.vertices[m.HeTailVertex(iHeAdj)]).normalized();
-			if (std::abs(movingEdgeVector0.dot(edgeVector)) < cosMaxAngleBetweenAdjFaces || !IsFaceVertexMarked(idxFace * 3 + m.FVertexIth(iHe, face)))
+			const Mesh::Vertex moveRaw0 = mesh.vertices[m.HeHeadVertex(iHeAdj)] - mesh.vertices[m.HeTailVertex(iHeAdj)];
+			const Mesh::Type moveLenSq0 = moveRaw0.squaredNorm();
+			if (!(moveLenSq0 > 0) || !IsFaceVertexMarked(idxFace * 3 + m.FVertexIth(iHe, face)))
+				return false;
+			const Mesh::Vertex movingEdgeVector0 = moveRaw0 / std::sqrt(moveLenSq0);
+			if (!(std::abs(movingEdgeVector0.dot(edgeVector)) >= cosMaxAngleBetweenAdjFaces))
 				return false;
 			++numIncidentFeatures;
 		}
@@ -511,9 +520,12 @@ bool RemeshData::CheckVertexCanMoveOnCollapse(HalfMesh::HIndex iHe, bool relaxed
 		const Mesh::Face faceAdjPrev = m.F(idxFaceAdjPrev);
 		if (IsFaceVertexMarked(idxFaceAdjPrev * 3 + m.FVertexIth(iHeAdjPrev, faceAdjPrev)) && !IsSeen(m.HeTailVertex(iHeAdjPrev))) {
 			seen.push_back(m.HeTailVertex(iHeAdjPrev));
-			const Mesh::Vertex movingEdgeVector1 =
-			    (mesh.vertices[m.HeTailVertex(iHeAdjPrev)] - mesh.vertices[m.HeHeadVertex(iHeAdjPrev)]).normalized();
-			if (std::abs(movingEdgeVector1.dot(edgeVector)) < cosMaxAngleBetweenAdjFaces || !IsFaceVertexMarked(idxFace * 3 + m.FVertexIth(iHe, face)))
+			const Mesh::Vertex moveRaw1 = mesh.vertices[m.HeTailVertex(iHeAdjPrev)] - mesh.vertices[m.HeHeadVertex(iHeAdjPrev)];
+			const Mesh::Type moveLenSq1 = moveRaw1.squaredNorm();
+			if (!(moveLenSq1 > 0) || !IsFaceVertexMarked(idxFace * 3 + m.FVertexIth(iHe, face)))
+				return false;
+			const Mesh::Vertex movingEdgeVector1 = moveRaw1 / std::sqrt(moveLenSq1);
+			if (!(std::abs(movingEdgeVector1.dot(edgeVector)) >= cosMaxAngleBetweenAdjFaces))
 				return false;
 			++numIncidentFeatures;
 		}
@@ -832,17 +844,24 @@ bool RemeshData::TestEdgeFlip(const HalfMesh::HIndex iHe, float cosAngleNormals)
 	const Mesh::Vertex& v2 = mesh.vertices[iV2];
 	const Mesh::Vertex& v3 = mesh.vertices[iV3];
 
-	const Mesh::Vertex oldNormal0 = Mesh::ComputeTriangleNormal(v1, v0, v2).normalized();
-	const Mesh::Vertex oldNormal1 = Mesh::ComputeTriangleNormal(v3, v2, v0).normalized();
-	const Mesh::Vertex newNormal0 = Mesh::ComputeTriangleNormal(v0, v3, v1).normalized();
-	const Mesh::Vertex newNormal1 = Mesh::ComputeTriangleNormal(v2, v1, v3).normalized();
-	if (oldNormal0.dot(newNormal0) < cosAngleNormals)
+	const auto safeUnitNormal = [](const Mesh::Vertex& a, const Mesh::Vertex& b, const Mesh::Vertex& c, Mesh::Vertex& out) {
+		out = Mesh::ComputeTriangleNormal(a, b, c);
+		const Mesh::Type n2 = out.squaredNorm();
+		if (!(n2 > 0))
+			return false;
+		out /= std::sqrt(n2);
+		return true;
+	};
+	Mesh::Vertex oldNormal0, oldNormal1, newNormal0, newNormal1;
+	if (!safeUnitNormal(v1, v0, v2, oldNormal0) || !safeUnitNormal(v3, v2, v0, oldNormal1) || !safeUnitNormal(v0, v3, v1, newNormal0) || !safeUnitNormal(v2, v1, v3, newNormal1))
 		return false;
-	if (oldNormal0.dot(newNormal1) < cosAngleNormals)
+	if (!(oldNormal0.dot(newNormal0) >= cosAngleNormals))
 		return false;
-	if (oldNormal1.dot(newNormal0) < cosAngleNormals)
+	if (!(oldNormal0.dot(newNormal1) >= cosAngleNormals))
 		return false;
-	if (oldNormal1.dot(newNormal1) < cosAngleNormals)
+	if (!(oldNormal1.dot(newNormal0) >= cosAngleNormals))
+		return false;
+	if (!(oldNormal1.dot(newNormal1) >= cosAngleNormals))
 		return false;
 
 	const Mesh::Type oldQuality =
@@ -913,21 +932,28 @@ unsigned RemeshData::ImproveValence()
 		const Mesh::FIndex idxFaceB = m.HeFace(iHb2);
 		const Mesh::Face faceA = m.F(idxFaceA);
 		const Mesh::Face faceB = m.F(idxFaceB);
-		const Mesh::VIndex idxFaceAVertex0 = m.FVertexIth(iHe, faceA);
-		const Mesh::VIndex idxFaceBVertex2 = m.FVertexIth(iHb0, faceB);
-		const Mesh::VIndex idxFaceAVertex1 = m.FVertexIth(iHa2, faceA);
-		const Mesh::VIndex idxFaceBVertex3 = m.FVertexIth(iHb2, faceB);
-		const bool creaseFa = IsFaceVertexMarked(idxFaceA * 3 + idxFaceAVertex1);
-		const bool creaseFb = IsFaceVertexMarked(idxFaceB * 3 + idxFaceBVertex3);
+		const Mesh::HIndex iHa1 = m.HeNext(iHe);
+		const Mesh::HIndex iHb1 = m.HeNext(iHb0);
+		const bool markHa1 = IsFaceVertexMarked(idxFaceA * 3 + m.FVertexIth(iHa1, faceA));
+		const bool markHa2 = IsFaceVertexMarked(idxFaceA * 3 + m.FVertexIth(iHa2, faceA));
+		const bool markHb1 = IsFaceVertexMarked(idxFaceB * 3 + m.FVertexIth(iHb1, faceB));
+		const bool markHb2 = IsFaceVertexMarked(idxFaceB * 3 + m.FVertexIth(iHb2, faceB));
 		m.EFlip(m.HeEdge(iHe));
-		if (creaseFa)
-			FaceVertexMark(idxFaceB * 3 + idxFaceBVertex2);
-		else
-			FaceVertexUnmark(idxFaceB * 3 + idxFaceBVertex2);
-		if (creaseFb)
-			FaceVertexMark(idxFaceA * 3 + idxFaceAVertex0);
-		else
-			FaceVertexUnmark(idxFaceA * 3 + idxFaceAVertex0);
+		const Mesh::Face newFaceA = m.F(idxFaceA);
+		const Mesh::Face newFaceB = m.F(idxFaceB);
+		const auto setMark = [&](Mesh::FIndex fidx, const Mesh::Face& fc, Mesh::HIndex he, bool mark) {
+			const std::size_t slot = static_cast<std::size_t>(fidx) * 3 + m.FVertexIth(he, fc);
+			if (mark)
+				FaceVertexMark(slot);
+			else
+				FaceVertexUnmark(slot);
+		};
+		setMark(idxFaceA, newFaceA, iHe, false);
+		setMark(idxFaceA, newFaceA, iHa1, markHa1);
+		setMark(idxFaceA, newFaceA, iHb2, markHb2);
+		setMark(idxFaceB, newFaceB, iHb0, false);
+		setMark(idxFaceB, newFaceB, iHb1, markHb1);
+		setMark(idxFaceB, newFaceB, iHa2, markHa2);
 		touched[iV0] = touched[iV1] = touched[iV2] = touched[iV3] = 1u;
 		++numFlips;
 	}
@@ -1275,7 +1301,7 @@ void Mesh::RemeshIsotropic(RemeshParams params)
 		~PassTimer() { seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
 	};
 	#define HM_REMESH_PASS(pass) \
-		const PassTimer timer { acc.pass##Seconds }
+		const PassTimer timer{acc.pass##Seconds}
 	#define HM_REMESH_COUNT(pass, ops) acc.pass##Count += (ops)
 #else
 	#define HM_REMESH_PASS(pass)

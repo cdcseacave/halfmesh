@@ -129,6 +129,10 @@ Mesh::VIndex Mesh::RemoveDuplicateVertices(Type epsilon)
 		if (hasNormals)
 			uniqueNormals.emplace_back(vertexNormals[i]);
 	};
+	if (!std::isfinite(epsilon)) {
+		REPORT_WARNING("RemoveDuplicateVertices: non-finite epsilon; no-op");
+		return 0;
+	}
 	if (epsilon <= 0) {
 		std::unordered_map<std::tuple<uint32_t, uint32_t, uint32_t>, VIndex> seen;
 		seen.reserve(static_cast<std::size_t>(n) * 2);
@@ -153,17 +157,30 @@ Mesh::VIndex Mesh::RemoveDuplicateVertices(Type epsilon)
 		// happen to share a coarse key do NOT.
 		const double epsD = static_cast<double>(epsilon);
 		const double epsSq = epsD * epsD;
+		constexpr double maxCell = 4e18; // well inside int64_t / 2 so cx +/- 1 never overflows
 		using Cell = std::tuple<int64_t, int64_t, int64_t>;
-		const auto cellOf = [epsD](const Vertex& v) -> Cell {
-			return Cell{static_cast<int64_t>(std::llround(static_cast<double>(v.x()) / epsD)),
-			            static_cast<int64_t>(std::llround(static_cast<double>(v.y()) / epsD)),
-			            static_cast<int64_t>(std::llround(static_cast<double>(v.z()) / epsD))};
-		};
 		std::unordered_map<Cell, std::vector<VIndex>> seen; // cell -> unique-vertex reps
 		seen.reserve(static_cast<std::size_t>(n) * 2);
+		std::unordered_map<std::tuple<uint32_t, uint32_t, uint32_t>, VIndex> exactFallback;
+		const auto bits = [](float c) { return c == 0.f ? 0u : std::bit_cast<uint32_t>(c); };
 		FOREACHIDX (VIndex, i, vertices) {
 			const Vertex& v = vertices[i];
-			const auto [cx, cy, cz] = cellOf(v);
+			const double sx = static_cast<double>(v.x()) / epsD;
+			const double sy = static_cast<double>(v.y()) / epsD;
+			const double sz = static_cast<double>(v.z()) / epsD;
+			if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) || std::abs(sx) > maxCell || std::abs(sy) > maxCell || std::abs(sz) > maxCell) {
+				// Past 2^53 in coord/eps, 1 float ULP >> eps so only exact duplicates can match.
+				const std::tuple<uint32_t, uint32_t, uint32_t> key{bits(v.x()), bits(v.y()), bits(v.z())};
+				const auto [it, inserted] = exactFallback.emplace(key, static_cast<VIndex>(unique.size()));
+				if (inserted)
+					addUnique(i);
+				else
+					remap[i] = it->second;
+				continue;
+			}
+			const int64_t cx = static_cast<int64_t>(std::llround(sx));
+			const int64_t cy = static_cast<int64_t>(std::llround(sy));
+			const int64_t cz = static_cast<int64_t>(std::llround(sz));
 			VIndex match = NO_ID;
 			// probe the 3x3x3 neighborhood in a fixed order (determinism); the first
 			// existing representative within epsilon wins.
@@ -681,8 +698,12 @@ unsigned Mesh::FixNonManifold(float thMoveDuplicate, std::vector<VIndex>* duplic
 		}
 	}
 	vertexFaces = std::vector<VertexFaces>();
-	if (numNonManifold > 0)
+	if (numNonManifold > 0) {
 		halfMesh.Clear();
+		if (thMoveDuplicate > 0) {
+			faceNormals.clear();
+		}
+	}
 	REPORT_STATUS_NOW("Fixed {} non-manifold issues ({})",
 	                  numNonManifold, TIMER_STR());
 	return numNonManifold;
@@ -693,6 +714,8 @@ unsigned Mesh::FixNonManifold(float thMoveDuplicate, std::vector<VIndex>* duplic
 // ---------------------------------------------------------------------------
 unsigned Mesh::RemoveSmallComponents(unsigned minComponentSize)
 {
+	if (vertices.empty() || (faces.empty() && halfMesh.Empty()))
+		return 0;
 	TIMER_START("RemoveSmallComponents");
 	ListHalfEdges();
 	std::vector<FIndex> components;
@@ -745,7 +768,7 @@ std::vector<float> EdgeLengths(const Mesh& mesh)
 
 Mesh::FIndex Mesh::RemoveLongEdgeFaces(float factor)
 {
-	if (factor <= 0.f) {
+	if (!(factor > 0.f) || !std::isfinite(factor)) {
 		SyncFacesOnPublicExit();
 		return 0;
 	}
@@ -799,7 +822,7 @@ Mesh::FIndex Mesh::RemoveLongEdgeFaces(float factor)
 
 Mesh::FIndex Mesh::RemoveLongEdgeFacesLocal(float factor, unsigned rings)
 {
-	if (factor <= 0.f) {
+	if (!(factor > 0.f) || !std::isfinite(factor)) {
 		SyncFacesOnPublicExit();
 		return 0;
 	}
@@ -938,8 +961,12 @@ Mesh::FIndex Mesh::RemoveLongEdgeFacesCapped(float factor, float reach, float co
 	// clamped there, in units of the candidate threshold (below every candidate's
 	// longest edge), which also bounds the probe count for any finite reach
 	const double diagonal = bvh.GetAABBox().diagonal().norm();
-	const double maxUnits = std::min<double>(reach, diagonal / ((1.0 - cone) * minLongestEdge));
-	std::vector<float> probeDistances{0.5f};
+	const double maxUnits = (minLongestEdge > 0.f)
+	                            ? std::min<double>(reach, diagonal / ((1.0 - cone) * minLongestEdge))
+	                            : static_cast<double>(reach);
+	std::vector<float> probeDistances;
+	if (reach >= 0.5f)
+		probeDistances.push_back(0.5f);
 	for (uint64_t d = 1; static_cast<double>(d) <= maxUnits; ++d)
 		probeDistances.emplace_back(static_cast<float>(d));
 	std::vector<uint8_t> capped(candidates.size(), 0);
@@ -990,7 +1017,7 @@ Mesh::FIndex Mesh::RemoveLongEdgeFacesCapped(float factor, float reach, float co
 
 Mesh::FIndex Mesh::RemoveSpuriousComponents(float factor)
 {
-	if (factor <= 0.f) {
+	if (!(factor > 0.f) || !std::isfinite(factor)) {
 		SyncFacesOnPublicExit();
 		return 0;
 	}
@@ -1086,7 +1113,9 @@ unsigned Mesh::RemoveSpikesArrays(unsigned maxIterations)
 
 unsigned Mesh::RemoveSpikesHalfEdge(unsigned maxIterations)
 {
-	if (vertices.empty() || maxIterations == 0) {
+	if (vertices.empty() || (faces.empty() && halfMesh.Empty()))
+		return 0;
+	if (maxIterations == 0) {
 		SyncFacesOnPublicExit();
 		return 0;
 	}
