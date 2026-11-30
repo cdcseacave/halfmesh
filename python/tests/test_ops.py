@@ -608,3 +608,25 @@ def test_nonfinite_and_large_uint_validation():
         hm.remesh(v, f, 0.25, adapt=True, max_adaptive_mult=float("inf"))
     with pytest.raises(ValueError):
         hm.unwrap("in.ply", "out.ply", resolution=1024, padding=2**31)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_factor_and_density_ops_refuse_nonfinite(bad):
+    v, f = _grid_mesh(n=4)
+    for call in (
+        lambda: hm.remove_spurious_components(v, f, bad),
+        lambda: hm.remove_long_edge_faces(v, f, bad),
+        lambda: hm.remove_long_edge_faces_local(v, f, bad),
+        lambda: hm.sample_points(v, f, bad),
+        lambda: hm.remesh(v, f, 0.25, adapt=True, min_adaptive_mult=bad, max_adaptive_mult=float("inf")),
+        lambda: hm.remesh(v, f, 0.25, adapt=True, max_adaptive_mult=bad),
+    ):
+        with pytest.raises(ValueError):
+            call()
+
+
+def test_subdivide_faces_names_faces_when_input_needs_repair():
+    v, f = _grid_mesh(n=4)
+    f = np.concatenate([f, f[:1]])  # a duplicated face makes the half-edge build fail
+    with pytest.raises(ValueError, match="faces"):
+        hm.subdivide_faces(v, f, np.ones(len(f), bool))
