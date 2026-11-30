@@ -897,7 +897,7 @@ void HalfMesh::FRemoveBulk(std::vector<FIndex>& faceRemoves,
 	const std::size_t firstRemoved = removedVerts.size();
 
 	const VIndex originalVertexCount = VSize();
-	const EIndex originalEdgeCount = ESize();
+	[[maybe_unused]] const EIndex originalEdgeCount = ESize();
 	const FIndex originalFaceCount = FSize();
 	std::vector<bool> removedFace(originalFaceCount, false);
 	for (FIndex face : faceRemoves)
@@ -1151,16 +1151,16 @@ void HalfMesh::FRemoveOnly(FIndex* faces, unsigned numFaces)
 
 #if HALFMESH_TRIS
 
-//        v1
-//        /|\
-//       / | \
-//      /  |  \
-//  vL / L | R \ vR
-//     \   |   /
-//      \  |  /
-//     x \ | / x
-//        \|/
-//        v0
+/*        v1
+ *        /|\
+ *       / | \
+ *      /  |  \
+ *  vL / L | R \ vR
+ *     \   |   /
+ *      \  |  /
+ *     x \ | / x
+ *        \|/
+ *        v0 */
 bool HalfMesh::EIsCollapseValidTopologically(EIndex iE) const
 {
 	// test that neither left nor right face are corner faces:
@@ -1414,19 +1414,19 @@ HalfMesh::VIndex HalfMesh::ERemove(EIndex iE, RemovedData& removedData)
 	return v1 < vHalfedges.size() ? v1 : v0;
 }
 
-//                                     +1
-//           v1                     v1
-//          /  \                   /|\
-//         /  a \               d / | \
-//        /      \               /  |  \
-//       /   iE   \          -1 /   |   \ -1
-//      v0--------v2 ========> v0 b | a v2
-//       \        /             \   |   /
-//        \   b  /               \  |  / d
-//         \    /                 \ | /
-//          \  /                   \|/ +1
-//           v3                     v3
-//       Before Flip            After Flip
+/*                                     +1
+ *           v1                     v1
+ *          /  \                   /|\
+ *         /  a \               d / | \
+ *        /      \               /  |  \
+ *       /   iE   \          -1 /   |   \ -1
+ *      v0--------v2 ========> v0 b | a v2
+ *       \        /             \   |   /
+ *        \   b  /               \  |  / d
+ *         \    /                 \ | /
+ *          \  /                   \|/ +1
+ *           v3                     v3
+ *       Before Flip            After Flip */
 
 bool HalfMesh::EIsFlipValid(EIndex iE, const std::vector<Vertex>& vertices) const
 {
