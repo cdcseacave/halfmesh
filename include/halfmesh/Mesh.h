@@ -787,6 +787,9 @@ class Mesh
 		unsigned splitCount{0};
 		unsigned collapseCount{0};
 		unsigned flipCount{0};
+		// boundary/crease marks left inconsistent by the flip pass (unmarked boundary
+		// half-edge, or an interior edge marked on one side only); must stay 0
+		unsigned featureMarkErrors{0};
 		double splitSeconds{0};
 		double collapseSeconds{0};
 		double tagSeconds{0};

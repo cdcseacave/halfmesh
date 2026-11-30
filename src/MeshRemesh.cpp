@@ -114,6 +114,9 @@ class RemeshData
 	                          bool cotangentCheck = false);
 	void TangentialSmoothing(int iterations, Mesh::Type delta);
 	void ProjectVerticesToSurface();
+#ifdef HALFMESH_TEST_HOOKS
+	unsigned CountFeatureMarkErrors() const;
+#endif
 
 	private:
 	bool CheckVertexCanMoveOnCollapse(HalfMesh::HIndex iHe, bool relaxed);
@@ -960,6 +963,28 @@ unsigned RemeshData::ImproveValence()
 	return numFlips;
 }
 
+#ifdef HALFMESH_TEST_HOOKS
+// Count marks that disagree with TagCreaseEdges' invariant: every boundary
+// half-edge is marked and an interior edge is marked on both sides or neither.
+unsigned RemeshData::CountFeatureMarkErrors() const
+{
+	unsigned errors = 0;
+	FOREACHRAWIDX (HalfMesh::FIndex, idxFace, m.FSize()) {
+		const Mesh::Face face = m.F(idxFace);
+		for (HalfMesh::HIndex iHe : m.FAdjacentHalfedges(idxFace)) {
+			const bool marked = IsFaceVertexMarked(idxFace * 3 + m.FVertexIth(iHe, face));
+			if (m.EHeIsBoundary(iHe)) {
+				errors += !marked;
+				continue;
+			}
+			const HalfMesh::FIndex idxFaceAdj = m.FAdjacent(iHe);
+			errors += marked != IsFaceVertexMarked(idxFaceAdj * 3 + m.FVertexIth(m.HeTwin(iHe), m.F(idxFaceAdj)));
+		}
+	}
+	return errors;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // VertexCoordLaplacian
 // Tangential Laplacian smoothing (uniform or cotangent weights).
@@ -1024,8 +1049,8 @@ void RemeshData::VertexCoordLaplacian(int iterations,
 // PMP-style tangential relaxation: move each free vertex toward its one-ring
 // centroid, with the displacement projected onto the vertex tangent plane
 // (normal component removed so the move stays on the surface), repeated
-// `iterations` times and Hausdorff-gated.  Boundary and crease vertices stay
-// fixed (1D crease sliding is a separate upgrade).  Markedly more uniform than
+// `iterations` times and Hausdorff-gated.  Boundary vertices and feature corners
+// stay fixed; crease vertices slide along their crease.  Markedly more uniform than
 // the single uniform-Laplacian pass.  Opt-in via params.smoothTangential.
 // ---------------------------------------------------------------------------
 void RemeshData::TangentialSmoothing(int iterations, Mesh::Type delta)
@@ -1142,6 +1167,19 @@ void RemeshData::TangentialSmoothing(int iterations, Mesh::Type delta)
 		// in-loop (it slides toward its two feature neighbours, whose positions may
 		// already have been updated this pass — the sequential dependence the old
 		// code had, preserved bitwise).
+		// The 1D slide sees only those two neighbours, so it can drag a crossing edge
+		// past the split threshold, and after the last iteration nothing splits it
+		// again; refuse such a slide (the collapse pass enforces the same bound).
+		const auto slideKeepsEdgesShort = [&](Mesh::VIndex v, const Mesh::Vertex& pos) {
+			for (HalfMesh::HIndex iHe : m.VOutgoingHalfedges(v)) {
+				const Mesh::VIndex w = m.HeHeadVertex(iHe);
+				const Mesh::Type th = SplitThreshold(v, w);
+				const Mesh::Type len2 = (pos - mesh.vertices[w]).squaredNorm();
+				if (len2 > th * th && len2 > (mesh.vertices[v] - mesh.vertices[w]).squaredNorm())
+					return false;
+			}
+			return true;
+		};
 		FOREACHIDX (Mesh::VIndex, idxVert, mesh.vertices) {
 			if (mode[idxVert] == FREE2D) {
 				if (freeOk[idxVert])
@@ -1162,7 +1200,7 @@ void RemeshData::TangentialSmoothing(int iterations, Mesh::Type delta)
 				t /= std::sqrt(tlen2);
 				const Mesh::Vertex u = t * t.dot((w0 + w1) * Mesh::Type(0.5) - vertex);
 				const Mesh::Vertex newPos = vertex + u * delta;
-				if (!params.checkSurfDist || TestHausdorff(bvh, {newPos}, params.maxSurfDist))
+				if (slideKeepsEdgesShort(idxVert, newPos) && (!params.checkSurfDist || TestHausdorff(bvh, {newPos}, params.maxSurfDist)))
 					vertex = newPos;
 			}
 			// FIXED: nothing
@@ -1301,7 +1339,7 @@ void Mesh::RemeshIsotropic(RemeshParams params)
 		~PassTimer() { seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
 	};
 	#define HM_REMESH_PASS(pass) \
-		const PassTimer timer{acc.pass##Seconds}
+		const PassTimer timer { acc.pass##Seconds }
 	#define HM_REMESH_COUNT(pass, ops) acc.pass##Count += (ops)
 #else
 	#define HM_REMESH_PASS(pass)
@@ -1324,6 +1362,10 @@ void Mesh::RemeshIsotropic(RemeshParams params)
 			HM_REMESH_PASS(flip);
 			HM_REMESH_COUNT(flip, data.ImproveValence());
 		}
+#ifdef HALFMESH_TEST_HOOKS
+		if (params.doFlip)
+			acc.featureMarkErrors += data.CountFeatureMarkErrors();
+#endif
 		if (params.doSmooth) {
 			HM_REMESH_PASS(smooth);
 			if (params.smoothTangential)
