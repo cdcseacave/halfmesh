@@ -555,14 +555,19 @@ void ChartFootprints(BS::light_thread_pool& pool, const Mesh& mesh, const std::v
 		const float w = cr.degenerate ? cr.w : cr.w * scale, h = cr.degenerate ? cr.h : cr.h * scale;
 		const int g = static_cast<int>(std::ceil(ChartPad(params, w, h, chartFaces[c], pad)));
 		gutters[c] = g;
-		cv::Mat mask(static_cast<int>(std::ceil(h)) + 1 + 2 * g, static_cast<int>(std::ceil(w)) + 1 + 2 * g, CV_8UC1, cv::Scalar(0));
+		cv::Mat mask(static_cast<int>(std::ceil(h)) + 2 * g, static_cast<int>(std::ceil(w)) + 2 * g, CV_8UC1, cv::Scalar(0));
 		if (cr.degenerate) {
 			mask.setTo(255);
 			masks[c] = mask;
 			return;
 		}
+		// Mask texel (x, y) becomes the page texel spanning [x, x+1] x [y, y+1] of the
+		// mask's frame, rotated or not (see the UV rewrite): the raster samples at
+		// integers, so shift by half a texel to test texel centres, and the
+		// conservative raster marks exactly the texels the chart overlaps.
+		const float origin = static_cast<float>(g) - 0.5f;
 		const auto local = [&](const TexCoord& uv) {
-			return Eigen::Vector2f((uv.x() - cr.uvMinX) * scale + static_cast<float>(g), (uv.y() - cr.uvMinY) * scale + static_cast<float>(g));
+			return Eigen::Vector2f((uv.x() - cr.uvMinX) * scale + origin, (uv.y() - cr.uvMinY) * scale + origin);
 		};
 		for (const FIndex fi : chartFaceList[c]) {
 			const TexCoord* uv = &mesh.faceTexcoords[static_cast<size_t>(fi) * 3];

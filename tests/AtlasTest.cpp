@@ -405,6 +405,41 @@ static unsigned CountChartTexelConflicts(const Mesh& mesh, const AtlasResult& re
 	return conflicts;
 }
 
+// The footprint contract from the final UVs: a chart owns every texel its UV
+// triangles overlap (8x8 supersampled at the texel-centre convention) grown by
+// its `gutter`, so two charts' texels must be more than 2*gutter texels apart.
+// Returns the texels that have another chart's texel that close.
+static size_t CountGutterViolations(const Mesh& mesh, const AtlasResult& res, int gutter)
+{
+	constexpr int S = 8;
+	std::vector<cv::Mat_<int>> owner;
+	for (unsigned p = 0; p < res.numPages; ++p)
+		owner.emplace_back(static_cast<int>(res.height), static_cast<int>(res.width), -1);
+	for (size_t fi = 0; fi < mesh.faces.size(); ++fi) {
+		const int c = static_cast<int>(res.faceChart[fi]);
+		cv::Mat_<int>& page = owner[res.chartPage[c]];
+		Eigen::Vector2d t[3];
+		for (int k = 0; k < 3; ++k)
+			t[k] = Eigen::Vector2d(mesh.faceTexcoords[fi * 3 + k].x() * res.width * S - .5, mesh.faceTexcoords[fi * 3 + k].y() * res.height * S - .5);
+		RasterizeTriangleBary<double>(t[0], t[1], t[2], page.cols * S, page.rows * S, [&](int x, int y, const Eigen::Vector3d&) {
+			int& o = page(y / S, x / S);
+			o = o < 0 || o == c ? c : std::numeric_limits<int>::max(); // max: shared by two charts
+		});
+	}
+	size_t violations = 0;
+	for (const cv::Mat_<int>& page : owner)
+		for (int y = 0; y < page.rows; ++y)
+			for (int x = 0; x < page.cols; ++x) {
+				const int o = page(y, x);
+				bool near = o == std::numeric_limits<int>::max();
+				for (int v = std::max(0, y - 2 * gutter); o >= 0 && !near && v <= std::min(page.rows - 1, y + 2 * gutter); ++v)
+					for (int u = std::max(0, x - 2 * gutter); !near && u <= std::min(page.cols - 1, x + 2 * gutter); ++u)
+						near = page(v, u) >= 0 && page(v, u) != o;
+				violations += near;
+			}
+	return violations;
+}
+
 static bool BoundingRectsDisjoint(const std::vector<BRect>& rects, unsigned numCharts)
 {
 	constexpr float eps = 1e-3f;
@@ -1237,10 +1272,44 @@ TEST(PackAtlas, FootprintsKeepWindingAndDoNotOverlap)
 	EXPECT_LE(res.fitAttempts, 11u);
 	EXPECT_GE(res.coverage, 0.97f * rect.coverage);
 	EXPECT_EQ(CountChartTexelConflicts(mesh, res), 0u);
+	EXPECT_EQ(CountGutterViolations(mesh, res, static_cast<int>(params.padding)), 0u);
 	for (size_t fi = 0; fi < mesh.faces.size(); ++fi) {
 		const float area = Mesh::ComputeTriangleDoubleArea2D(mesh.faceTexcoords[fi * 3 + 0], mesh.faceTexcoords[fi * 3 + 1], mesh.faceTexcoords[fi * 3 + 2]);
 		if (std::abs(signs[fi]) > 1e-6f)
 			EXPECT_GT(area * signs[fi], 0.f) << "face " << fi << " flipped its UV winding";
+	}
+}
+
+// Slanted chart edges cross texels at every fractional offset, and rotated and
+// unrotated charts nest against each other: a footprint mask that is not
+// rasterized on the page's texel grid (texel k spans [k, k+1]) under-reserves the
+// texels on one side of such edges and lets the packer close a gutter.
+TEST(PackAtlas, FootprintsKeepEveryGutterOnSlantedCharts)
+{
+	std::mt19937 rng(7);
+	std::uniform_real_distribution<float> leg(1.5f, 9.5f);
+	Mesh charts;
+	std::vector<unsigned> faceChart;
+	for (unsigned c = 0; c < 300; ++c) {
+		// right triangles, the right angle at each of the four bbox corners in turn
+		const float a = leg(rng), b = leg(rng);
+		const Mesh::TexCoord box[4] = {{0.f, 0.f}, {a, 0.f}, {a, b}, {0.f, b}};
+		const auto v = static_cast<Mesh::VIndex>(charts.vertices.size());
+		for (int k = 0; k < 3; ++k) {
+			charts.vertices.emplace_back(static_cast<float>(c), static_cast<float>(k), 0.f);
+			charts.faceTexcoords.push_back(box[(c + k) % 4]);
+		}
+		charts.faces.push_back({v, v + 1, v + 2});
+		faceChart.push_back(c);
+	}
+	for (const unsigned padding : {0u, 1u, 2u}) {
+		SCOPED_TRACE(padding);
+		Mesh mesh = charts;
+		AtlasParams params;
+		params.resolution = 256;
+		params.padding = padding;
+		const AtlasResult res = PackAtlas(mesh, faceChart, 300u, params);
+		EXPECT_EQ(CountGutterViolations(mesh, res, static_cast<int>(padding)), 0u);
 	}
 }
 
@@ -1265,6 +1334,8 @@ TEST(GenerateAtlas, FootprintsRaiseCoverageOnMeshPly)
 		const AtlasResult res = GenerateAtlas(mesh, pparams, aparams);
 		ASSERT_EQ(res.numPages, 1u);
 		coverage[fp] = res.coverage;
+		if (aparams.packFootprints)
+			EXPECT_EQ(CountGutterViolations(mesh, res, static_cast<int>(aparams.padding)), 0u);
 	}
 	std::printf("[GenerateAtlas] mesh.ply coverage: rects %.3f, footprints %.3f\n", coverage[0], coverage[1]);
 	EXPECT_GT(coverage[1], 1.3f * coverage[0]);
