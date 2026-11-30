@@ -1584,5 +1584,88 @@ TEST(MeshHolesTest, RemoveVerticesAndFillLeavesOutlineOpen)
 	EXPECT_TRUE(sheet.ValidateHalfMesh());
 }
 
+// Each refine flip sweep tests the edge a flip adds against its start-of-sweep
+// edge table, which cannot see the edges earlier flips of the sweep added: two
+// triangle-disjoint flips sharing both opposite corners both added the same
+// edge, leaving it on four patch triangles, and the patch was rejected (the hole
+// stayed open). Fixture: the faces around the rim of a 35-edge hole in a real
+// scan (every one is needed to reproduce); the band's other border is 14 edges.
+TEST(MeshHolesTest, HolePatchFlipsNeverAddAnEdgeTwice)
+{
+	// clang-format off: fixture tables, three vertices / eight faces per line
+	static constexpr float P[][3] = {
+	    {-95.2089767f, -17.7637081f, -42.0586853f}, {-95.2414246f, -17.7059803f, -42.1078491f}, {-94.9588928f, -17.7576809f, -41.9422226f},
+	    {-95.8582764f, -17.264122f, -42.208313f}, {-95.8052826f, -17.4785805f, -42.2423973f}, {-96.2833862f, -17.3138695f, -42.5843964f},
+	    {-97.644165f, -16.7008858f, -42.4971504f}, {-97.5613556f, -16.8190556f, -42.7766418f}, {-97.6506577f, -16.8105812f, -42.916687f},
+	    {-97.3491135f, -17.2267189f, -43.5500908f}, {-97.3888092f, -17.2176971f, -43.5612869f}, {-97.3815079f, -17.1425438f, -43.5308304f},
+	    {-97.5191269f, -16.8844604f, -43.0585175f}, {-95.2217102f, -17.6491508f, -42.105732f}, {-97.5171204f, -16.6631489f, -40.3585129f},
+	    {-97.6869659f, -16.6644974f, -42.0967102f}, {-97.8083267f, -16.6195698f, -40.4496841f}, {-96.9903412f, -16.7822227f, -40.5183792f},
+	    {-97.0183411f, -16.6958199f, -39.648716f}, {-95.7013931f, -17.3787537f, -42.0977173f}, {-95.4978867f, -17.4279137f, -42.0679321f},
+	    {-95.712616f, -17.3991566f, -42.1088104f}, {-97.4274445f, -16.731451f, -40.701355f}, {-97.0567551f, -16.7761116f, -40.8067551f},
+	    {-97.1515503f, -17.2162247f, -43.3546371f}, {-96.4431763f, -17.1766109f, -42.3091812f}, {-95.7739716f, -17.2353668f, -42.0833855f},
+	    {-97.7759705f, -16.5466423f, -42.4946899f}, {-97.484024f, -17.0782661f, -43.4590759f}, {-97.4956894f, -17.1800156f, -43.6237793f},
+	    {-97.6593246f, -17.1444607f, -43.7043152f}, {-96.602356f, -17.1854401f, -42.3738937f}, {-96.5857544f, -17.1632385f, -42.3597565f},
+	    {-97.6534576f, -17.1173019f, -43.6359863f}, {-97.5875168f, -16.7008972f, -42.3964806f}, {-96.9952927f, -16.8695126f, -42.2123413f},
+	    {-97.4760132f, -17.748148f, -44.4852486f}, {-97.6890106f, -16.5114899f, -42.2429848f}, {-95.3572083f, -17.531868f, -42.1459351f},
+	    {-96.5861511f, -17.1582241f, -42.3429642f}, {-96.3395996f, -17.1280251f, -42.0880547f}, {-96.4664917f, -17.0337467f, -42.1248016f},
+	    {-94.9688187f, -17.4938812f, -41.9871101f}, {-97.7476807f, -16.4243507f, -40.6087494f}, {-97.6863022f, -16.5110493f, -42.235878f},
+	    {-96.1142426f, -16.3026047f, -41.397789f}, {-97.4954071f, -16.4865265f, -42.0349884f}, {-96.7534943f, -17.0691338f, -42.3462677f},
+	    {-96.6577759f, -17.1881332f, -42.3977242f}, {-96.3247299f, -17.3000565f, -42.6397896f}, {-96.6510849f, -17.4349442f, -42.612606f},
+	    {-96.9313354f, -17.4490471f, -42.9800034f}, {-95.6045227f, -17.2825451f, -42.0368156f},
+	};
+	static constexpr Mesh::VIndex F[][3] = {
+	    {0, 1, 2}, {3, 4, 5}, {6, 7, 8}, {9, 10, 11}, {8, 7, 12}, {13, 2, 1}, {14, 15, 16}, {17, 14, 18},
+	    {19, 20, 21}, {15, 14, 22}, {3, 21, 4}, {14, 23, 22}, {24, 9, 11}, {25, 26, 3}, {8, 27, 6}, {28, 29, 30},
+	    {23, 15, 22}, {17, 23, 14}, {31, 32, 25}, {28, 8, 12}, {28, 33, 8}, {21, 26, 19}, {21, 3, 26}, {34, 23, 35},
+	    {34, 15, 23}, {36, 10, 9}, {15, 34, 37}, {20, 1, 38}, {20, 13, 1}, {29, 11, 10}, {29, 28, 11}, {27, 34, 6},
+	    {27, 37, 34}, {39, 40, 32}, {39, 41, 40}, {42, 13, 20}, {42, 2, 13}, {35, 43, 44}, {35, 23, 43}, {40, 25, 32},
+	    {45, 43, 23}, {46, 35, 44}, {46, 41, 35}, {47, 35, 41}, {39, 47, 41}, {38, 21, 20}, {30, 33, 28}, {5, 48, 31},
+	    {5, 49, 48}, {50, 49, 5}, {50, 51, 49}, {49, 9, 24}, {49, 51, 9}, {25, 5, 31}, {25, 3, 5}, {19, 52, 20},
+	    {19, 26, 52},
+	};
+	// clang-format on
+	Mesh m;
+	for (const auto& p : P)
+		m.vertices.emplace_back(p[0], p[1], p[2]);
+	for (const auto& f : F)
+		m.faces.emplace_back(f[0], f[1], f[2]);
+	ASSERT_EQ(CountBoundaryLoops(m), 2u);
+
+	EXPECT_EQ(m.CloseHoles(35), 2u);
+	EXPECT_TRUE(m.ValidateHalfMesh());
+	EXPECT_TRUE(m.IsWatertight());
+}
+
+// A refine collapse must not join two rim vertices that the parent mesh already
+// joins through its interior: that edge would sit on three faces and the patch
+// would be rejected. Six holes of the challenge fixture (64 to 96 edges) stay
+// open without that guard; every loop left open within the size cap outlines an
+// isolated fragment of at most three faces.
+TEST(MeshHolesTest, RealMeshHolesUpToCapAllClose)
+{
+	Mesh m;
+	ASSERT_TRUE(m.Load(TestMeshPath())) << "could not load " << TestMeshPath();
+	const unsigned maxEdges = 100;
+	m.CloseHoles(maxEdges);
+	EXPECT_TRUE(m.ValidateHalfMesh());
+
+	std::vector<std::vector<Mesh::VIndex>> holes;
+	m.halfMesh.EnumerateHoles(holes);
+	std::vector<Mesh::FIndex> component;
+	m.halfMesh.ConnectedComponents(component);
+	std::map<Mesh::FIndex, unsigned> componentFaces;
+	for (const Mesh::FIndex c : component)
+		++componentFaces[c];
+	for (const auto& hole : holes) {
+		if (hole.size() > maxEdges)
+			continue;
+		Mesh::FIndex face = math::NO_ID;
+		for (const Mesh::FIndex f : m.halfMesh.VAdjacentFaces(hole[0]))
+			face = f;
+		ASSERT_NE(face, math::NO_ID);
+		EXPECT_LE(componentFaces[component[face]], 3u) << "a " << hole.size() << "-edge hole stayed open";
+	}
+}
+
 } // namespace
 } // namespace halfmesh

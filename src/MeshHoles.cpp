@@ -51,12 +51,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <numbers>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -448,6 +450,25 @@ class HoleFilling
 
 	double EdgeLen(int a, int b) const { return (points[a] - points[b]).norm(); }
 
+	// Edges added by the flips of the current sweep. A sweep tests each new edge
+	// against its start-of-sweep table, which cannot see them, and two
+	// triangle-disjoint flips can share both opposite corners: both would add the
+	// same edge, leaving it on four triangles, and the patch is then rejected.
+	using EdgeSet = std::unordered_set<std::uint64_t>;
+	static std::uint64_t EdgeId(int x, int y)
+	{
+		const EdgeKey k(x, y);
+		return (static_cast<std::uint64_t>(k.a) << 32) | static_cast<std::uint32_t>(k.b);
+	}
+
+	// May a flip add edge c-d? Not if c and d are already joined: in the patch
+	// (the sweep's table, or an edge an earlier flip of the sweep added) or
+	// through the parent mesh's interior.
+	bool FlipEdgeFree(const std::vector<EdgeEntry>& tbl, const EdgeSet& added, int c, int d) const
+	{
+		return !EdgeExists(tbl, c, d) && !added.contains(EdgeId(c, d)) && !(c < nb && d < nb && IsInteriorEdge(c, d));
+	}
+
 	// -----------------------------------------------------------------------
 	// Refine — isotropic remeshing of the patch (PMP refine()).
 	// -----------------------------------------------------------------------
@@ -826,8 +847,10 @@ class HoleFilling
 		for (int i = 0; i < nb; ++i)
 			bseed[i] = static_cast<int>(hm->VDegree(parentVidx[i])) - 2;
 		std::vector<EdgeEntry> tbl;
+		EdgeSet added;
 		for (int pass = 0; pass < 10; ++pass) {
 			BuildEdgeTable(tbl);
+			added.clear();
 			std::vector<int> valence(points.size(), 0);
 			for (int i = 0; i < nb; ++i)
 				valence[i] = bseed[i];
@@ -853,13 +876,14 @@ class HoleFilling
 				const int d = OppositeCorner(t1, a, b);
 				if (c < 0 || d < 0 || c == d)
 					continue;
-				if (EdgeExists(tbl, c, d) || (c < nb && d < nb && IsInteriorEdge(c, d)))
-					continue; // new edge already present in patch or parent mesh
+				if (!FlipEdgeFree(tbl, added, c, d))
+					continue;
 				if (!FlipImprovesValence(a, b, c, d, valence))
 					continue;
 				if (!FlipGeometryOk(t0, t1, a, b, c, d))
 					continue;
 				DoFlip(t0, t1, a, b, c, d);
+				added.insert(EdgeId(c, d));
 				triDirty[t0] = triDirty[t1] = 1;
 				--valence[a];
 				--valence[b];
@@ -970,6 +994,7 @@ class HoleFilling
 		const double aa = std::cos(170.0 * std::numbers::pi / 180.0);
 		std::vector<EdgeEntry> tbl;
 		BuildEdgeTable(tbl);
+		EdgeSet added;
 		std::vector<char> triDirty(tris.size(), 0);
 		for (const auto& e : tbl) {
 			if (e.count != 2)
@@ -990,11 +1015,12 @@ class HoleFilling
 			const double a1 = (points[a] - points[vd]).normalized().dot((points[b] - points[vd]).normalized());
 			const double amin = std::min(a0, a1);
 			if (amin < aa) {
-				if (EdgeExists(tbl, vb, vd) || (vb < nb && vd < nb && IsInteriorEdge(vb, vd)))
+				if (!FlipEdgeFree(tbl, added, vb, vd))
 					continue;
 				if (!FlipGeometryOk(t0, t1, a, b, vb, vd))
 					continue;
 				DoFlip(t0, t1, a, b, vb, vd);
+				added.insert(EdgeId(vb, vd));
 				triDirty[t0] = triDirty[t1] = 1;
 			}
 		}
