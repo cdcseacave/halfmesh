@@ -56,6 +56,8 @@ namespace detail {
 std::vector<Mesh::FIndex> ComputeSegmentationSeeds(Mesh& mesh, const ParametrizeParams& params);
 // Test-only seam defined in src/Parametrize.cpp: the boundary loops of a chart.
 std::vector<std::vector<int>> AllBoundaryLoopsForTest(const std::vector<Eigen::Vector3i>& faces, int numVerts);
+// Test-only seam defined in src/Parametrize.cpp: CutChartToDisk on a chart, in place.
+bool CutChartToDiskForTest(std::vector<Eigen::Vector3d>& verts, std::vector<Eigen::Vector3i>& faces);
 } // namespace detail
 
 namespace {
@@ -692,7 +694,7 @@ TEST(Parametrize, BoundaryLoopsSplitAtPinch)
 	EXPECT_EQ(loops[1], (std::vector<int>{3, 8, 5}));
 }
 
-TEST(Parametrize, EdgeCaseGuards_BadFaceChartNegativeSeedAndPinchedChart)
+TEST(Parametrize, EdgeCaseGuards_BadFaceChartAndNegativeSeed)
 {
 	Mesh tri;
 	tri.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
@@ -718,19 +720,102 @@ TEST(Parametrize, EdgeCaseGuards_BadFaceChartNegativeSeedAndPinchedChart)
 		EXPECT_GE(nc, 1u);
 		EXPECT_EQ(fc.size(), sphere.faces.size());
 	}
+}
 
-	// Pinched chart (two lobes meeting at vertex 0) flattens cleanly via ParametrizeCharts.
+// nx*ny quads (two triangles each) on a shallow dome, minus the quads `holes`.
+Mesh HoleyDome(int nx, int ny, const std::vector<std::pair<int, int>>& holes)
+{
+	Mesh m;
+	for (int j = 0; j <= ny; ++j)
+		for (int i = 0; i <= nx; ++i)
+			m.vertices.emplace_back(float(i), float(j), 0.05f * float((i - nx / 2) * (i - nx / 2) + (j - ny / 2) * (j - ny / 2)));
+	const auto v = [&](int i, int j) { return static_cast<Mesh::VIndex>(j * (nx + 1) + i); };
+	for (int j = 0; j < ny; ++j)
+		for (int i = 0; i < nx; ++i)
+			if (std::find(holes.begin(), holes.end(), std::make_pair(i, j)) == holes.end()) {
+				m.faces.emplace_back(v(i, j), v(i + 1, j), v(i + 1, j + 1));
+				m.faces.emplace_back(v(i, j), v(i + 1, j + 1), v(i, j + 1));
+			}
+	return m;
+}
+
+// Charts whose boundary loops touch at pinch vertices. cutToDisk must open every
+// connected one into a single disk (a chord cut between two loops that meet at a
+// pinch, directly or through a third loop, would sever it instead) and leave a
+// bowtie, which falls apart at its pinch, to the multi-loop path; either way every
+// face ships finite, unflipped and overlap-free.
+TEST(Parametrize, CutToDiskPinchedCharts)
+{
+	Mesh bowtie = HoleyDome(2, 2, {}); // + a copy turned out of plane, sharing vertex 0
+	const auto nv = static_cast<Mesh::VIndex>(bowtie.vertices.size());
+	const size_t nf = bowtie.faces.size();
+	for (Mesh::VIndex k = 0; k < nv; ++k)
+		bowtie.vertices.emplace_back(-bowtie.vertices[k].x(), -0.6f * bowtie.vertices[k].y(), 0.8f * bowtie.vertices[k].y());
+	for (size_t f = 0; f < nf; ++f) {
+		Mesh::Face g = bowtie.faces[f];
+		for (int k = 0; k < 3; ++k)
+			g[k] = g[k] == 0 ? 0 : g[k] + nv;
+		bowtie.faces.push_back(g);
+	}
+	const struct
 	{
-		Mesh pinched;
-		pinched.vertices = {
-		    {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {-1, 0, 0}, {0, -1, 0}};
-		pinched.faces = {{0, 1, 2}, {0, 3, 4}};
-		std::vector<unsigned> fc = {0u, 0u};
-		ParametrizeParams p;
-		ParametrizeCharts(pinched, fc, 1u, p);
-		ASSERT_EQ(pinched.faceTexcoords.size(), 6u);
-		for (const auto& uv : pinched.faceTexcoords)
-			EXPECT_TRUE(uv.allFinite());
+		const char* name;
+		Mesh mesh;
+		bool disk;
+	} cases[] = {
+	    {"notch and hole touching", HoleyDome(3, 3, {{0, 0}, {1, 1}}), true},
+	    {"pinch plus a separate hole", HoleyDome(5, 5, {{0, 0}, {1, 1}, {3, 3}}), true},
+	    {"notch-hole-hole pinch chain", HoleyDome(6, 6, {{0, 0}, {1, 1}, {2, 1}, {3, 2}}), true},
+	    {"two holes touching", HoleyDome(4, 4, {{1, 1}, {2, 2}}), true},
+	    {"bowtie", bowtie, false},
+	};
+	for (const auto& c : cases) {
+		SCOPED_TRACE(c.name);
+		std::vector<Eigen::Vector3d> verts;
+		for (const auto& p : c.mesh.vertices)
+			verts.push_back(p.cast<double>());
+		std::vector<Eigen::Vector3i> faces;
+		for (const auto& f : c.mesh.faces)
+			faces.emplace_back(int(f[0]), int(f[1]), int(f[2]));
+		EXPECT_EQ(detail::CutChartToDiskForTest(verts, faces), c.disk);
+		if (c.disk) { // the cut chart: one boundary loop, Euler characteristic 1, one manifold piece
+			EXPECT_EQ(detail::AllBoundaryLoopsForTest(faces, int(verts.size())).size(), 1u);
+			std::vector<char> used(verts.size(), 0);
+			std::vector<std::pair<int, int>> edges;
+			Mesh cut;
+			for (const auto& p : verts)
+				cut.vertices.emplace_back(p.cast<float>());
+			for (const auto& f : faces) {
+				cut.faces.emplace_back(f.cast<Mesh::VIndex>());
+				for (int k = 0; k < 3; ++k) {
+					used[f[k]] = 1;
+					edges.push_back(std::minmax(f[k], f[(k + 1) % 3]));
+				}
+			}
+			std::sort(edges.begin(), edges.end());
+			const auto numEdges = std::unique(edges.begin(), edges.end()) - edges.begin();
+			EXPECT_EQ(std::count(used.begin(), used.end(), 1) - numEdges + long(faces.size()), 1);
+			cut.RemoveUnreferencedVertices();
+			ASSERT_TRUE(cut.halfMesh.Build(cut)); // manifold: no pinch left
+			std::vector<Mesh::FIndex> comp;
+			EXPECT_EQ(cut.halfMesh.ConnectedComponents(comp), 1u);
+		}
+		for (const bool cutToDisk : {false, true}) {
+			SCOPED_TRACE(cutToDisk ? "cutToDisk" : "multi-loop");
+			Mesh m = c.mesh;
+			const std::vector<unsigned> fc(m.faces.size(), 0u);
+			ParametrizeParams p;
+			p.cutToDisk = cutToDisk;
+			ParametrizeCharts(m, fc, 1u, p);
+			int bad = 0;
+			for (size_t f = 0; f < m.faces.size(); ++f) {
+				const Mesh::TexCoord& a = m.faceTexcoords[f * 3];
+				const Mesh::TexCoord b = m.faceTexcoords[f * 3 + 1] - a, d = m.faceTexcoords[f * 3 + 2] - a;
+				bad += !(double(b.x()) * d.y() - double(d.x()) * b.y() > 0.0); // flipped, degenerate or NaN
+			}
+			EXPECT_EQ(bad, 0);
+			EXPECT_EQ(ChartOverlapTexels(m, fc, 0, 512), 0);
+		}
 	}
 }
 
