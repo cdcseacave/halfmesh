@@ -59,6 +59,30 @@ static bool LoadTestMesh(Mesh& m)
 }
 
 // ---------------------------------------------------------------------------
+// Helper: catenoid tube x=cosh(v)cos u, y=cosh(v)sin u, z=v, v in [-vmax, vmax];
+// closed in u, open rims. A minimal surface: H ~ 0, K < 0 everywhere.
+// ---------------------------------------------------------------------------
+static Mesh Catenoid(int NU, int NV, float vmax)
+{
+	Mesh m;
+	for (int j = 0; j <= NV; ++j) {
+		const float v = -vmax + 2.f * vmax * static_cast<float>(j) / static_cast<float>(NV);
+		const float ch = std::cosh(v);
+		for (int i = 0; i < NU; ++i) {
+			const float u = 2.f * static_cast<float>(M_PI) * static_cast<float>(i) / static_cast<float>(NU);
+			m.vertices.emplace_back(ch * std::cos(u), ch * std::sin(u), v);
+		}
+	}
+	auto vid = [&](int i, int j) { return static_cast<Mesh::VIndex>(j * NU + (i % NU)); };
+	for (int j = 0; j < NV; ++j)
+		for (int i = 0; i < NU; ++i) {
+			m.faces.emplace_back(Mesh::Face{vid(i, j), vid(i + 1, j), vid(i + 1, j + 1)});
+			m.faces.emplace_back(Mesh::Face{vid(i, j), vid(i + 1, j + 1), vid(i, j + 1)});
+		}
+	return m;
+}
+
+// ---------------------------------------------------------------------------
 // Helper: compute per-edge lengths and return {min, max, mean}
 // ---------------------------------------------------------------------------
 struct EdgeStats
@@ -860,24 +884,7 @@ TEST(MeshRemesh, AdaptiveSizingImprovesFidelityPerFace)
 // ---------------------------------------------------------------------------
 TEST(MeshRemesh, AdaptiveSizingRefinesSaddleRegions)
 {
-	// Catenoid tube: x=cosh(v)cos u, y=cosh(v)sin u, z=v; closed in u, open rims.
-	Mesh input;
-	const int NU = 48, NV = 20;
-	const float vmax = 0.9f;
-	for (int j = 0; j <= NV; ++j) {
-		const float v = -vmax + 2.f * vmax * static_cast<float>(j) / static_cast<float>(NV);
-		const float ch = std::cosh(v);
-		for (int i = 0; i < NU; ++i) {
-			const float u = 2.f * static_cast<float>(M_PI) * static_cast<float>(i) / static_cast<float>(NU);
-			input.vertices.emplace_back(ch * std::cos(u), ch * std::sin(u), v);
-		}
-	}
-	auto vid = [&](int i, int j) { return static_cast<Mesh::VIndex>(j * NU + (i % NU)); };
-	for (int j = 0; j < NV; ++j)
-		for (int i = 0; i < NU; ++i) {
-			input.faces.emplace_back(Mesh::Face{vid(i, j), vid(i + 1, j), vid(i + 1, j + 1)});
-			input.faces.emplace_back(Mesh::Face{vid(i, j), vid(i + 1, j + 1), vid(i, j + 1)});
-		}
+	const Mesh input = Catenoid(48, 20, 0.9f);
 	Mesh tmp = input;
 	tmp.ListHalfEdges();
 	const float base = static_cast<float>(ComputeEdgeStats(tmp).meanLen);
@@ -907,9 +914,8 @@ TEST(MeshRemesh, AdaptiveSizingRefinesSaddleRegions)
 		}
 	std::cout << "[SaddleFidelity] worst interior edge-midpoint dist to surface=" << worst << "\n";
 	// |H|-only sizing coarsens the whole minimal surface (dist ~0.11);
-	// kappaMax keeps it refined (dist ~0.064 after fixing ImproveValence crease
-	// tracking so smooth doesn't stall on spurious near-rim marks).
-	EXPECT_LT(worst, 0.075) << "adaptive sizing left the saddle surface under-refined";
+	// kappaMax keeps it refined.
+	EXPECT_LT(worst, 0.06) << "adaptive sizing left the saddle surface under-refined";
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,32 +1300,38 @@ TEST(MeshRemesh, SizingFieldIntersectsCurvature)
 	EXPECT_EQ(refused.faces.size(), curvatureOnly);
 }
 
+// ImproveValence must carry the boundary/crease marks of the four perimeter edges
+// across EFlip and clear the new diagonal: a mark left on the wrong slot pins or
+// misclassifies vertices in the TangentialSmoothing pass that reads them next.
 TEST(MeshRemesh, ImproveValencePreservesCreaseAndBoundaryMarks)
 {
-	// Two triangular wedges forming a 90-degree crease along edge (0,2), with an
-	// interior quad (0,2)-(2,1) / (0,3,2) whose diagonal is flipped when valence
-	// favours it: crease/boundary marks on adjacent perimeter edges must stay intact.
-	Mesh m;
-	m.vertices = {
-	    {0.f, 0.f, 0.f}, // 0
-	    {1.f, 0.f, 0.f}, // 1
-	    {1.f, 1.f, 0.f}, // 2
-	    {0.f, 1.f, 0.f}, // 3
-	    {0.f, 0.f, 1.f}, // 4 (sharp wall along edge 0-3)
-	    {0.f, 1.f, 1.f}, // 5
+	struct Case
+	{
+		const char* name;
+		Mesh mesh;
+		float edgeScale; // target edge length / input mean edge length
+		bool adaptive;
 	};
-	m.faces = {
-	    {0, 1, 2}, {0, 2, 3}, {0, 3, 5}, {0, 5, 4}};
-	Mesh::RemeshParams p;
-	p.SetEdgeLength(1.5f);
-	p.iterations = 2;
-	p.smoothTangential = true;
-	p.featureCorners = true;
-	p.thCreaseCosAngle = 0.5f;
-	m.RemeshIsotropic(p);
-	EXPECT_TRUE(m.ValidateInvariants());
-	for (const auto& v : m.vertices)
-		EXPECT_TRUE(v.allFinite());
+	// open rims + coarse-mesh creases; a boundary-only plane; a sharp-edged box
+	Case cases[] = {
+	    {"catenoid", Catenoid(48, 20, 0.9f), 4.f, true},
+	    {"grid", hmtest::corpus::GridPlane(12), 2.f, false},
+	    {"cube", hmtest::corpus::CubeMesh(), 0.5f, false},
+	};
+	for (Case& c : cases) {
+		SCOPED_TRACE(c.name);
+		Mesh& m = c.mesh;
+		Mesh::RemeshParams p;
+		p.SetEdgeLength(m.ComputeMeanEdgeLength() * c.edgeScale);
+		p.iterations = 5;
+		if (c.adaptive)
+			p.SetAdaptive(0.02f, 0.25f, 6.f);
+		Mesh::RemeshStats stats;
+		m.RemeshIsotropic(p, &stats);
+		EXPECT_GT(stats.flipCount, 0u);
+		EXPECT_EQ(stats.featureMarkErrors, 0u);
+		EXPECT_TRUE(m.ValidateHalfMesh());
+	}
 }
 
 TEST(MeshRemesh, ExtremeCoordsAndDegenerateFaceDoNotHangOrNaN)
