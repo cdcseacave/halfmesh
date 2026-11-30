@@ -108,15 +108,17 @@ inline bool FlipImprovesValence(int va, int vb, int vc, int vd,
 // ---------------------------------------------------------------------------
 // FairMesh
 // Fair `points` in place by minimising a k-harmonic energy with a Laplacian L:
-// k=1 is the membrane energy ||L x||^2 (area minimising, the classic umbrella
-// relaxation), k=2 is the thin-plate energy ||D^-1 L x||^2 (curvature
-// minimising — PMP's minimize_curvature, using the row-normalised Laplacian
-// L_tilde = D^-1 L so mixed/extreme triangle weights cannot swamp the solve).
-// Vertices flagged in `locked` are held fixed (Dirichlet), the rest solved via
-// Eigen SimplicialLDLT after centring on the locked centroid. Deterministic
-// (vertex-index ordering, fixed sparsity). Returns false (positions left
-// unchanged) if there are no free vertices or the SPD solve fails, so callers
-// can fall back gracefully.
+// k=1 is the membrane (Dirichlet) energy x^T L x, i.e. L x = 0 at the free
+// vertices (area minimising, the classic umbrella relaxation); k=2 is the
+// thin-plate energy ||D^-1 L x||^2 (curvature minimising — PMP's
+// minimize_curvature, using the row-normalised Laplacian L_tilde = D^-1 L so
+// mixed/extreme triangle weights cannot swamp the solve). Vertices flagged in
+// `locked` are held fixed (Dirichlet), the rest solved via Eigen SimplicialLDLT
+// in coordinates centred on the locked centroid, for every k, so the solve's
+// rounding scales with the patch size rather than the distance from the
+// origin. Deterministic (vertex-index ordering, fixed sparsity). Returns false
+// (positions left unchanged) if there are no free vertices or the SPD solve
+// fails, so callers can fall back gracefully.
 //
 // `cotangent` selects the edge weights of L: false = the uniform (unit) graph
 // Laplacian (used by the k=1 tangential relaxation, which relies on uniform
