@@ -962,6 +962,49 @@ TEST(MeshHolesTest, CloseHolesOutlineThreshold)
 	}
 }
 
+// RemoveVerticesAndFill judges the loops its removal opens by the same rule:
+// taking a tetrahedron's apex leaves the base triangle outlined by its own loop,
+// and a pole of a squat octahedron a near-flat pyramid (share 0.99), while a
+// regular octahedron's pole opens a hole (share 0.58). Loops opened in one call
+// are judged each against its own component.
+TEST(MeshHolesTest, RemoveVerticesAndFillLeavesOutlinesOpen)
+{
+	const auto octahedron = [](float bottom) {
+		Mesh m;
+		m.vertices = {{0.f, 0.f, 1.f}, {0.f, 0.f, -bottom}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {-1.f, 0.f, 0.f}, {0.f, -1.f, 0.f}};
+		m.faces = {{0, 2, 3}, {0, 3, 4}, {0, 4, 5}, {0, 5, 2}, {1, 3, 2}, {1, 4, 3}, {1, 5, 4}, {1, 2, 5}};
+		return m;
+	};
+	Mesh tetrahedron;
+	tetrahedron.vertices = {{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}};
+	tetrahedron.faces = {{0, 2, 1}, {0, 1, 3}, {0, 3, 2}, {1, 2, 3}};
+	Mesh both = octahedron(1.f);
+	AppendFragment(both, tetrahedron.vertices, tetrahedron.faces);
+
+	struct Case
+	{
+		const char* name;
+		Mesh mesh;
+		std::vector<Mesh::VIndex> removes;
+		unsigned filled;
+		size_t faces;
+	};
+	const Case cases[] = {
+	    {"tetrahedron apex", tetrahedron, {3}, 0u, 1u},
+	    {"octahedron pole", octahedron(1.f), {0}, 1u, 6u},
+	    {"squat octahedron pole", octahedron(0.1f), {0}, 0u, 4u},
+	    {"both apexes in one call", both, {0, 9}, 1u, 7u},
+	};
+	for (const Case& c : cases) {
+		SCOPED_TRACE(c.name);
+		Mesh m = c.mesh;
+		EXPECT_EQ(m.RemoveVerticesAndFill(c.removes), c.filled);
+		EXPECT_EQ(m.faces.size(), c.faces);
+		EXPECT_EQ(CountCoincidentFaces(m), 0u);
+		EXPECT_TRUE(m.ValidateHalfMesh());
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 4b. Parallel fill determinism: closing many holes in one call runs the fills
 // on a thread pool and harvests them in a fixed order, so two runs of the same

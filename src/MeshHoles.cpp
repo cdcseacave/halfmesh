@@ -1292,56 +1292,21 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 // side tall).
 constexpr double OUTLINE_AREA_SHARE = 0.75;
 
-// Per loop of 3..maxHoleEdges vertices: does it outline its component (see
-// OUTLINE_AREA_SHARE)? Other loops are never filled and come back false.
-static std::vector<char> OutlineLoops(const HalfMesh& hm,
-                                      const std::vector<Mesh::Vertex>& vertices,
-                                      const std::vector<BoundaryLoop>& loops,
-                                      unsigned maxHoleEdges)
+// Does a loop outline its component (see OUTLINE_AREA_SHARE)? The component's
+// area is accumulated from the loop's face only until it rules the loop out, so a
+// small hole in a large surface costs the few faces around it rather than the
+// component; a flood that exhausts its component caches the area for its other
+// loops. The partial sums grow monotonically, so stopping early gives the verdict
+// the full sum would.
+class OutlineRule
 {
-	std::vector<char> outline(loops.size(), 0);
-	const auto fillable = [maxHoleEdges](const BoundaryLoop& loop) {
-		return loop.verts.size() >= 3 && loop.verts.size() <= maxHoleEdges && loop.oppFace != math::NO_ID;
-	};
-	if (std::none_of(loops.begin(), loops.end(), fillable))
-		return outline;
-	// the area of the component of a loop's face, flood-filled the first time it is
-	// asked for: a component holding no candidate loop is never visited
-	std::vector<Mesh::FIndex> component(hm.FSize(), math::NO_ID);
-	std::vector<double> componentArea;
-	std::vector<Mesh::FIndex> stack;
-	const auto areaOf = [&](Mesh::FIndex seed) {
-		if (component[seed] != math::NO_ID)
-			return componentArea[component[seed]];
-		const Mesh::FIndex id = static_cast<Mesh::FIndex>(componentArea.size());
-		double area = 0.0;
-		component[seed] = id;
-		stack.push_back(seed);
-		while (!stack.empty()) {
-			const Mesh::FIndex f = stack.back();
-			stack.pop_back();
-			const HalfMesh::Face face = hm.F(f);
-			const Eigen::Vector3d a = vertices[face[0]].cast<double>();
-			const Eigen::Vector3d b = vertices[face[1]].cast<double>();
-			const Eigen::Vector3d c = vertices[face[2]].cast<double>();
-			area += 0.5 * (b - a).cross(c - a).norm();
-			const HalfMesh::HIndex start = hm.FHalfedge(f);
-			HalfMesh::HIndex he = start;
-			do {
-				const Mesh::FIndex g = hm.HeFace(hm.HeTwin(he));
-				if (g != math::NO_ID && component[g] == math::NO_ID) {
-					component[g] = id;
-					stack.push_back(g);
-				}
-			} while ((he = hm.HeNext(he)) != start);
-		}
-		componentArea.push_back(area);
-		return area;
-	};
-	for (std::size_t idxLoop = 0; idxLoop < loops.size(); ++idxLoop) {
-		const BoundaryLoop& loop = loops[idxLoop];
-		if (!fillable(loop))
-			continue;
+	public:
+	OutlineRule(const HalfMesh& hm, const std::vector<Mesh::Vertex>& vertices) :
+	    hm(hm), vertices(vertices) {}
+	bool Outlines(const BoundaryLoop& loop)
+	{
+		if (loop.oppFace == math::NO_ID)
+			return false;
 		// measured about the loop centroid so far-from-origin loops keep precision
 		Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
 		for (const Mesh::VIndex vertex : loop.verts)
@@ -1353,11 +1318,55 @@ static std::vector<char> OutlineLoops(const HalfMesh& hm,
 			const Eigen::Vector3d q = vertices[loop.verts[(k + 1) % loop.verts.size()]].cast<double>() - centroid;
 			vectorArea += 0.5 * p.cross(q);
 		}
-		const double area = areaOf(loop.oppFace);
-		outline[idxLoop] = area > 0 && vectorArea.norm() >= OUTLINE_AREA_SHARE * area;
+		const double loopArea = vectorArea.norm();
+		const double area = ComponentAreaUpTo(loop.oppFace, loopArea);
+		return area > 0 && loopArea >= OUTLINE_AREA_SHARE * area;
 	}
-	return outline;
-}
+
+	private:
+	// the area of the seed's component, or any partial sum already too large for
+	// a loop of `loopArea` to outline
+	double ComponentAreaUpTo(Mesh::FIndex seed, double loopArea)
+	{
+		if (stamp.empty())
+			stamp.assign(hm.FSize(), 0);
+		if (componentArea[stamp[seed]] >= 0)
+			return componentArea[stamp[seed]];
+		const unsigned id = static_cast<unsigned>(componentArea.size());
+		componentArea.push_back(-1);
+		double area = 0.0;
+		stamp[seed] = id;
+		stack.assign(1, seed);
+		while (!stack.empty()) {
+			if (OUTLINE_AREA_SHARE * area > loopArea)
+				return area; // not cached: the flood stopped short of the component
+			const Mesh::FIndex f = stack.back();
+			stack.pop_back();
+			const HalfMesh::Face face = hm.F(f);
+			const Eigen::Vector3d a = vertices[face[0]].cast<double>();
+			const Eigen::Vector3d b = vertices[face[1]].cast<double>();
+			const Eigen::Vector3d c = vertices[face[2]].cast<double>();
+			area += 0.5 * (b - a).cross(c - a).norm();
+			const HalfMesh::HIndex start = hm.FHalfedge(f);
+			HalfMesh::HIndex he = start;
+			do {
+				const Mesh::FIndex g = hm.HeFace(hm.HeTwin(he));
+				if (g != math::NO_ID && stamp[g] != id) {
+					stamp[g] = id;
+					stack.push_back(g);
+				}
+			} while ((he = hm.HeNext(he)) != start);
+		}
+		componentArea[id] = area;
+		return area;
+	}
+
+	const HalfMesh& hm;
+	const std::vector<Mesh::Vertex>& vertices;
+	std::vector<unsigned> stamp; // per face: the last flood that reached it
+	std::vector<double> componentArea{-1}; // per flood: its component's area, -1 if cut short
+	std::vector<Mesh::FIndex> stack;
+};
 
 // A boundary loop that visits a vertex twice pinches the surface there and has no
 // triangulation, so every filler has to reject it. Tested with one reusable stamp
@@ -1424,15 +1433,15 @@ unsigned Mesh::CloseHoles(unsigned maxHoleEdges,
 	// and must not repeat a vertex. Components are labelled after the build has
 	// split non-manifold vertices, so a triangle pinched to another rim by one
 	// vertex is an isolated component.
-	const std::vector<char> outline = OutlineLoops(halfMesh, vertices, loops, maxHoleEdges);
 	std::vector<unsigned> candidates;
 	candidates.reserve(loops.size());
 	LoopSimplicity simplicity(vertices.size());
+	OutlineRule outline(halfMesh, vertices);
 	for (unsigned idxLoop = 0; idxLoop < loops.size(); ++idxLoop) {
 		const BoundaryLoop& loop = loops[idxLoop];
-		if (loop.verts.size() < 3 || loop.verts.size() > maxHoleEdges || outline[idxLoop])
+		if (loop.verts.size() < 3 || loop.verts.size() > maxHoleEdges)
 			continue;
-		if (simplicity.IsSimple(loop.verts))
+		if (simplicity.IsSimple(loop.verts) && !outline.Outlines(loop))
 			candidates.push_back(idxLoop);
 	}
 	const unsigned closed = FillBoundaryLoops(*this, loops, candidates, holesFaces);
@@ -1591,12 +1600,12 @@ unsigned Mesh::RemoveVerticesAndFill(std::vector<VIndex> vertexRemoves)
 
 	std::vector<BoundaryLoop> loops;
 	EnumerateBoundaryLoops(halfMesh, vertices, loops);
-	const std::vector<char> outline = OutlineLoops(halfMesh, vertices, loops, std::numeric_limits<unsigned>::max());
 	std::vector<unsigned> candidates;
 	LoopSimplicity simplicity(halfMesh.VSize());
+	OutlineRule outline(halfMesh, vertices);
 	for (unsigned idxLoop = 0; idxLoop < loops.size(); ++idxLoop) {
 		const BoundaryLoop& loop = loops[idxLoop];
-		if (loop.verts.size() < 3 || outline[idxLoop] || !simplicity.IsSimple(loop.verts))
+		if (loop.verts.size() < 3 || !simplicity.IsSimple(loop.verts))
 			continue;
 		uint8_t seen = 0;
 		for (std::size_t i = 0; i < loop.verts.size(); ++i) {
@@ -1607,8 +1616,10 @@ unsigned Mesh::RemoveVerticesAndFill(std::vector<VIndex> vertexRemoves)
 				seen |= flags->second;
 		}
 		// a hole this call opened: at least one newly exposed edge, and nothing
-		// tying the loop back to a boundary that was already open
-		if ((seen & EDGE_EXPOSED) != 0 && (seen & (EDGE_WAS_BOUNDARY | EDGE_EXPOSED_AT_BOUNDARY)) == 0)
+		// tying the loop back to a boundary that was already open; as in
+		// CloseHoles, a loop outlining its component is no hole (tested last, on
+		// the opened loops only, so the cost follows the removal)
+		if ((seen & EDGE_EXPOSED) != 0 && (seen & (EDGE_WAS_BOUNDARY | EDGE_EXPOSED_AT_BOUNDARY)) == 0 && !outline.Outlines(loop))
 			candidates.emplace_back(idxLoop);
 	}
 	// Span the exposed loops without refining: this path decimates, so re-adding

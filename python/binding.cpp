@@ -346,7 +346,7 @@ PYBIND11_MODULE(_halfmesh, m)
 			removes.push_back(static_cast<Mesh::VIndex>(idx));
 		}
 		RequireIndexStableBuild(mesh, "vertex_indices");
-		return ArraysWithCount(mesh, [&removes](Mesh& self) { return self.RemoveVerticesAndFill(std::move(removes)); }); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_indices"), "Remove the given vertices with their incident faces, then close only the holes that removal created (Liepa triangulation, no refinement, so the vertex count always shrinks). Pre-existing holes stay open, as does a removed region reaching an existing boundary. Returns (vertices, faces, filled).");
+		return ArraysWithCount(mesh, [&removes](Mesh& self) { return self.RemoveVerticesAndFill(std::move(removes)); }); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_indices"), "Remove the given vertices with their incident faces, then close only the holes that removal created (Liepa triangulation, no refinement, so the vertex count always shrinks). Pre-existing holes stay open, as does a removed region reaching an existing boundary or a created loop that outlines its own connected component. Returns (vertices, faces, filled).");
 
 	m.def("remove_small_components", [](const VertArray& v, const FaceArray& f, unsigned min_faces) {
 		Mesh mesh = MeshFromArrays(v, f);

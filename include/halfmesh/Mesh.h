@@ -463,7 +463,9 @@ class Mesh
 	// closed boundary loops created by that removal using Liepa triangulation.
 	// The patch is not refined, so no vertex is added: this path decimates, and
 	// the vertex count is guaranteed to shrink. Pre-existing holes are never
-	// filled; a removed region touching an existing boundary remains open.
+	// filled; a removed region touching an existing boundary remains open, and
+	// so does a created loop that outlines its own connected component (the
+	// CloseHoles rule: removing a tetrahedron's apex leaves its base triangle).
 	// Returns the number of newly created holes filled.
 	unsigned RemoveVerticesAndFill(std::vector<VIndex>);
 	// remove duplicate faces (referencing the same vertices)
