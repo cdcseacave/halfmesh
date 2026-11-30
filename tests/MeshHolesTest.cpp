@@ -1551,7 +1551,7 @@ TEST(MeshHolesTest, CloseHolesSmallGridHoleStaysManifold)
 // CloseHoles does: removing the top interior of a closed two-sided sheet leaves
 // the bottom sheet, whose border spans its whole area. Filling it would just
 // re-cap the sheet with a flat copy of itself.
-TEST(MeshHolesTest, RemoveVerticesAndFillLeavesOutlineOpen)
+TEST(MeshHolesTest, RemoveVerticesAndFillLeavesSheetOutlineOpen)
 {
 	const int N = 5; // N x N vertices per side; the sides share the border ring
 	Mesh sheet;

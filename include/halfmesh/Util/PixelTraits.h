@@ -67,7 +67,7 @@ inline Ch StoreChannel(V v)
 {
 	if constexpr (std::is_integral_v<Ch>) {
 		const double r = std::round(static_cast<double>(v));
-		if (r != r)
+		if (std::isnan(r))
 			return Ch(0);
 		return static_cast<Ch>(std::clamp(
 		    r,
