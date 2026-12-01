@@ -717,7 +717,10 @@ class Mesh
 		float minAdaptiveMult{1};
 		float maxAdaptiveMult{1};
 
-		float thCreaseCosAngle{std::cos(D2R(20.f))}; // min angle to be considered crease: two faces with normals diverging more than th share a crease edge
+		// min angle to be considered crease: two INPUT faces with normals diverging more
+		// than th share a crease edge (tested on the input, never on the coarser mesh
+		// being built, whose dihedrals grow on any curved surface)
+		float thCreaseCosAngle{std::cos(D2R(20.f))};
 
 		bool checkSurfDist{false};
 		float maxSurfDist{0.f};
@@ -818,9 +821,9 @@ class Mesh
 		unsigned splitCount{0};
 		unsigned collapseCount{0};
 		unsigned flipCount{0};
-		// boundary/crease marks left inconsistent by the flip pass (unmarked boundary
-		// half-edge, or an interior edge marked on one side only); must stay 0
-		unsigned featureMarkErrors{0};
+		// non-boundary vertices smoothing does not move freely after the last pass: on
+		// a crease (sliding or locked) or a locked cone point
+		unsigned featureVertices{0};
 		double splitSeconds{0};
 		double collapseSeconds{0};
 		double tagSeconds{0};
