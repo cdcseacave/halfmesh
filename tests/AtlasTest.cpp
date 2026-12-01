@@ -982,6 +982,67 @@ TEST(PackAtlas, DegenerateChartStaysInBounds)
 	EXPECT_TRUE(BoundingRectsDisjoint(rects, numCharts)) << "degenerate chart overlaps a real chart";
 }
 
+// A chart collapsed to a segment keeps a long x 1 slot in raw PackAtlas input (the
+// density-normalized pipeline collapses it to 1x1); when the packer rotates that slot
+// its centre must follow the swapped extents, or the point lands outside the slot.
+TEST(PackAtlas, DegenerateSegmentCentreFollowsRotation)
+{
+	Mesh mesh;
+	std::vector<unsigned> faceChart;
+	unsigned numCharts = 0;
+	BuildSyntheticCharts(mesh, faceChart, numCharts, 6u);
+	const unsigned numNormal = numCharts;
+
+	// Collinear-UV charts: alternating horizontal and vertical segments.
+	const std::vector<float> lengths = {40.f, 60.f, 90.f, 25.f};
+	for (unsigned i = 0; i < lengths.size(); ++i) {
+		const auto base = static_cast<Mesh::VIndex>(mesh.vertices.size());
+		for (int k = 0; k < 3; ++k)
+			mesh.vertices.push_back({100.f + static_cast<float>(i), static_cast<float>(k), 0.f});
+		mesh.faces.push_back({base, base + 1, base + 2});
+		faceChart.push_back(numCharts++);
+		for (int k = 0; k < 3; ++k) {
+			const float t = lengths[i] * static_cast<float>(k) / 2.f;
+			mesh.faceTexcoords.push_back(i % 2 == 0 ? Mesh::TexCoord(t, 0.f) : Mesh::TexCoord(0.f, t));
+		}
+	}
+
+	AtlasParams params;
+	params.resolution = 256;
+	params.padding = 2;
+	params.allowRotation = true;
+	const AtlasResult res = PackAtlas(mesh, faceChart, numCharts, params);
+
+	// Each point is the centre of its chart's slot, lying along x or y once packed.
+	// Some orientation per chart must keep every slot on the page and disjoint from
+	// the normal charts and from one another; a mis-centred point admits none.
+	const auto rects = ChartBBoxes(mesh, faceChart, numCharts, res.chartPage, res.width, res.height);
+	const auto slot = [&](unsigned i, bool alongX) {
+		const float hx = 0.5f * (alongX ? lengths[i] : 1.f), hy = 0.5f * (alongX ? 1.f : lengths[i]);
+		return BRect{rects[numNormal + i].x0 - hx, rects[numNormal + i].y0 - hy,
+		             rects[numNormal + i].x0 + hx, rects[numNormal + i].y0 + hy, rects[numNormal + i].page};
+	};
+	const auto overlap = [](const BRect& a, const BRect& b) {
+		return a.page == b.page && a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+	};
+	bool anyLayoutFits = false;
+	for (unsigned mask = 0; mask < (1u << lengths.size()) && !anyLayoutFits; ++mask) {
+		std::vector<BRect> slots;
+		for (unsigned i = 0; i < lengths.size(); ++i)
+			slots.push_back(slot(i, (mask >> i) & 1u));
+		bool ok = true;
+		for (size_t i = 0; i < slots.size(); ++i) {
+			ok = ok && slots[i].x0 >= 0.f && slots[i].y0 >= 0.f && slots[i].x1 <= static_cast<float>(res.width) && slots[i].y1 <= static_cast<float>(res.height);
+			for (unsigned c = 0; c < numNormal; ++c)
+				ok = ok && !overlap(slots[i], rects[c]);
+			for (size_t j = i + 1; j < slots.size(); ++j)
+				ok = ok && !overlap(slots[i], slots[j]);
+		}
+		anyLayoutFits = ok;
+	}
+	EXPECT_TRUE(anyLayoutFits) << "collapsed segments are not centred in non-overlapping slots";
+}
+
 // ---------------------------------------------------------------------------
 // A flip-free but severely area-compressed sliver chart (uvArea tiny yet
 // POSITIVE -- it passes the uvArea<=0 guard) must not collapse its siblings:

@@ -1204,8 +1204,9 @@ AtlasResult PackAtlas(Mesh& mesh,
 			// Clamped below with the general case: accumulated float rounding
 			// (placement offset + invPw/invPh multiply) can still push this a
 			// sub-ULP amount outside [0,1] at extreme page-edge placements.
-			const float ax = (pl.x + 0.5f * cr.w) * invPw;
-			const float ay = (pl.y + 0.5f * cr.h) * invPh;
+			// A rotated slot spans h x w texels.
+			const float ax = (pl.x + 0.5f * (pl.rotated ? cr.h : cr.w)) * invPw;
+			const float ay = (pl.y + 0.5f * (pl.rotated ? cr.w : cr.h)) * invPh;
 			const float cx = std::clamp(ax, 0.f, 1.f);
 			const float cy = std::clamp(ay, 0.f, 1.f);
 			for (int k = 0; k < 3; ++k) {
