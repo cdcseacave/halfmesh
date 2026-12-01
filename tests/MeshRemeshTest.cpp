@@ -30,6 +30,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <functional>
 #include <set>
 #include <string>
 #include <cmath>
@@ -79,6 +80,62 @@ static Mesh Catenoid(int NU, int NV, float vmax)
 			m.faces.emplace_back(Mesh::Face{vid(i, j), vid(i + 1, j), vid(i + 1, j + 1)});
 			m.faces.emplace_back(Mesh::Face{vid(i, j), vid(i + 1, j + 1), vid(i, j + 1)});
 		}
+	return m;
+}
+
+// ---------------------------------------------------------------------------
+// Helper: closed cylinder of radius 1 over z in [-1, 1]: a smooth side, flat caps
+// and two 90-degree crease rims. NU segments around (fine enough that the side
+// has no crease), NV side rows, NR concentric cap rings.
+// ---------------------------------------------------------------------------
+static Mesh CappedCylinder(int NU, int NV, int NR)
+{
+	Mesh m;
+	const auto ring = [&](float r, float z) {
+		const Mesh::VIndex first = static_cast<Mesh::VIndex>(m.vertices.size());
+		for (int i = 0; i < NU; ++i) {
+			const float u = 2.f * static_cast<float>(M_PI) * static_cast<float>(i) / static_cast<float>(NU);
+			m.vertices.emplace_back(r * std::cos(u), r * std::sin(u), z);
+		}
+		return first;
+	};
+	// a band of quads between two rings; `up` orients it so the CCW ring direction
+	// followed by the step from ring a to ring b faces outward
+	const auto band = [&](Mesh::VIndex a, Mesh::VIndex b, bool up) {
+		for (int i = 0; i < NU; ++i) {
+			const Mesh::VIndex a0 = a + i, a1 = a + (i + 1) % NU, b0 = b + i, b1 = b + (i + 1) % NU;
+			if (up) {
+				m.faces.emplace_back(Mesh::Face{a0, a1, b1});
+				m.faces.emplace_back(Mesh::Face{a0, b1, b0});
+			} else {
+				m.faces.emplace_back(Mesh::Face{a0, b1, a1});
+				m.faces.emplace_back(Mesh::Face{a0, b0, b1});
+			}
+		}
+	};
+	const auto cap = [&](Mesh::VIndex rim, float z, bool top) {
+		Mesh::VIndex outer = rim;
+		for (int k = 1; k < NR; ++k) {
+			const Mesh::VIndex inner = ring(1.f - static_cast<float>(k) / static_cast<float>(NR), z);
+			band(outer, inner, top);
+			outer = inner;
+		}
+		const Mesh::VIndex center = static_cast<Mesh::VIndex>(m.vertices.size());
+		m.vertices.emplace_back(0.f, 0.f, z);
+		for (int i = 0; i < NU; ++i) {
+			const Mesh::VIndex o0 = outer + i, o1 = outer + (i + 1) % NU;
+			m.faces.emplace_back(top ? Mesh::Face{o0, o1, center} : Mesh::Face{o0, center, o1});
+		}
+	};
+	Mesh::VIndex prev = ring(1.f, -1.f);
+	const Mesh::VIndex bottom = prev;
+	for (int j = 1; j <= NV; ++j) {
+		const Mesh::VIndex next = ring(1.f, -1.f + 2.f * static_cast<float>(j) / static_cast<float>(NV));
+		band(prev, next, true);
+		prev = next;
+	}
+	cap(prev, 1.f, true);
+	cap(bottom, -1.f, false);
 	return m;
 }
 
@@ -827,7 +884,12 @@ TEST(MeshRemesh, AdaptiveCoarsensFlatRegionsPastUniformCap)
 // ---------------------------------------------------------------------------
 TEST(MeshRemesh, AdaptiveSizingImprovesFidelityPerFace)
 {
-	const Mesh input = hmtest::corpus::TorusMesh(48, 24);
+	// An elliptic tube (the torus stretched 2x along its axis), so the largest
+	// principal curvature — which the sizing field follows — varies around it: on
+	// a round torus it is 1/r everywhere and the field would be uniform.
+	Mesh input = hmtest::corpus::TorusMesh(48, 24);
+	for (Mesh::Vertex& v : input.vertices)
+		v.y() *= 2.f;
 	Mesh tmp = input;
 	tmp.ListHalfEdges();
 	const float L = static_cast<float>(ComputeEdgeStats(tmp).meanLen);
@@ -1300,37 +1362,62 @@ TEST(MeshRemesh, SizingFieldIntersectsCurvature)
 	EXPECT_EQ(refused.faces.size(), curvatureOnly);
 }
 
-// ImproveValence must carry the boundary/crease marks of the four perimeter edges
-// across EFlip and clear the new diagonal: a mark left on the wrong slot pins or
-// misclassifies vertices in the TangentialSmoothing pass that reads them next.
-TEST(MeshRemesh, ImproveValencePreservesCreaseAndBoundaryMarks)
+// Features are a property of the input surface. Coarsening a smooth curved surface
+// raises the dihedral angles of its approximation past the crease threshold; those
+// edges must not become creases (their vertices would only slide or be locked and
+// never relax). The input's own features must stay features, vertex for vertex, and
+// stay ON the input feature: the cylinder rims are curved creases, the cube has
+// creases and corners, and the cone tip is a corner none of whose edges is sharp.
+TEST(MeshRemesh, FeaturesComeFromTheInputSurface)
 {
+	const auto onCylinderRim = [](const Mesh::Vertex& v) {
+		// every chord of the 64-gon rim stays outside radius cos(pi/64) > 0.998
+		return std::abs(std::abs(v.z()) - 1.f) < 1e-4f && std::hypot(v.x(), v.y()) > 0.998f;
+	};
+	const auto onCubeEdge = [](const Mesh::Vertex& v) {
+		int extremal = 0;
+		for (int k = 0; k < 3; ++k)
+			extremal += std::abs(v[k]) < 1e-4f || std::abs(v[k] - 1.f) < 1e-4f;
+		return extremal >= 2;
+	};
+	const auto onConeTip = [](const Mesh::Vertex& v) { return (v - Mesh::Vertex(0.f, 1.f, 0.f)).norm() < 1e-4f; };
+	const auto nowhere = [](const Mesh::Vertex&) { return false; };
 	struct Case
 	{
 		const char* name;
 		Mesh mesh;
-		float edgeScale; // target edge length / input mean edge length
+		float edgeLength; // target, absolute
 		bool adaptive;
+		std::function<bool(const Mesh::Vertex&)> onInputFeature;
+		unsigned minFeatureVertices; // the expected feature set must not be trivially empty
 	};
-	// open rims + coarse-mesh creases; a boundary-only plane; a sharp-edged box
 	Case cases[] = {
-	    {"catenoid", Catenoid(48, 20, 0.9f), 4.f, true},
-	    {"grid", hmtest::corpus::GridPlane(12), 2.f, false},
-	    {"cube", hmtest::corpus::CubeMesh(), 0.5f, false},
+	    {"catenoid", Catenoid(48, 20, 0.9f), 0.5f, false, nowhere, 0},
+	    {"catenoid-adaptive", Catenoid(48, 20, 0.9f), 0.5f, true, nowhere, 0},
+	    {"capped-cylinder", CappedCylinder(64, 16, 8), 0.4f, false, onCylinderRim, 16},
+	    {"capped-cylinder-adaptive", CappedCylinder(64, 16, 8), 0.4f, true, onCylinderRim, 16},
+	    {"cube", hmtest::corpus::CubeMesh(1.f), 0.25f, false, onCubeEdge, 8},
+	    {"cone", hmtest::corpus::Cone(48), 0.4f, false, onConeTip, 1},
 	};
 	for (Case& c : cases) {
 		SCOPED_TRACE(c.name);
 		Mesh& m = c.mesh;
 		Mesh::RemeshParams p;
-		p.SetEdgeLength(m.ComputeMeanEdgeLength() * c.edgeScale);
+		p.SetEdgeLength(c.edgeLength);
 		p.iterations = 5;
 		if (c.adaptive)
 			p.SetAdaptive(0.02f, 0.25f, 6.f);
 		Mesh::RemeshStats stats;
 		m.RemeshIsotropic(p, &stats);
-		EXPECT_GT(stats.flipCount, 0u);
-		EXPECT_EQ(stats.featureMarkErrors, 0u);
 		EXPECT_TRUE(m.ValidateHalfMesh());
+		EXPECT_GT(stats.flipCount, 0u);
+		unsigned expected = 0;
+		for (Mesh::VIndex v = 0; v < static_cast<Mesh::VIndex>(m.vertices.size()); ++v)
+			expected += c.onInputFeature(m.vertices[v]) && !m.halfMesh.VIsBoundary(v);
+		std::cout << "[InputFeatures " << c.name << "] V=" << m.vertices.size()
+		          << " feature vertices=" << stats.featureVertices << " on input features=" << expected << "\n";
+		EXPECT_GE(expected, c.minFeatureVertices);
+		EXPECT_EQ(stats.featureVertices, expected);
 	}
 }
 

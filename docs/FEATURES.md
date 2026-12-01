@@ -432,7 +432,13 @@ regularizes edge lengths and triangle aspect ratios. Key knobs:
   field when `adapt` is on (the finer target wins), used alone when it is off;
   refused whole with a warning if wrong-sized or non-finite.
 - `SetCreaseAngle(degrees)` — dihedral threshold for feature/crease tagging;
-  `featureCorners` pins corner vertices.
+  `featureCorners` pins corner vertices. Features are found once, on the input:
+  its creases, and its cone points (a tip whose edges are each too shallow to
+  be creases but whose angle defect survives at the target scale). The passes
+  carry them through split/collapse; a crease pins its vertices only while it
+  is still sharp on the current surface (scan noise flattens out), and its
+  vertices project back onto the input crease. A coarse approximation of a
+  smooth curved region never becomes a crease.
 - `SetMaxSurfaceDistance(...)` / `checkSurfDist` — bounds drift from the input
   surface; projection runs against a `TriangleBVH` of the original geometry.
 - Per-pass toggles (`doSplit/doCollapse/doFlip/doSmooth/doProject`),
