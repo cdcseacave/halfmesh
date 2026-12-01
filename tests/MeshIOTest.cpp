@@ -1870,8 +1870,7 @@ TEST(MeshIoEdgeCases, ObjMinInt64PlyTruncatedPerVertexUVAndGltfEdgeCases)
 		EXPECT_FALSE(m.LoadGLTF((dir / "oob.gltf").string()));
 	}
 
-	// 3 vertices (36 bytes: (0,0,0),(1,0,0),(0,1,0)) + 3 uint16 indices (6 bytes) -> 42 bytes base64
-	// Use tinygltf::Model directly via GltfImageCodec or simple raw ASCII-free tinygltf save:
+	// one triangle under a node mirrored in x (negative determinant)
 	{
 		tinygltf::Model gm;
 		gm.asset.version = "2.0";

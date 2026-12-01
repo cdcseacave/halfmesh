@@ -84,11 +84,6 @@ static Mesh Catenoid(int NU, int NV, float vmax)
 }
 
 // ---------------------------------------------------------------------------
-// Helper: closed cylinder of radius 1 over z in [-1, 1]: a smooth side, flat caps
-// and two 90-degree crease rims. NU segments around (fine enough that the side
-// has no crease), NV side rows, NR concentric cap rings.
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
 // Helper: a 90-degree tent ridge z = 1 - |x| along y in [0, 4], its apex rounded by
 // a fillet of radius r in `arcSegs` facets, each bending less than the crease angle
 // (so the input has no crease edge), the slopes tessellated at ~0.05.
@@ -123,6 +118,11 @@ static Mesh FilletedRidge(float r, int arcSegs)
 	return m;
 }
 
+// ---------------------------------------------------------------------------
+// Helper: closed cylinder of radius 1 over z in [-1, 1]: a smooth side, flat caps
+// and two 90-degree crease rims. NU segments around (fine enough that the side
+// has no crease), NV side rows, NR concentric cap rings.
+// ---------------------------------------------------------------------------
 static Mesh CappedCylinder(int NU, int NV, int NR)
 {
 	Mesh m;
@@ -543,7 +543,7 @@ TEST(MeshRemesh, ZeroIterations)
 	p.iterations = 0; // nothing should happen
 	m.RemeshIsotropic(p);
 
-	// Topology should be unchanged (TagCreaseEdges runs but no iterations)
+	// Topology should be unchanged (TagFeatures runs but no iterations)
 	EXPECT_EQ(m.vertices.size(), origVertices);
 	EXPECT_EQ(m.faces.size(), origFaces);
 }

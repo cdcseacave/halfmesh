@@ -72,7 +72,7 @@ Scalar TriangleQualityRadii(const TPoint3<Scalar>& p0,
 	// area^2 from the cross product, not the naive Heron form s(s-a)(s-b)(s-c):
 	// for a needle triangle (c ~ a+b) the Heron factors subtract nearly-equal
 	// values and lose most significant bits in float, making the degeneracy
-	// threshold (TagCreaseEdges, 1e-4) noisy. |(p1-p0)x(p2-p0)|^2/4 == area^2 with
+	// threshold (RemeshData::ShapeOf, 1e-4) noisy. |(p1-p0)x(p2-p0)|^2/4 == area^2 with
 	// no cancellation (~1e-5 vs ~0.5% relative error at the threshold), matching
 	// the sibling TriangleQuality. Well-shaped triangles are far from the threshold,
 	// so their crease classification is unchanged.

@@ -183,7 +183,7 @@ class RemeshData
 	BS::light_thread_pool pool; // persistent worker pool for the whole remesh stage
 	std::vector<Mesh::FIndex> projectHint; // per-vertex last nearest face (ProjectVerticesToSurface warm start; empty until first projection)
 	std::vector<uint8_t> vSelectionDirty; // dirty flag per vertex
-	std::vector<uint8_t> eInputCrease; // per edge: on a crease of the input (TagFeatures), carried through split/collapse
+	std::vector<uint8_t> eInputCrease; // per edge: on a crease of the input (TagFeatures), carried through split/collapse, dropped by a flip
 	std::vector<uint8_t> eCrease; // per edge: an input crease still sharp on the current surface (RetagCreases)
 	Mesh creaseMesh; // the input creases as degenerate (a, b, b) triangles: where crease vertices project to
 	std::optional<TriangleBVH> creaseBvh; // over creaseMesh; empty when the input has no crease
@@ -220,10 +220,10 @@ bool RemeshData::IsSharp(const FaceShape& a, const FaceShape& b) const
 // ---------------------------------------------------------------------------
 // TagFeatures
 // Mark the features of the INPUT surface: its creases and cone points. Run once,
-// before any pass; split and collapse carry the marks and flips never touch a
-// feature edge. Deriving them from the partially remeshed surface instead would
-// read a coarse approximation of a smooth curved region as creases and pin its
-// vertices for good.
+// before any pass; split and collapse carry the marks, and a flip, which never
+// touches a feature edge, drops the mark of a crease that has flattened. Deriving
+// them from the partially remeshed surface instead would read a coarse
+// approximation of a smooth curved region as creases and pin its vertices for good.
 // ---------------------------------------------------------------------------
 void RemeshData::TagFeatures()
 {
@@ -1088,9 +1088,12 @@ unsigned RemeshData::ImproveValence()
 		if (touched[iV0] || touched[iV1] || touched[iV2] || touched[iV3])
 			continue;
 		ASSERT(m.HeFace(iHa2) == static_cast<Mesh::FIndex>(f));
-		// EFlip keeps every edge index and the flipped edge is no feature, so the
-		// per-edge crease marks need no remapping
-		m.EFlip(m.HeEdge(iHe));
+		// EFlip keeps every edge index but turns the edge into the other diagonal,
+		// which lies on no input crease: only a crease that has flattened gets here
+		const HalfMesh::EIndex e = m.HeEdge(iHe);
+		ASSERT(!eCrease[e]);
+		m.EFlip(e);
+		eInputCrease[e] = 0;
 		touched[iV0] = touched[iV1] = touched[iV2] = touched[iV3] = 1u;
 		++numFlips;
 	}

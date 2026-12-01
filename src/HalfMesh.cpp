@@ -567,8 +567,6 @@ HalfMesh::HIndex HalfMesh::HeRemove(HIndex iHe)
 	}
 	const HIndex iHeTwin = HeTwin(iHe);
 	if (HeIsBoundary(iHeTwin)) {
-		if (vWasRep)
-			vHalfedges[v] = repCandidate;
 		// edge already on the border, so removing this half-edge
 		// removes the entire edge;
 		// move last edge in its place and update links
@@ -577,11 +575,9 @@ HalfMesh::HIndex HalfMesh::HeRemove(HIndex iHe)
 		ASSERT(heNexts[iHeTwinPrev] == iHeTwin);
 		const HIndex lastEven = static_cast<HIndex>(heNexts.size()) - 2;
 		const HIndex lastOdd = lastEven + 1;
-		// Restore vHalfedges[v] only AFTER ERemoveOnly so HePrevBoundary
-		// for iHeLast stays valid during the swap-pop when vWasRep was true
-		// and iHeTwin preceded iHeLast along the boundary loop.
-		if (vWasRep)
-			vHalfedges[v] = iHe;
+		// v's representative moves to the candidate only after ERemoveOnly:
+		// left alone meanwhile, HePrevBoundary for iHeLast stays valid during
+		// the swap-pop when iHeTwin preceded iHeLast along the boundary loop.
 		ERemoveOnly(HeEdge(iHe));
 		if (vWasRep) {
 			if (repCandidate == lastEven)
