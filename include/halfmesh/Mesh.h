@@ -466,7 +466,8 @@ class Mesh
 	// filled; a removed region touching an existing boundary remains open, and
 	// so does a created loop that outlines its own connected component (the
 	// CloseHoles rule: removing a tetrahedron's apex leaves its base triangle).
-	// Returns the number of newly created holes filled.
+	// Regions meeting at a single vertex are filled as in CloseHoles, with the
+	// split vertex welded back. Returns the number of newly created holes filled.
 	unsigned RemoveVerticesAndFill(std::vector<VIndex>);
 	// remove duplicate faces (referencing the same vertices)
 	//  - removeBothFaces: it is recommended that the input mesh to be manifold
@@ -631,7 +632,11 @@ class Mesh
 	// (vector area >= 3/4 of the component's area: an isolated triangle, a flat
 	// fragment), whose fill would lay a copy of the component back to back on it;
 	// by the same rule a large hole in a thin washer and the missing side of a
-	// shallow shell stay open, whatever maxHoleEdges. Filling invalidates the texture attributes (the new faces have no authored
+	// shallow shell stay open, whatever maxHoleEdges. A loop that passes twice
+	// through one point (holes meeting at a vertex that a native removal split
+	// into coincident copies) is filled lobe by lobe and the copies are welded
+	// back into one vertex; each weld moves the last vertex into the freed slot.
+	// Filling invalidates the texture attributes (the new faces have no authored
 	// UVs), so they are cleared.
 	//  - maxHoleEdges: largest hole to fill, in boundary edges (0 is a no-op)
 	//  - holesFaces: optionally receives the new face indices, per successfully

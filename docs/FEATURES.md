@@ -505,7 +505,12 @@ The Liepa 2003 pipeline (structure follows the pmp-library implementation):
 spanned by at most that many edges is filled, so a scan's large open outer
 boundary stays open while its small gaps are patched (`0` is a no-op; pass a
 large cap to fill everything). Loops that repeat a vertex are not triangulable
-and are skipped. A loop that outlines its own connected component — its vector
+and are skipped. A loop that passes twice through one *point* — holes meeting
+at a vertex, which a native removal splits into coincident copies, merge into
+one loop through them — would need a back-to-back bridge between the copies;
+it is filled lobe by lobe instead, and the copies are welded back into one
+vertex (each weld moves the last vertex into the freed slot). A loop that
+outlines its own connected component — its vector
 area is at least 3/4 of the component's surface area — is not a hole and stays
 open: an isolated triangle's 3-loop would be filled with the triangle reversed,
 and a flat fragment's outline with a coincident copy of it. A hole in a surface

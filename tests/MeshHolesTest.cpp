@@ -37,6 +37,7 @@
 #include <string>
 #include <cmath>
 #include <map>
+#include <numeric>
 #include <random>
 #include <set>
 #include <utility>
@@ -1775,6 +1776,83 @@ TEST(MeshHolesTest, HolePatchesOfTouchingLoopsShareNoEdge)
 					spansUV |= near(m.vertices[a], Mesh::Vertex(-0.5f, 0, 0)) && near(m.vertices[b], Mesh::Vertex(0.5f, 0, 0));
 				}
 			EXPECT_EQ(spansUV, c.spanUV) << "patch " << p;
+		}
+		EXPECT_EQ(CountCoincidentFaces(m), 0u);
+		EXPECT_EQ(CountDegenerateFaces(m), 0u);
+	}
+}
+
+// Number of vertices sharing their exact position with another one.
+static unsigned CountCoincidentVertices(const Mesh& m)
+{
+	std::map<std::array<float, 3>, int> seen;
+	for (const Mesh::Vertex& p : m.vertices)
+		++seen[{p.x(), p.y(), p.z()}];
+	unsigned dup = 0;
+	for (const auto& kv : seen)
+		dup += static_cast<unsigned>(kv.second - 1);
+	return dup;
+}
+
+// The native removal splits a pinched vertex into coincident copies, so the holes
+// meeting there merge into one loop passing twice through the same point. Bridging
+// the copies would lay a triangle back to back on its mirror image; instead each
+// lobe is filled on its own and the copies are welded back into one vertex.
+TEST(MeshHolesTest, FilledPinchWeldsItsCopies)
+{
+	constexpr int W = 6;
+	const auto cell = [](int x, int y) { return std::vector<Mesh::FIndex>{Mesh::FIndex(2 * (y * W + x)), Mesh::FIndex(2 * (y * W + x) + 1)}; };
+	const auto cells = [&](std::initializer_list<std::pair<int, int>> xys) {
+		std::vector<Mesh::FIndex> faces;
+		for (const auto& [x, y] : xys)
+			for (const Mesh::FIndex f : cell(x, y))
+				faces.emplace_back(f);
+		return faces;
+	};
+	const auto vertex = [](int x, int y) { return Mesh::VIndex(y * (W + 1) + x); };
+	struct Case
+	{
+		const char* name;
+		std::vector<Mesh::FIndex> cutFaces; // removed natively, then CloseHoles
+		std::vector<Mesh::VIndex> removeVertices; // RemoveVerticesAndFill instead
+	};
+	const std::vector<Case> cases{
+	    {"two cells touching at a corner", cells({{1, 1}, {2, 2}}), {}},
+	    {"chain of three cells", cells({{1, 1}, {2, 2}, {3, 3}}), {}},
+	    // every other face around (3,3): three wedges survive, three copies
+	    {"three faces around one vertex", {cell(2, 2)[0], cell(3, 3)[0], cell(2, 3)[0]}, {}},
+	    // the stars of (2,2) and (4,4) meet only at (3,3)
+	    {"removed vertices with touching stars", {}, {vertex(2, 2), vertex(4, 4)}},
+	};
+	for (const Case& c : cases) {
+		SCOPED_TRACE(c.name);
+		Mesh m = MakeGridWithoutCells(W, W, {});
+		const std::size_t numVertices = m.vertices.size();
+		m.ListHalfEdges();
+		if (c.removeVertices.empty()) {
+			std::vector<Mesh::FIndex> cut = c.cutFaces;
+			m.RemoveFacesHalfEdge(cut);
+			ASSERT_GT(CountCoincidentVertices(m), 0u); // the cut pinches
+			const Mesh::FIndex facesBefore = static_cast<Mesh::FIndex>(m.faces.size());
+			std::vector<std::vector<Mesh::FIndex>> patches;
+			EXPECT_EQ(m.CloseHoles(30, &patches), 1u);
+			// the welds drop needles from the patch's own append range, which stays whole
+			std::vector<Mesh::FIndex> appended(m.faces.size() - facesBefore);
+			std::iota(appended.begin(), appended.end(), facesBefore);
+			ASSERT_EQ(patches.size(), 1u);
+			EXPECT_EQ(patches[0], appended);
+		} else {
+			EXPECT_EQ(m.RemoveVerticesAndFill(c.removeVertices), 1u);
+			EXPECT_EQ(m.vertices.size(), numVertices - c.removeVertices.size());
+		}
+		EXPECT_TRUE(m.ValidateHalfMesh());
+		EXPECT_EQ(CountBoundaryLoops(m), 1u); // the outer rim only
+		EXPECT_EQ(CountCoincidentVertices(m), 0u);
+		EXPECT_EQ(CountCoincidentFaces(m), 0u);
+		EXPECT_EQ(CountDegenerateFaces(m), 0u);
+		for (const Mesh::Face& f : m.faces) {
+			const Mesh::Normal n = (m.vertices[f[1]] - m.vertices[f[0]]).cross(m.vertices[f[2]] - m.vertices[f[0]]);
+			EXPECT_GT(n.z(), 0.f) << "face " << f.transpose();
 		}
 	}
 }
