@@ -1667,5 +1667,117 @@ TEST(MeshHolesTest, RealMeshHolesUpToCapAllClose)
 	}
 }
 
+// A flat W x H grid of unit cells (two +z triangles each) without the listed cells.
+static Mesh MakeGridWithoutCells(int W, int H, const std::vector<std::pair<int, int>>& removed)
+{
+	Mesh m;
+	for (int y = 0; y <= H; ++y)
+		for (int x = 0; x <= W; ++x)
+			m.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.f);
+	for (int y = 0; y < H; ++y)
+		for (int x = 0; x < W; ++x) {
+			if (std::find(removed.begin(), removed.end(), std::make_pair(x, y)) != removed.end())
+				continue;
+			const Mesh::VIndex v00 = y * (W + 1) + x, v10 = v00 + 1, v01 = v00 + W + 1, v11 = v01 + 1;
+			m.faces.emplace_back(v00, v10, v11);
+			m.faces.emplace_back(v00, v11, v01);
+		}
+	return m;
+}
+
+// Two sheets, each a ring of eight triangles around a quad hole u-a-v-b, that
+// share only u and v: the second is the first turned a quarter about the u-v
+// axis. Lifting a and b makes u-v the cheaper diagonal of both holes, so on the
+// shared indices both patches would add the edge u-v.
+static Mesh MakeSheetsSharingTwoRimVertices()
+{
+	const std::array<Mesh::Vertex, 4> inner{Mesh::Vertex(-0.5f, 0, 0), Mesh::Vertex(0, -1, 0.3f), Mesh::Vertex(0.5f, 0, 0), Mesh::Vertex(0, 1, 0.3f)};
+	Mesh m;
+	m.vertices = {inner[0], inner[2]}; // u, v: shared by both sheets
+	for (int sheet = 0; sheet < 2; ++sheet) {
+		const auto place = [sheet](const Mesh::Vertex& p) { return sheet == 0 ? p : Mesh::Vertex(p.x(), -p.z(), p.y()); };
+		std::array<Mesh::VIndex, 4> in, out;
+		for (int k = 0; k < 4; ++k) {
+			if (k % 2 == 0)
+				in[k] = static_cast<Mesh::VIndex>(k / 2);
+			else {
+				in[k] = static_cast<Mesh::VIndex>(m.vertices.size());
+				m.vertices.emplace_back(place(inner[k]));
+			}
+			out[k] = static_cast<Mesh::VIndex>(m.vertices.size());
+			m.vertices.emplace_back(place((sheet == 0 ? 3.f : 2.5f) * inner[k]));
+		}
+		for (int k = 0; k < 4; ++k) {
+			const int n = (k + 1) % 4;
+			m.faces.emplace_back(in[k], out[k], out[n]);
+			m.faces.emplace_back(in[k], out[n], in[n]);
+		}
+	}
+	return m;
+}
+
+// Holes are filled in parallel, each patch checked only against its own loop and
+// the parent mesh, then stitched one after another; that is complete only if no
+// two patches can add the same edge. They cannot: the half-edge mesh is
+// vertex-manifold (the build splits a vertex where boundary loops touch, and the
+// native mutators keep it so), so every boundary vertex lies on exactly one loop
+// and patches of distinct loops share no vertex. Loops touching on one surface
+// thereby merge into a single loop through the split copies; loops on two sheets
+// that share rim vertices part, and each patch then spans its own copy of u-v.
+TEST(MeshHolesTest, HolePatchesOfTouchingLoopsShareNoEdge)
+{
+	struct Case
+	{
+		const char* name;
+		Mesh mesh;
+		std::vector<std::pair<int, int>> cut; // 5x5-grid cells removed through the live half-edge mesh
+		unsigned holes;
+		bool spanUV; // every patch joins (copies of) u and v
+	};
+	std::vector<Case> cases;
+	cases.push_back({"cells touching at a corner", MakeGridWithoutCells(5, 5, {{1, 1}, {2, 2}}), {}, 1, false});
+	cases.push_back({"chain of cells touching at corners", MakeGridWithoutCells(5, 5, {{1, 1}, {2, 2}, {3, 3}}), {}, 1, false});
+	cases.push_back({"corner-touching cells cut natively", MakeGridWithoutCells(5, 5, {}), {{1, 1}, {2, 2}}, 1, false});
+	cases.push_back({"sheets sharing two rim vertices", MakeSheetsSharingTwoRimVertices(), {}, 2, true});
+	for (Case& c : cases) {
+		SCOPED_TRACE(c.name);
+		Mesh& m = c.mesh;
+		if (!c.cut.empty()) {
+			m.ListHalfEdges();
+			std::vector<Mesh::FIndex> cut;
+			for (const auto& [x, y] : c.cut) {
+				const Mesh::FIndex f = 2 * static_cast<Mesh::FIndex>(y * 5 + x);
+				cut.insert(cut.end(), {f, f + 1});
+			}
+			m.RemoveFacesHalfEdge(cut);
+			ASSERT_FALSE(m.halfMesh.Empty());
+		}
+		std::vector<std::vector<Mesh::FIndex>> patches;
+		EXPECT_EQ(m.CloseHoles(12, &patches), c.holes);
+		EXPECT_TRUE(m.ValidateHalfMesh());
+
+		std::map<std::pair<Mesh::VIndex, Mesh::VIndex>, int> edgeFaces;
+		for (const Mesh::Face& f : m.faces)
+			for (int k = 0; k < 3; ++k)
+				++edgeFaces[std::minmax(f[k], f[(k + 1) % 3])];
+		for (const auto& [edge, count] : edgeFaces)
+			EXPECT_LE(count, 2) << "edge " << edge.first << "-" << edge.second;
+
+		const auto near = [](const Mesh::Vertex& p, const Mesh::Vertex& q) { return (p - q).norm() < 0.01f; };
+		std::map<std::pair<Mesh::VIndex, Mesh::VIndex>, std::size_t> patchOf;
+		for (std::size_t p = 0; p < patches.size(); ++p) {
+			bool spansUV = false;
+			for (const Mesh::FIndex f : patches[p])
+				for (int k = 0; k < 3; ++k) {
+					const Mesh::VIndex a = m.faces[f][k], b = m.faces[f][(k + 1) % 3];
+					const auto [it, fresh] = patchOf.emplace(std::minmax(a, b), p);
+					EXPECT_TRUE(fresh || it->second == p) << "patches " << it->second << " and " << p << " both add edge " << a << "-" << b;
+					spansUV |= near(m.vertices[a], Mesh::Vertex(-0.5f, 0, 0)) && near(m.vertices[b], Mesh::Vertex(0.5f, 0, 0));
+				}
+			EXPECT_EQ(spansUV, c.spanUV) << "patch " << p;
+		}
+	}
+}
+
 } // namespace
 } // namespace halfmesh
