@@ -437,8 +437,11 @@ regularizes edge lengths and triangle aspect ratios. Key knobs:
   be creases but whose angle defect survives at the target scale). The passes
   carry them through split/collapse; a crease pins its vertices only while it
   is still sharp on the current surface (scan noise flattens out), and its
-  vertices project back onto the input crease. A coarse approximation of a
-  smooth curved region never becomes a crease.
+  vertices project back onto the input crease. A current edge sharper than the
+  crease angle with no input crease under it is one only if the input turns
+  that sharply within a band narrower than the target length (a fillet or a
+  rounded ridge), sampled L/4 and L/2 to either side; a coarse approximation of
+  a smooth curved region, whose turn grows with the span, never becomes one.
 - `SetMaxSurfaceDistance(...)` / `checkSurfDist` — bounds drift from the input
   surface; projection runs against a `TriangleBVH` of the original geometry.
 - Per-pass toggles (`doSplit/doCollapse/doFlip/doSmooth/doProject`),

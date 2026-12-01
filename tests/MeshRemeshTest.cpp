@@ -88,6 +88,41 @@ static Mesh Catenoid(int NU, int NV, float vmax)
 // and two 90-degree crease rims. NU segments around (fine enough that the side
 // has no crease), NV side rows, NR concentric cap rings.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Helper: a 90-degree tent ridge z = 1 - |x| along y in [0, 4], its apex rounded by
+// a fillet of radius r in `arcSegs` facets, each bending less than the crease angle
+// (so the input has no crease edge), the slopes tessellated at ~0.05.
+// ---------------------------------------------------------------------------
+static Mesh FilletedRidge(float r, int arcSegs)
+{
+	const float s = std::sqrt(0.5f);
+	const float zc = 1.f - r * std::sqrt(2.f); // fillet centre height
+	std::vector<std::pair<float, float>> profile; // (x, z), left to right
+	const int slopeSegs = 20;
+	for (int i = 0; i < slopeSegs; ++i) {
+		const float x = -1.f + (1.f - r * s) * static_cast<float>(i) / static_cast<float>(slopeSegs);
+		profile.emplace_back(x, 1.f + x);
+	}
+	for (int i = 0; i <= arcSegs; ++i) {
+		const float a = static_cast<float>(M_PI) * (0.75f - 0.5f * static_cast<float>(i) / static_cast<float>(arcSegs));
+		profile.emplace_back(r * std::cos(a), zc + r * std::sin(a));
+	}
+	for (int i = slopeSegs - 1; i >= 0; --i)
+		profile.emplace_back(-profile[i].first, profile[i].second);
+	Mesh m;
+	const int NY = 80, NP = static_cast<int>(profile.size());
+	for (int j = 0; j <= NY; ++j)
+		for (const auto& [x, z] : profile)
+			m.vertices.emplace_back(x, 4.f * static_cast<float>(j) / static_cast<float>(NY), z);
+	for (int j = 0; j < NY; ++j)
+		for (int i = 0; i + 1 < NP; ++i) {
+			const Mesh::VIndex v00 = j * NP + i, v10 = v00 + 1, v01 = v00 + NP, v11 = v01 + 1;
+			m.faces.emplace_back(Mesh::Face{v00, v01, v11});
+			m.faces.emplace_back(Mesh::Face{v00, v11, v10});
+		}
+	return m;
+}
+
 static Mesh CappedCylinder(int NU, int NV, int NR)
 {
 	Mesh m;
@@ -1367,7 +1402,8 @@ TEST(MeshRemesh, SizingFieldIntersectsCurvature)
 // edges must not become creases (their vertices would only slide or be locked and
 // never relax). The input's own features must stay features, vertex for vertex, and
 // stay ON the input feature: the cylinder rims are curved creases, the cube has
-// creases and corners, and the cone tip is a corner none of whose edges is sharp.
+// creases and corners, the cone tip is a corner none of whose edges is sharp, and
+// the filleted ridge is a crease at the target scale though no input edge is one.
 TEST(MeshRemesh, FeaturesComeFromTheInputSurface)
 {
 	const auto onCylinderRim = [](const Mesh::Vertex& v) {
@@ -1381,6 +1417,11 @@ TEST(MeshRemesh, FeaturesComeFromTheInputSurface)
 		return extremal >= 2;
 	};
 	const auto onConeTip = [](const Mesh::Vertex& v) { return (v - Mesh::Vertex(0.f, 1.f, 0.f)).norm() < 1e-4f; };
+	const float filletRadius = 0.04f;
+	const auto onFillet = [&](const Mesh::Vertex& v) {
+		const float zc = 1.f - filletRadius * std::sqrt(2.f);
+		return std::abs(v.x()) <= filletRadius * std::sqrt(0.5f) + 1e-4f && std::abs(std::hypot(v.x(), v.z() - zc) - filletRadius) < 1e-3f;
+	};
 	const auto nowhere = [](const Mesh::Vertex&) { return false; };
 	struct Case
 	{
@@ -1398,6 +1439,7 @@ TEST(MeshRemesh, FeaturesComeFromTheInputSurface)
 	    {"capped-cylinder-adaptive", CappedCylinder(64, 16, 8), 0.4f, true, onCylinderRim, 16},
 	    {"cube", hmtest::corpus::CubeMesh(1.f), 0.25f, false, onCubeEdge, 8},
 	    {"cone", hmtest::corpus::Cone(48), 0.4f, false, onConeTip, 1},
+	    {"filleted-ridge", FilletedRidge(filletRadius, 6), 0.4f, false, onFillet, 5},
 	};
 	for (Case& c : cases) {
 		SCOPED_TRACE(c.name);

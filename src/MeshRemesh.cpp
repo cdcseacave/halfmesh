@@ -323,22 +323,58 @@ void RemeshData::TagConePoints()
 
 // ---------------------------------------------------------------------------
 // RetagCreases
-// An input crease acts as one only while it is still sharp on the current
-// surface: one far shorter than the target length (scan noise) flattens out as
-// the faces around it coarsen, and then stops pinning its vertices. Only input
-// creases are tested, so no coarse approximation of a smooth region becomes one.
+// The creases acting in the next passes. An input crease acts while it is still
+// sharp on the current surface: one far shorter than the target length (scan
+// noise) flattens out as the faces around it coarsen and stops pinning vertices.
+// Any other current edge sharper than the crease angle is a crease only if the
+// INPUT has a feature there at the target scale L: its normals, sampled L/4 to
+// either side of the edge, turn past the crease angle, and that turn is
+// concentrated (a fillet or rounded ridge far narrower than L), not spread out
+// as on a smooth curved surface, where the turn over L/4 is half that over L/2.
+// So a coarse approximation of a smooth region never becomes a crease.
 // ---------------------------------------------------------------------------
 void RemeshData::RetagCreases()
 {
 	ASSERT(eInputCrease.size() == m.ESize());
+	const auto angle = [](const Mesh::Vertex& a, const Mesh::Vertex& b) {
+		const Mesh::Type n = std::sqrt(a.squaredNorm() * b.squaredNorm());
+		return n > 0 ? std::acos(CLAMP(a.dot(b) / n, Mesh::Type(-1), Mesh::Type(1))) : Mesh::Type(0);
+	};
+	const Mesh::Type creaseAngle = std::acos(CLAMP(params.thCreaseCosAngle, -1.f, 1.f));
+	const auto inputNormalAt = [&](const Mesh::Vertex& p, Mesh::VIndex near) {
+		const Mesh::FIndex hint = near < projectHint.size() ? projectHint[near] : math::NO_ID;
+		const TriangleBVH::NearestNeighbor nn = bvh.NearestPoint(p, std::numeric_limits<Mesh::Type>::max(), hint);
+		return nn.IsValid() ? originalMesh.ComputeFaceNormal(nn.idxFace) : Mesh::Vertex(Mesh::Vertex::Zero());
+	};
 	ParallelForPool(pool, m.ESize(), [&](std::size_t e) {
 		const HalfMesh::EIndex iE = static_cast<HalfMesh::EIndex>(e);
-		if (!eInputCrease[e] || m.EIsBoundary(iE)) {
-			eCrease[e] = 0;
+		eCrease[e] = 0;
+		if (m.EIsBoundary(iE))
+			return;
+		const auto [fa, fb] = m.EAdjacentFaceIndices(iE);
+		if (!IsSharp(ShapeOf(fa), ShapeOf(fb)))
+			return;
+		if (eInputCrease[e]) {
+			eCrease[e] = 1;
 			return;
 		}
-		const auto [fa, fb] = m.EAdjacentFaceIndices(iE);
-		eCrease[e] = IsSharp(ShapeOf(fa), ShapeOf(fb));
+		const HalfMesh::HIndex iHe = m.EHalfedge(iE);
+		const Mesh::VIndex a = m.HeTailVertex(iHe), b = m.HeHeadVertex(iHe);
+		const Mesh::VIndex c = m.HeVertex(m.HePrev(iHe)), d = m.HeVertex(m.HePrev(m.HeTwin(iHe)));
+		const Mesh::Vertex mid = (mesh.vertices[a] + mesh.vertices[b]) * Mesh::Type(0.5);
+		const Mesh::Vertex t = (mesh.vertices[b] - mesh.vertices[a]).normalized();
+		const auto across = [&](Mesh::VIndex v) { // unit direction from the edge into the face of v
+			const Mesh::Vertex u = mesh.vertices[v] - mid;
+			return Mesh::Vertex(u - t * t.dot(u)).normalized();
+		};
+		const Mesh::Vertex uc = across(c), ud = across(d);
+		const Mesh::Type L = sizing.empty() ? params.edgeMaxLength * Mesh::Type(0.75) : std::min(sizing[a], sizing[b]);
+		const Mesh::Type w = Mesh::Type(0.25) * L;
+		const Mesh::Type nearTurn = angle(inputNormalAt(mid + uc * w, c), inputNormalAt(mid + ud * w, d));
+		if (!(nearTurn >= creaseAngle))
+			return;
+		const Mesh::Type farTurn = angle(inputNormalAt(mid + uc * (2 * w), c), inputNormalAt(mid + ud * (2 * w), d));
+		eCrease[e] = nearTurn > Mesh::Type(0.75) * farTurn; // concentrated ~1, spread 0.5
 	});
 }
 
