@@ -13,7 +13,7 @@ re-exports it.
 [GitHub Release](https://github.com/cdcseacave/halfmesh/releases):
 
 ```sh
-pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.5.1/halfmesh-0.5.1-cp312-cp312-manylinux_2_28_x86_64.whl
+pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.5.2/halfmesh-0.5.2-cp312-cp312-manylinux_2_28_x86_64.whl
 ```
 
 Pick the `cpXY-cpXY` tag matching your interpreter (`cp310`, `cp311`, `cp312`,
@@ -69,7 +69,7 @@ any C++ work happens. The GIL is released around all native computation (see
 
 ### `version() -> str`
 
-The halfmesh library version string (`"0.5.1"`), single-sourced from
+The halfmesh library version string (`"0.5.2"`), single-sourced from
 `project(halfmesh VERSION …)` in `CMakeLists.txt`. Also exposed as
 `halfmesh.__version__`.
 
@@ -663,7 +663,8 @@ oversights:
   belongs with the representation API below (`repair()` fixes what it flags).
 - **Low-level editing and the representation API** — index-level editing
   (`RemoveFaces`, `RemoveVertices`, `ECollapse`, `RemoveFacesOutside`),
-  `HalfMesh`, adjacency queries, spatial indices, and the half-edge pipeline
+  `HalfMesh`, adjacency queries, spatial indices, the texture-layout helpers
+  (`ClassifyTexLayout`, `VertexAttributesSwapPop`), and the half-edge pipeline
   scope. Every array op builds a fresh mesh, so there is no persistent
   structure to address or keep in sync. `repair()` bundles the individual
   repair passes (duplicate vertices/faces, degenerate faces, non-manifold).
