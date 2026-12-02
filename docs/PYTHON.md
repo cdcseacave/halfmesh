@@ -312,10 +312,12 @@ exactly.
 v, f = hm.remesh(v, f, edge_length=0.01, adapt=True, approx_error=1e-3)
 ```
 
-Passing `approx_error` **without** `adapt=True` raises `ValueError` rather than
-silently remeshing uniform — a tolerance that was quietly ignored is not
-something you could spot in the result. `adapt=True` also requires
-finite `approx_error >= 0` and finite `0 < min_adaptive_mult <= max_adaptive_mult`
+`approx_error` also acts without `adapt`: crease vertices crowded closer than
+the target length merge when that moves the surface by no more than it (see
+`RemeshIsotropic` in `FEATURES.md`). The default leaves real features alone; a
+larger value thins a rough scan further and takes relief of that size with it.
+It must be finite and `>= 0` in either
+mode, and `adapt=True` requires finite `0 < min_adaptive_mult <= max_adaptive_mult`
 (`ValueError` otherwise, including NaN or infinity).
 
 Given both, `adapt` and `vertex_sizing` **intersect** per vertex — the finer

@@ -407,20 +407,17 @@ PYBIND11_MODULE(_halfmesh, m)
 			throw py::value_error("remesh iterations must be > 0");
 		// The struct defaults the multipliers to 1/1, which clamps the curvature field
 		// flat; SetAdaptive is what supplies the usable 0.25/4 range, so route through it.
+		if (approx_error < 0.f || !std::isfinite(approx_error))
+			throw py::value_error("approx_error must be finite and >= 0 (0 derives it from edge_length)");
 		if (adapt) {
-			if (approx_error < 0.f || !std::isfinite(approx_error))
-				throw py::value_error("approx_error must be finite and >= 0 (0 derives it from edge_length)");
 			if (!(min_adaptive_mult > 0.f) || !(max_adaptive_mult >= min_adaptive_mult) || !std::isfinite(min_adaptive_mult) || !std::isfinite(max_adaptive_mult))
 				throw py::value_error("need finite 0 < min_adaptive_mult <= max_adaptive_mult");
-		} else if (approx_error != 0.f) {
-			// silently remeshing uniform is the one outcome a caller who asked for a
-			// tolerance cannot detect from the result
-			throw py::value_error("approx_error has no effect without adapt=True");
 		}
 		Mesh mesh = MeshFromArrays(v, f);
 		Mesh::RemeshParams params;
 		params.SetEdgeLength(edge_length);
 		params.iterations = iterations;
+		params.approxError = approx_error;
 		if (adapt)
 			params.SetAdaptive(approx_error, min_adaptive_mult, max_adaptive_mult);
 		if (!vertexSizing) {
@@ -442,7 +439,7 @@ PYBIND11_MODULE(_halfmesh, m)
 			py::gil_scoped_release release;
 			mesh.RemeshIsotropic(params);
 		}
-		return ArraysFromMesh(mesh); }, py::arg("vertices"), py::arg("faces"), py::arg("edge_length"), py::arg("iterations") = 3, py::arg("vertex_sizing") = py::none(), py::arg("adapt") = false, py::arg("approx_error") = 0.f, py::arg("min_adaptive_mult") = 0.25f, py::arg("max_adaptive_mult") = 4.f, "Isotropic remeshing toward a uniform target edge length (world units).\n\nvertex_sizing: optional [N] float32 per-vertex TARGET edge length (world units, one entry per input vertex) replacing the uniform target, so the split, collapse and smoothing passes grade the mesh where the caller asks. Every entry must be finite and > 0. Unlike simplify's vertex_max_error it is read-only, so the return stays (vertices, faces). Being per vertex is what makes a target stated in image pixels expressible (target_edge_px / footprint_v). edge_length is still required (the passes that never consult the field read it); the field's own mean is the natural value.\n\nadapt: curvature-adaptive sizing -- high-curvature regions get shorter edges, flat ones longer, for the same fidelity at fewer triangles. approx_error is the target geometric deviation (0 derives it from edge_length) and min/max_adaptive_mult clamp the per-vertex target to that multiple of the base length. Combined with vertex_sizing the two fields INTERSECT per vertex (the finer target wins), so a caller can ask for no face coarser than its own field allows and none so coarse it leaves the surface.");
+		return ArraysFromMesh(mesh); }, py::arg("vertices"), py::arg("faces"), py::arg("edge_length"), py::arg("iterations") = 3, py::arg("vertex_sizing") = py::none(), py::arg("adapt") = false, py::arg("approx_error") = 0.f, py::arg("min_adaptive_mult") = 0.25f, py::arg("max_adaptive_mult") = 4.f, "Isotropic remeshing toward a uniform target edge length (world units).\n\nvertex_sizing: optional [N] float32 per-vertex TARGET edge length (world units, one entry per input vertex) replacing the uniform target, so the split, collapse and smoothing passes grade the mesh where the caller asks. Every entry must be finite and > 0. Unlike simplify's vertex_max_error it is read-only, so the return stays (vertices, faces). Being per vertex is what makes a target stated in image pixels expressible (target_edge_px / footprint_v). edge_length is still required (the passes that never consult the field read it); the field's own mean is the natural value.\n\nadapt: curvature-adaptive sizing -- high-curvature regions get shorter edges, flat ones longer, for the same fidelity at fewer triangles. approx_error is the geometric deviation the remesh may introduce (0 derives it from edge_length): with adapt it sets the sizing, and in every mode crease vertices crowded closer than the target merge when that moves the surface by no more than it (a larger value thins a rough scan further, at the cost of relief of that size). min/max_adaptive_mult clamp the per-vertex target to that multiple of the base length. Combined with vertex_sizing the two fields INTERSECT per vertex (the finer target wins), so a caller can ask for no face coarser than its own field allows and none so coarse it leaves the surface.");
 
 	py::class_<Mesh>(m, "Mesh",
 	                 "Triangle mesh facade over halfmesh::Mesh (PLY / glTF / GLB / OBJ I/O).")

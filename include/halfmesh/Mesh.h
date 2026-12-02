@@ -732,11 +732,15 @@ class Mesh
 		// target edge length is used everywhere. When adapt=true, a per-vertex
 		// target is derived from local curvature: high-curvature regions get
 		// shorter edges, flat regions longer ones, so the same surface fidelity is
-		// reached with fewer triangles. approxError is the target geometric
-		// deviation (0 => derived from edgeMinLength); min/maxAdaptiveMult
-		// clamp the per-vertex target to [mult*L] of the base length L (both 1 =>
-		// uniform).
+		// reached with fewer triangles. min/maxAdaptiveMult clamp the per-vertex
+		// target to [mult*L] of the base length L (both 1 => uniform).
 		bool adapt{false};
+		// The geometric deviation the remesh may introduce (0 => a tenth of
+		// edgeMinLength). It sets the adaptive sizing, and in every mode two crease
+		// vertices closer than the collapse threshold, neither free to move, merge
+		// when the kept one lies within it of every face around the other: relief
+		// below it is noise, above it a feature. Raising it thins a rough scan, whose
+		// crowded creases hold the input resolution, and costs relief of that size.
 		float approxError{0.f};
 
 		// Caller-supplied sizing field: a per-vertex target edge length over any

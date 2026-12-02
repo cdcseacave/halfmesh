@@ -126,6 +126,7 @@ class RemeshData
 	bool CheckFacesAfterCollapse(HalfMesh::HIndex iHe,
 	                             const TPoint3<Mesh::Type>& newPos,
 	                             bool relaxed);
+	bool MergeLockedVertices(HalfMesh::HIndex iHe, Mesh::Vertex& newPos) const;
 	bool CheckCollapseFacesAroundFirstVertex(HalfMesh::HIndex iHe,
 	                                         Mesh::Vertex& newPos,
 	                                         unsigned relaxed);
@@ -136,6 +137,8 @@ class RemeshData
 	bool TestEdgeFlip(const HalfMesh::HIndex iHe, float cosAngleNormals);
 	// Per-edge length thresholds: the scalar bounds unless a sizing field is
 	// active, in which case they follow it (PMP is_too_long/short).
+	// the geometric deviation the remesh may introduce (adaptive sizing, crease merging)
+	Mesh::Type ApproxError() const { return params.approxError > 0 ? params.approxError : params.edgeMinLength * Mesh::Type(0.1); }
 	Mesh::Type SplitThreshold(Mesh::VIndex a, Mesh::VIndex b) const;
 	Mesh::Type CollapseThreshold(Mesh::VIndex a, Mesh::VIndex b) const;
 
@@ -463,9 +466,7 @@ void RemeshData::BuildSizingField()
 	const Mesh::Type L = params.edgeMaxLength * Mesh::Type(0.75); // SetEdgeLength: edge_max = 4/3 L
 	const Mesh::Type lo = L * params.minAdaptiveMult;
 	const Mesh::Type hi = L * params.maxAdaptiveMult;
-	Mesh::Type e = params.approxError;
-	if (e <= 0)
-		e = params.edgeMinLength * Mesh::Type(0.1);
+	const Mesh::Type e = ApproxError();
 	const Mesh::Type eps = std::numeric_limits<Mesh::Type>::epsilon();
 	sizing.assign(nv, hi);
 	for (size_t v = 0; v < nv; ++v) {
@@ -735,6 +736,46 @@ bool RemeshData::CheckFacesAfterCollapse(HalfMesh::HIndex iHe,
 }
 
 // ---------------------------------------------------------------------------
+// MergeLockedVertices
+// Neither end of the short crease edge iHe can move: two crease vertices held by
+// their creases, closer than the target allows. Creases packed that tightly (a
+// rough scan) lock every vertex and the surface never coarsens, so one end merges
+// into the other when the kept position lies within the remesh tolerance of the
+// plane of every face around the removed one: relief below the tolerance is not
+// a feature. The end cheaper to remove goes, so a corner, off the planes of its
+// neighbour's faces, outlives a junction of shallow creases beside it. Boundary
+// vertices and cone points are only ever kept. Only along a crease edge: across
+// any other edge the merge would pinch two separate creases together.
+// ---------------------------------------------------------------------------
+bool RemeshData::MergeLockedVertices(HalfMesh::HIndex iHe, Mesh::Vertex& newPos) const
+{
+	if (!eCrease[m.HeEdge(iHe)])
+		return false;
+	const Mesh::VIndex ends[2] = {m.HeTailVertex(iHe), m.HeHeadVertex(iHe)};
+	Mesh::Type best = ApproxError();
+	bool merged = false;
+	for (int k = 0; k < 2; ++k) {
+		const Mesh::VIndex removed = ends[k], kept = ends[1 - k];
+		if (m.VIsBoundary(removed) || vCone[removed])
+			continue;
+		const Mesh::Vertex move = mesh.vertices[kept] - mesh.vertices[removed];
+		Mesh::Type deviation = 0;
+		for (const HalfMesh::HIndex iHeAdj : m.VOutgoingHalfedges(removed)) {
+			const Mesh::Vertex normal = mesh.ComputeFaceNormal(m.F(m.HeFace(iHeAdj)));
+			const Mesh::Type norm = normal.norm();
+			if (norm > 0)
+				deviation = std::max(deviation, std::abs(normal.dot(move)) / norm);
+		}
+		if (deviation <= best) {
+			best = deviation;
+			newPos = mesh.vertices[kept];
+			merged = true;
+		}
+	}
+	return merged;
+}
+
+// ---------------------------------------------------------------------------
 // CheckCollapseFacesAroundFirstVertex
 //  - relaxed: 0 - full check, 1 - full check only move, 2 - partial check
 // ---------------------------------------------------------------------------
@@ -747,10 +788,10 @@ bool RemeshData::CheckCollapseFacesAroundFirstVertex(HalfMesh::HIndex iHe,
 	const bool moveable1 = CheckVertexCanMoveOnCollapse(m.HeTwin(iHe), relaxed > 1);
 
 	// if both movable => go to midpoint, else collapse on movable one
-	if (!moveable0 && !moveable1)
+	if (moveable0 || moveable1)
+		newPos = (mesh.vertices[m.HeTailVertex(iHe)] * static_cast<int>(moveable1) + mesh.vertices[m.HeHeadVertex(iHe)] * static_cast<int>(moveable0)) / (static_cast<int>(moveable0) + static_cast<int>(moveable1));
+	else if (relaxed != 0 || !MergeLockedVertices(iHe, newPos))
 		return false;
-
-	newPos = (mesh.vertices[m.HeTailVertex(iHe)] * static_cast<int>(moveable1) + mesh.vertices[m.HeHeadVertex(iHe)] * static_cast<int>(moveable0)) / (static_cast<int>(moveable0) + static_cast<int>(moveable1));
 
 	return CheckFacesAfterCollapse(iHe, newPos, relaxed > 0) && CheckFacesAfterCollapse(m.HeTwin(iHe), newPos, relaxed > 0);
 }

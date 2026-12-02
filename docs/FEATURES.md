@@ -440,8 +440,15 @@ regularizes edge lengths and triangle aspect ratios. Key knobs:
   is still sharp on the current surface, and its vertices project back onto
   the input crease. A crease vertex moves only along a straight crease, so
   where creases crowd into a network (a rough scan at the default angle) they
-  hold each other in place and the result stays finer than the target there:
-  raise the crease angle to trade that detail for regular triangles. A current edge sharper than the
+  hold each other in place. Two such vertices joined by a crease edge shorter
+  than the collapse threshold merge when the kept one lies within `approxError`
+  (default a tenth of `edgeMinLength`) of the plane of every face around the
+  other, the cheaper end going: relief below the tolerance is noise, relief
+  above it a feature that stays, so a corner outlives a shallow junction beside
+  it. The default keeps real features and thins a rough scan modestly; a larger
+  `approxError` thins it further and takes relief of that size with it, and
+  raising the crease angle trades the rest of that detail for regular
+  triangles. A current edge sharper than the
   crease angle with no input crease under it is one only if the input turns
   that sharply within a band narrower than the target length (a fillet or a
   rounded ridge), sampled L/4 and L/2 to either side; a coarse approximation of

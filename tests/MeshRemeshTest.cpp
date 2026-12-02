@@ -37,6 +37,7 @@
 #include <limits>
 #include <algorithm>
 #include <numeric>
+#include <random>
 
 namespace halfmesh {
 namespace {
@@ -1461,6 +1462,75 @@ TEST(MeshRemesh, FeaturesComeFromTheInputSurface)
 		EXPECT_GE(expected, c.minFeatureVertices);
 		EXPECT_EQ(stats.featureVertices, expected);
 	}
+}
+
+// Height field over an n x n grid of unit cells, each cell split along its flatter
+// diagonal so the faces of a pyramid stay planar.
+static Mesh HeightField(int n, const std::function<float(int, int)>& height)
+{
+	Mesh mesh;
+	for (int i = 0; i <= n; ++i)
+		for (int j = 0; j <= n; ++j)
+			mesh.vertices.emplace_back(float(i), float(j), height(i, j));
+	const auto id = [n](int i, int j) { return static_cast<Mesh::VIndex>(i * (n + 1) + j); };
+	for (int i = 0; i < n; ++i)
+		for (int j = 0; j < n; ++j) {
+			const Mesh::VIndex a = id(i, j), b = id(i + 1, j), c = id(i + 1, j + 1), d = id(i, j + 1);
+			if (std::abs(mesh.vertices[a].z() - mesh.vertices[c].z()) <= std::abs(mesh.vertices[b].z() - mesh.vertices[d].z())) {
+				mesh.faces.emplace_back(a, b, c);
+				mesh.faces.emplace_back(a, c, d);
+			} else {
+				mesh.faces.emplace_back(a, b, d);
+				mesh.faces.emplace_back(b, c, d);
+			}
+		}
+	return mesh;
+}
+
+// Creases packed closer than the target length lock each other's vertices, so a
+// rough surface never coarsens. Two such vertices merge when that moves the surface
+// by no more than the remesh tolerance, and only then: relief above the tolerance
+// is a feature and stays, vertex for vertex.
+TEST(MeshRemesh, CrowdedCreasesMergeWithinTolerance)
+{
+	const int n = 48;
+	const auto remesh = [](Mesh mesh, float approxError, int iterations) {
+		Mesh::RemeshParams p;
+		p.SetEdgeLength(2.f);
+		p.iterations = iterations;
+		p.approxError = approxError;
+		mesh.RemeshIsotropic(p);
+		EXPECT_TRUE(mesh.ValidateHalfMesh());
+		return mesh;
+	};
+	// roughness within +-0.2 of a plane: every face tilts and most edges are creases
+	std::mt19937 rng(7);
+	const Mesh rough = HeightField(n, [&](int, int) { return 0.4f * (static_cast<float>(rng() % 1024) / 1023.f - 0.5f); });
+	// a merge needs a short crease edge between two locked vertices, which each pass
+	// uncovers a few more of: the count converges over many passes
+	const int passes = 20;
+	const std::size_t flat = remesh(HeightField(n, [](int, int) { return 0.f; }), 0.f, passes).vertices.size();
+	const std::size_t pinned = remesh(rough, 1e-6f, passes).vertices.size(); // no vertex lies that close to its neighbour's faces
+	const std::size_t merged = remesh(rough, 2.f, passes).vertices.size(); // tolerance above the relief
+	std::cout << "[CrowdedCreases] flat V=" << flat << " rough: pinned V=" << pinned << " merged V=" << merged << "\n";
+	EXPECT_LT(pinned - flat, 4 * (pinned - merged)) << "merging recovers a clear share of what the creases pin above the smooth result";
+
+	// mesas one cell across and one high on 45 degree slopes, a period apart: their
+	// relief is above the default tolerance, so every top corner survives in place
+	const int period = 8;
+	const auto profile = [=](int t) { return std::clamp(std::min(t % period - 3, 6 - t % period), 0, 1); };
+	const Mesh mesas = remesh(HeightField(n, [&](int i, int j) { return static_cast<float>(std::min(profile(i), profile(j))); }), 0.f, 5);
+	unsigned corners = 0, kept = 0;
+	for (int i = 0; i <= n; ++i)
+		for (int j = 0; j <= n; ++j) {
+			if (profile(i) == 0 || profile(j) == 0)
+				continue;
+			++corners;
+			const Mesh::Vertex corner(static_cast<float>(i), static_cast<float>(j), 1.f);
+			kept += std::any_of(mesas.vertices.begin(), mesas.vertices.end(), [&](const Mesh::Vertex& v) { return (v - corner).norm() < 1e-4f; });
+		}
+	EXPECT_GT(corners, 0u);
+	EXPECT_EQ(kept, corners);
 }
 
 TEST(MeshRemesh, ExtremeCoordsAndDegenerateFaceDoNotHangOrNaN)

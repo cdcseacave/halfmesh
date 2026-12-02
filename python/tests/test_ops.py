@@ -426,12 +426,28 @@ def test_remesh_adapt_intersects_vertex_sizing():
     assert with_fine > curvature_only * 3 // 2
 
 
+def test_remesh_approx_error_merges_crowded_creases():
+    # a rough sheet: creases everywhere, each locking its neighbours. Without adapt the
+    # tolerance decides whether they may merge, so a loose one coarsens what a tight one pins
+    n = 32
+    ij = np.stack(np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij"), -1).reshape(-1, 2)
+    z = np.random.default_rng(7).uniform(-0.2, 0.2, len(ij))
+    v = np.column_stack([ij, z]).astype(np.float32)
+    a = (ij[:, 0] < n) & (ij[:, 1] < n)
+    i0 = np.flatnonzero(a)
+    f = np.concatenate([np.column_stack([i0, i0 + n + 1, i0 + n + 2]), np.column_stack([i0, i0 + n + 2, i0 + 1])]).astype(np.uint32)
+    tight = len(hm.remesh(v, f, 2.0, 5, approx_error=1e-6)[0])
+    loose = len(hm.remesh(v, f, 2.0, 5, approx_error=2.0)[0])
+    assert loose < tight
+
+
 def test_remesh_rejects_bad_adaptive_params():
     v, f = _cube_mesh()
-    with pytest.raises(ValueError, match="without adapt"):  # a tolerance that would be ignored
-        hm.remesh(v, f, 0.5, 3, approx_error=1e-4)
-    with pytest.raises(ValueError):  # negative tolerance
-        hm.remesh(v, f, 0.5, 3, adapt=True, approx_error=-1.0)
+    for adapt in (False, True):  # negative or non-finite tolerance, in either mode
+        with pytest.raises(ValueError):
+            hm.remesh(v, f, 0.5, 3, adapt=adapt, approx_error=-1.0)
+        with pytest.raises(ValueError):
+            hm.remesh(v, f, 0.5, 3, adapt=adapt, approx_error=float("nan"))
     with pytest.raises(ValueError):  # non-positive lower clamp
         hm.remesh(v, f, 0.5, 3, adapt=True, min_adaptive_mult=0.0)
     with pytest.raises(ValueError):  # inverted range
