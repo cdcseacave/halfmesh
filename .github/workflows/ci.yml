@@ -208,9 +208,9 @@ jobs:
   # ThreadSanitizer over the full suite — the only tool that proves the
   # disjoint-writes claims of the thread-pool parallelism in RemeshIsotropic
   # and ParametrizeCharts. RelWithDebInfo because TSan wants -O1+. Advisory:
-  # uninstrumented third-party threading (e.g. OpenCV's parallel_for) can
-  # false-positive; if so, add a TSAN_OPTIONS suppressions file under
-  # tests/sanitize/ (third-party entries ONLY, same policy as suppressions.txt).
+  # uninstrumented third-party code (OpenCV) can false-positive; those reports
+  # are listed in tests/sanitize/tsan-suppressions.txt (third-party entries
+  # ONLY, same policy as suppressions.txt).
   # ===========================================================================
   tsan:
     name: Sanitizers (ubuntu TSan, advisory)
@@ -252,7 +252,7 @@ jobs:
       # already 19 minutes of serial testing.
       - name: Test (under TSan)
         env:
-          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1:suppressions=${{ github.workspace }}/tests/sanitize/tsan-suppressions.txt
         run: ctest --test-dir build-tsan -j3 --output-on-failure
 
   # ===========================================================================

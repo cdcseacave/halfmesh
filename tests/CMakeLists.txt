@@ -23,6 +23,12 @@ macro(halfmesh_discover_tests target)
     gtest_discover_tests(${target} DISCOVERY_TIMEOUT ${HALFMESH_GTEST_DISCOVERY_TIMEOUT})
 endmacro()
 
+# Link halfmesh ahead of every third-party archive. Each archive carries its own
+# copy of the libstdc++ inline functions it calls and the linker keeps the first
+# one it loads; under a sanitizer that has to be an instrumented copy (a
+# shared_ptr release taken from OpenCV hides the count's atomic from TSan).
+link_libraries(halfmesh::halfmesh)
+
 # Shared test infra (also used by the perf harness).
 # halfmesh_corpus: analytic mesh generators + dirty synthesizers.
 # Namespace: hmtest::corpus. Links halfmesh::halfmesh only (no metrics in lib).

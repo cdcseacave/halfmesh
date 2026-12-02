@@ -1067,10 +1067,10 @@ unsigned ConeLloydSegment(const SegmentState& s, const ParametrizeParams& params
 		for (unsigned c = 0; c < k; ++c)
 			if (m.error(c) > F_max && worstf[c] != NONE)
 				add.push_back(worstf[c]);
-		// cap-blocked / unreached faces must be re-seeded (they cover real geometry).
 #ifdef HM_ATLAS_DEBUG
 		unsigned blocked = 0;
 #endif
+		// cap-blocked / unreached faces must be re-seeded (they cover real geometry).
 		for (FIndex f = 0; f < nf; ++f)
 			if (chart[f] == NONE && !isSeed[f]) {
 				add.push_back(f);
