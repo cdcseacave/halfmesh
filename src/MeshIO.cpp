@@ -1327,15 +1327,23 @@ bool Mesh::SaveGLTF(const std::string& fileName, bool binary,
 		material.name = "material";
 		material.doubleSided = doubleSided;
 		if (HasTexture()) {
-			// Textured path: full material with embedded image + TEXCOORD_0
-			material.emissiveFactor = std::vector<double>{0.0, 0.0, 0.0};
-			material.pbrMetallicRoughness.baseColorTexture.index = gltfModel.textures.size();
-			material.pbrMetallicRoughness.baseColorTexture.texCoord = 0;
-			material.pbrMetallicRoughness.baseColorFactor = std::vector<double>{1.0, 1.0, 1.0, 1.0};
-			material.pbrMetallicRoughness.metallicFactor = 0;
-			material.pbrMetallicRoughness.roughnessFactor = 1;
-			material.extensions = {{"KHR_materials_unlit", {}}};
-			gltfModel.extensionsUsed = {"KHR_materials_unlit"};
+			// Textured path: TEXCOORD_0, and a full material with its image unless the
+			// blob's texture is empty (a missing sidecar): that one keeps its UVs and
+			// goes out without an image, as SavePLY skips it
+			ASSERT(mesh.texturesDiffuse.size() == 1);
+			const bool hasImage = !mesh.texturesDiffuse[0].empty();
+			if (hasImage) {
+				material.emissiveFactor = std::vector<double>{0.0, 0.0, 0.0};
+				material.pbrMetallicRoughness.baseColorTexture.index = gltfModel.textures.size();
+				material.pbrMetallicRoughness.baseColorTexture.texCoord = 0;
+				material.pbrMetallicRoughness.baseColorFactor = std::vector<double>{1.0, 1.0, 1.0, 1.0};
+				material.pbrMetallicRoughness.metallicFactor = 0;
+				material.pbrMetallicRoughness.roughnessFactor = 1;
+				material.extensions = {{"KHR_materials_unlit", {}}};
+				gltfModel.extensionsUsed = {"KHR_materials_unlit"};
+			} else {
+				REPORT_WARNING("SaveGLTF: empty texture, its faces are saved with UVs and no image: {}", fileName);
+			}
 
 			static_assert(2 * sizeof(TexCoord::Scalar) == sizeof(TexCoord),
 			              "TexCoord expected to be continuous");
@@ -1358,44 +1366,41 @@ bool Mesh::SaveGLTF(const std::string& fileName, bool binary,
 			                 vertexTexcoordBufferView.byteLength);
 			gltfModel.bufferViews.emplace_back(std::move(vertexTexcoordBufferView));
 
-			tinygltf::Texture gltfTexture;
-			gltfTexture.name = "texture";
-			gltfTexture.source = gltfModel.images.size();
-			gltfTexture.sampler = gltfModel.samplers.size();
-			gltfModel.textures.emplace_back(std::move(gltfTexture));
+			if (hasImage) {
+				tinygltf::Texture gltfTexture;
+				gltfTexture.name = "texture";
+				gltfTexture.source = gltfModel.images.size();
+				gltfTexture.sampler = gltfModel.samplers.size();
+				gltfModel.textures.emplace_back(std::move(gltfTexture));
 
-			ASSERT(mesh.texturesDiffuse.size() == 1);
-			tinygltf::Image gltfImage;
-			// tinygltf builds the output filename from name + the extension it maps
-			// from mimeType, then picks its encoder from that extension -- so
-			// mimeType is what actually selects JPEG vs PNG.  The name must be
-			// unique per blob: with embedImages it goes unused (the pixels land in
-			// a base64 URI), but without it every blob would otherwise write to,
-			// and reference, one and the same file on disc.
-			gltfImage.name = HALFMESH_FORMAT("{}_diffuse{:02}", stem, gltfModel.images.size());
-			if (!mesh.texturesDiffuse[0].empty()) {
+				tinygltf::Image gltfImage;
+				// tinygltf builds the output filename from name + the extension it maps
+				// from mimeType, then picks its encoder from that extension -- so
+				// mimeType is what actually selects JPEG vs PNG.  The name must be
+				// unique per blob: with embedImages it goes unused (the pixels land in
+				// a base64 URI), but without it every blob would otherwise write to,
+				// and reference, one and the same file on disc.
+				gltfImage.name = HALFMESH_FORMAT("{}_diffuse{:02}", stem, gltfModel.images.size());
 				gltfImage.width = mesh.texturesDiffuse[0].cols;
 				gltfImage.height = mesh.texturesDiffuse[0].rows;
 				gltfImage.component = 3;
 				gltfImage.bits = 8;
 				gltfImage.pixel_type = TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE;
 				gltfImage.mimeType = imageMimeType;
-				const size_t nbytes = static_cast<size_t>(mesh.texturesDiffuse[0].cols) * static_cast<size_t>(mesh.texturesDiffuse[0].rows) * 3;
-				gltfImage.image.resize(nbytes);
-				if (nbytes > 0)
-					cv::cvtColor(mesh.texturesDiffuse[0],
-					             cv::Mat(mesh.texturesDiffuse[0].size(), CV_8UC3, gltfImage.image.data()),
-					             cv::COLOR_BGR2RGB);
-			}
-			gltfModel.images.emplace_back(std::move(gltfImage));
+				gltfImage.image.resize(static_cast<size_t>(gltfImage.width) * static_cast<size_t>(gltfImage.height) * 3);
+				cv::cvtColor(mesh.texturesDiffuse[0],
+				             cv::Mat(mesh.texturesDiffuse[0].size(), CV_8UC3, gltfImage.image.data()),
+				             cv::COLOR_BGR2RGB);
+				gltfModel.images.emplace_back(std::move(gltfImage));
 
-			tinygltf::Sampler gltfSampler;
-			gltfSampler.name = "sampler";
-			gltfSampler.minFilter = TINYGLTF_TEXTURE_FILTER_LINEAR;
-			gltfSampler.magFilter = TINYGLTF_TEXTURE_FILTER_LINEAR;
-			gltfSampler.wrapS = TINYGLTF_TEXTURE_WRAP_CLAMP_TO_EDGE;
-			gltfSampler.wrapT = TINYGLTF_TEXTURE_WRAP_CLAMP_TO_EDGE;
-			gltfModel.samplers.emplace_back(std::move(gltfSampler));
+				tinygltf::Sampler gltfSampler;
+				gltfSampler.name = "sampler";
+				gltfSampler.minFilter = TINYGLTF_TEXTURE_FILTER_LINEAR;
+				gltfSampler.magFilter = TINYGLTF_TEXTURE_FILTER_LINEAR;
+				gltfSampler.wrapS = TINYGLTF_TEXTURE_WRAP_CLAMP_TO_EDGE;
+				gltfSampler.wrapT = TINYGLTF_TEXTURE_WRAP_CLAMP_TO_EDGE;
+				gltfModel.samplers.emplace_back(std::move(gltfSampler));
+			}
 		} else if (mesh.HasTextureCoordinates()) {
 			// UV-only path: emit TEXCOORD_0 without a texture image.
 			// This supports the atlas/unwrap pipeline which generates UVs in

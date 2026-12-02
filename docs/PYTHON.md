@@ -168,7 +168,9 @@ boundary of a scanned surface stays open while its small gaps are patched.
 `closed` (an `int`) is the number of holes filled. Pass a large cap to fill
 every hole. A loop that outlines its own connected component (an isolated
 triangle, a small flat fragment) is not a hole and stays open; see
-`Mesh::CloseHoles` in `FEATURES.md`.
+`Mesh::CloseHoles` in `FEATURES.md`. A loop that passes twice through one point
+is filled lobe by lobe and the coincident vertices there are welded into one,
+so the input vertices are not always a prefix of `v`.
 
 ### `remove_vertices_and_fill(vertices, faces, vertex_indices) -> (v, f, filled)`
 

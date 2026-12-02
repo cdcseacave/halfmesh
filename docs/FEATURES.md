@@ -323,7 +323,8 @@ half-edge core accepts:
   mesh surface close behind or in front of them along their normal: probes at
   0.5, 1, 2, …, `reach` × the longest edge on both sides of the centroid, hit
   when the nearest surface lies within `cone` × the probe distance (`cone` < 1,
-  or the face's own plane would count). A lid across an open box or a sheet
+  or the face's own plane would count). A face's probes end once they are too
+  far to reach the mesh, so any finite `reach` terminates. A lid across an open box or a sheet
   under a chassis is capped; a coarsely sampled real surface has nothing behind
   it and survives, which no edge-length statistic can tell apart. Probes run in
   parallel on a `TriangleBVH`.
@@ -436,8 +437,11 @@ regularizes edge lengths and triangle aspect ratios. Key knobs:
   its creases, and its cone points (a tip whose edges are each too shallow to
   be creases but whose angle defect survives at the target scale). The passes
   carry them through split/collapse; a crease pins its vertices only while it
-  is still sharp on the current surface (scan noise flattens out), and its
-  vertices project back onto the input crease. A current edge sharper than the
+  is still sharp on the current surface, and its vertices project back onto
+  the input crease. A crease vertex moves only along a straight crease, so
+  where creases crowd into a network (a rough scan at the default angle) they
+  hold each other in place and the result stays finer than the target there:
+  raise the crease angle to trade that detail for regular triangles. A current edge sharper than the
   crease angle with no input crease under it is one only if the input turns
   that sharply within a band narrower than the target length (a fillet or a
   rounded ridge), sampled L/4 and L/2 to either side; a coarse approximation of
@@ -518,7 +522,10 @@ and are skipped. A loop that passes twice through one *point* — holes meeting
 at a vertex, which a native removal splits into coincident copies, merge into
 one loop through them — would need a back-to-back bridge between the copies;
 it is filled lobe by lobe instead, and the copies are welded back into one
-vertex (each weld moves the last vertex into the freed slot). A loop that
+vertex (each weld moves the last vertex into the freed slot). The copies are
+recognised by position, so vertices the input left unwelded at such a point
+are welded too: closing the loop between them takes either that or a
+zero-area face. A loop that
 outlines its own connected component — its vector
 area is at least 3/4 of the component's surface area — is not a hole and stays
 open: an isolated triangle's 3-loop would be filled with the triangle reversed,

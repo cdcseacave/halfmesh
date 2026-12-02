@@ -828,6 +828,22 @@ TEST(MeshRepairTest, RemoveLongEdgeFacesCappedHugeReachStopsAtMeshExtent)
 	EXPECT_EQ(mesh.faces.size(), 128u);
 }
 
+TEST(MeshRepairTest, RemoveLongEdgeFacesCappedZeroMedianStopsAtMeshExtent)
+{
+	// most faces collapsed to a point: the median longest edge is 0, every other face
+	// is a candidate, and each one's probes still end at the mesh extent. The floor
+	// and the lid face each other, so all of them go
+	Mesh mesh = MakeFloorAndLid(100.f);
+	const Mesh::FIndex extended = static_cast<Mesh::FIndex>(mesh.faces.size());
+	for (Mesh::FIndex f = 0; f <= extended; ++f) {
+		const Mesh::VIndex v = static_cast<Mesh::VIndex>(mesh.vertices.size());
+		mesh.vertices.insert(mesh.vertices.end(), 3, Mesh::Vertex(4.f, 4.f, 50.f));
+		mesh.faces.emplace_back(v, v + 1, v + 2);
+	}
+	EXPECT_EQ(mesh.RemoveLongEdgeFacesCapped(2.f, 1e30f), extended);
+	EXPECT_EQ(mesh.faces.size(), extended + 1u);
+}
+
 // ---------------------------------------------------------------------------
 // RemoveSpuriousComponents
 // ---------------------------------------------------------------------------

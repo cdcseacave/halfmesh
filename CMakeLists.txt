@@ -72,16 +72,11 @@ if(HALFMESH_BUILD_PYTHON)
 	cmake_host_system_information(RESULT _hm_host_arch QUERY OS_PLATFORM)
 	if(NOT DEFINED VCPKG_TARGET_TRIPLET AND NOT DEFINED ENV{VCPKG_DEFAULT_TRIPLET}
 	   AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND _hm_host_arch STREQUAL "x86_64")
-		set(_hm_pic_triplet_dir "${CMAKE_CURRENT_SOURCE_DIR}/cmake/triplets")
-		if(DEFINED VCPKG_OVERLAY_TRIPLETS)
-			list(APPEND VCPKG_OVERLAY_TRIPLETS "${_hm_pic_triplet_dir}")
-		elseif(DEFINED ENV{VCPKG_OVERLAY_TRIPLETS})
-			set(VCPKG_OVERLAY_TRIPLETS "$ENV{VCPKG_OVERLAY_TRIPLETS};${_hm_pic_triplet_dir}")
-		else()
-			set(VCPKG_OVERLAY_TRIPLETS "${_hm_pic_triplet_dir}")
-		endif()
+		# appended to the CMake list only: vcpkg itself adds the directories of the
+		# VCPKG_OVERLAY_TRIPLETS environment variable (a path list in the platform's
+		# own separator, not a CMake list) to the ones passed here
+		list(APPEND VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/triplets")
 		set(VCPKG_OVERLAY_TRIPLETS "${VCPKG_OVERLAY_TRIPLETS}" CACHE STRING "" FORCE)
-		unset(_hm_pic_triplet_dir)
 		set(VCPKG_TARGET_TRIPLET "x64-linux-pic" CACHE STRING "")
 	endif()
 	unset(_hm_host_arch)

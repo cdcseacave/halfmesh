@@ -636,6 +636,7 @@ class Mesh
 	// through one point (holes meeting at a vertex that a native removal split
 	// into coincident copies) is filled lobe by lobe and the copies are welded
 	// back into one vertex; each weld moves the last vertex into the freed slot.
+	// Copies are matched by position, so vertices left unwelded there weld too.
 	// Filling invalidates the texture attributes (the new faces have no authored
 	// UVs), so they are cleared.
 	//  - maxHoleEdges: largest hole to fill, in boundary edges (0 is a no-op)

@@ -959,18 +959,9 @@ Mesh::FIndex Mesh::RemoveLongEdgeFacesCapped(float factor, float reach, float co
 	// probe distances in units of the face's longest edge: half an edge for a cavity
 	// as shallow as the face is wide, then every whole edge length up to reach. The
 	// centroid lies on the mesh, so a probe farther than diagonal / (1 - cone) from it
-	// is more than cone x its distance from every mesh point and cannot hit: reach is
-	// clamped there, in units of the candidate threshold (below every candidate's
-	// longest edge), which also bounds the probe count for any finite reach
-	const double diagonal = bvh.GetAABBox().diagonal().norm();
-	const double maxUnits = (minLongestEdge > 0.f)
-	                            ? std::min<double>(reach, diagonal / ((1.0 - cone) * minLongestEdge))
-	                            : static_cast<double>(reach);
-	std::vector<float> probeDistances;
-	if (reach >= 0.5f)
-		probeDistances.push_back(0.5f);
-	for (uint64_t d = 1; static_cast<double>(d) <= maxUnits; ++d)
-		probeDistances.emplace_back(static_cast<float>(d));
+	// is more than cone x its distance from every mesh point and cannot hit: each
+	// face stops there, which bounds its probe count for any finite reach
+	const double maxDistance = bvh.GetAABBox().diagonal().norm() / (1.0 - cone);
 	std::vector<uint8_t> capped(candidates.size(), 0);
 	BS::light_thread_pool pool;
 	ParallelForPool(pool, candidates.size(), [&](std::size_t i) {
@@ -987,8 +978,9 @@ Mesh::FIndex Mesh::RemoveLongEdgeFacesCapped(float factor, float reach, float co
 		normal /= length;
 		const Vertex centroid = (corners[0] + corners[1] + corners[2]) / Type(3);
 		const float longestEdge = longestEdges[idxFace];
-		for (const float d : probeDistances) {
-			const Type dist = static_cast<Type>(d * longestEdge);
+		const double maxUnits = std::min<double>(reach, maxDistance / longestEdge);
+		for (double d = 0.5; d <= maxUnits; d = std::floor(d) + 1) {
+			const Type dist = static_cast<Type>(static_cast<float>(d) * longestEdge);
 			for (const Type side : {Type(1), Type(-1)}) {
 				const Vertex probe = centroid + normal * (side * dist);
 				if (bvh.NearestPoint(probe, static_cast<Type>(cone) * dist).IsValid()) {

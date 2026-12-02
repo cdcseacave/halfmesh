@@ -425,6 +425,27 @@ TEST(MeshIoTest, SaveGLTFExternalImagesArePerBlob)
 	std::filesystem::remove_all(dir);
 }
 
+// An empty texture (what a missing sidecar loads as) keeps its blob's UVs and is
+// saved without an image, like SavePLY; its sibling is written as usual.
+TEST(MeshIoTest, SaveGLTFEmptyTextureDegradesGracefully)
+{
+	halfmesh::Mesh mesh = TwoBlobTexturedMesh();
+	mesh.texturesDiffuse[1] = cv::Mat();
+	ASSERT_TRUE(mesh.HasTexture());
+	const size_t numFaces = mesh.faces.size();
+
+	const std::string path =
+	    (std::filesystem::temp_directory_path() / "halfmesh_empty_tex.gltf").string();
+	ASSERT_TRUE(mesh.SaveGLTF(path, /*binary=*/false));
+
+	halfmesh::Mesh reloaded;
+	ASSERT_TRUE(reloaded.LoadGLTF(path));
+	EXPECT_EQ(reloaded.faces.size(), numFaces);
+	EXPECT_EQ(reloaded.faceTexcoords.size(), numFaces * 3) << "every blob keeps its UVs";
+	EXPECT_EQ(reloaded.texturesDiffuse.size(), 1u) << "only the non-empty texture is written";
+	std::filesystem::remove(path);
+}
+
 // ---------------------------------------------------------------------------
 // glTF coordinate-frame contract.
 //

@@ -324,8 +324,9 @@ void RemeshData::TagConePoints()
 // ---------------------------------------------------------------------------
 // RetagCreases
 // The creases acting in the next passes. An input crease acts while it is still
-// sharp on the current surface: one far shorter than the target length (scan
-// noise) flattens out as the faces around it coarsen and stops pinning vertices.
+// sharp on the current surface: an isolated one flattens out as the faces around
+// it coarsen and stops pinning vertices. Creases crowded into a network lock each
+// other's vertices (CheckVertexCanMoveOnCollapse), never coarsen, and stay.
 // Any other current edge sharper than the crease angle is a crease only if the
 // INPUT has a feature there at the target scale L: its normals, sampled L/4 to
 // either side of the edge, turn past the crease angle, and that turn is

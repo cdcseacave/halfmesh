@@ -1218,6 +1218,8 @@ static void EnumerateBoundaryLoops(const HalfMesh& hm,
 // point; zero-area needle triangles join consecutive copies, so the patch still
 // spans the whole loop as one disk, and collapsing each zero-length copy-to-copy
 // edge then drops the needles and welds the point back into a single vertex.
+// The fold is a property of the positions, so copies are matched by position:
+// vertices the input left unwelded at such a point need the same weld to close.
 struct PinchedLoop
 {
 	struct Lobe
