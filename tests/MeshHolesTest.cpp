@@ -1857,5 +1857,38 @@ TEST(MeshHolesTest, FilledPinchWeldsItsCopies)
 	}
 }
 
+// Two pinch points on one loop, P0 -> Q0 -> a -> b -> Q1 -> c -> f -> P1 -> d -> e,
+// with an ear fan (Q1, c, f, P1) whose edge P1-Q1 mirrors the boundary edge P0-Q0:
+// each weld alone keeps disjoint one-rings, but welding Q makes it a third common
+// neighbour of P0 and P1. The lobe holding P0 -> Q0 sees P1-Q1 through its aliases
+// as an existing interior edge, so it cannot be triangulated and the loop stays
+// open before any weld runs.
+TEST(MeshHolesTest, PinchWithMirroredEdgeStaysOpen)
+{
+	Mesh m;
+	m.vertices = {{0, 0, 0}, {2, 0, 0}, {3, 1, 0}, {3, -1, 0}, {2, 0, 0}, {1.5f, -1, 0}, {0.5f, -1, 0}, {0, 0, 0}, {-1, -1, 0}, {-1, 1, 0}, // hole loop
+	              {-3, -3, 0},
+	              {5, -3, 0},
+	              {5, 3, 0},
+	              {-3, 3, 0}}; // rim
+	const std::vector<Mesh::VIndex> inner{0, 1, 2, 3, 4, 7, 8, 9}; // the loop without the ear's c, f
+	for (std::size_t k = 0, j = 0; k < inner.size(); ++k) {
+		const Mesh::VIndex o = Mesh::VIndex(10 + j % 4);
+		m.faces.emplace_back(inner[(k + 1) % inner.size()], inner[k], o);
+		if (k % 2 == 1) {
+			++j;
+			m.faces.emplace_back(inner[(k + 1) % inner.size()], o, Mesh::VIndex(10 + j % 4));
+		}
+	}
+	m.faces.emplace_back(4, 7, 6); // the ear
+	m.faces.emplace_back(4, 6, 5);
+	m.ListHalfEdges();
+	ASSERT_TRUE(m.ValidateHalfMesh());
+	ASSERT_EQ(CountBoundaryLoops(m), 2u);
+	EXPECT_EQ(m.CloseHoles(30), 0u); // the rim outlines the component
+	EXPECT_TRUE(m.ValidateHalfMesh());
+	EXPECT_EQ(CountBoundaryLoops(m), 2u);
+}
+
 } // namespace
 } // namespace halfmesh

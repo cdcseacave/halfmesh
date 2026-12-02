@@ -828,6 +828,23 @@ TEST(MeshRepairTest, RemoveLongEdgeFacesCappedHugeReachStopsAtMeshExtent)
 	EXPECT_EQ(mesh.faces.size(), 128u);
 }
 
+TEST(MeshRepairTest, RemoveLongEdgeFacesCappedTinyFaceProbesFinitely)
+{
+	// zero-area faces pull the median longest edge to 0, so a 1e-9 face is a
+	// candidate whose extent bound is ~1e16 edge lengths, past where a whole-unit
+	// step stops advancing a double (2^53); nothing lies off the shared plane
+	Mesh mesh;
+	mesh.vertices = {{0, 0, 0}, {1e-9f, 0, 0}, {0, 1e-9f, 0}, {1e7f, 0, 0}, {1e7f, 1e7f, 0}, {0, 1e7f, 0}};
+	mesh.faces = {{0, 1, 2}, {3, 4, 5}};
+	for (int k = 0; k < 5; ++k) {
+		const Mesh::VIndex v = static_cast<Mesh::VIndex>(mesh.vertices.size());
+		mesh.vertices.insert(mesh.vertices.end(), 3, Mesh::Vertex(5e6f, 5e6f, 0));
+		mesh.faces.emplace_back(v, v + 1, v + 2);
+	}
+	EXPECT_EQ(mesh.RemoveLongEdgeFacesCapped(2.f, 1e30f), 0u);
+	EXPECT_EQ(mesh.faces.size(), 7u);
+}
+
 TEST(MeshRepairTest, RemoveLongEdgeFacesCappedZeroMedianStopsAtMeshExtent)
 {
 	// most faces collapsed to a point: the median longest edge is 0, every other face

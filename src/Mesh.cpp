@@ -957,7 +957,7 @@ void Mesh::ECollapse(EIndex iE)
 	vertices.pop_back();
 	// the per-vertex attributes move in lockstep with the position swap-pop,
 	// mirroring RemoveUnreferencedVertices/RemoveVertices.
-	VertexAttributesSwapPop(removedData.verts[0]);
+	VertexAttributesSwapPop(removedData.verts[0], {});
 	InvalidateFaces();
 	// re-harvesting the whole array for one collapse is O(F); a caller collapsing
 	// many edges should scope the loop in BeginHalfEdgePipeline, which suppresses
@@ -1009,7 +1009,7 @@ Mesh::VIndex Mesh::RemoveUnreferencedVerticesHalfEdge()
 	for (VIndex removed : removedVerts) {
 		vertices[removed] = vertices.back();
 		vertices.pop_back();
-		VertexAttributesSwapPop(removed);
+		VertexAttributesSwapPop(removed, {});
 	}
 	if (!removedVerts.empty())
 		InvalidateFaces();
@@ -1205,7 +1205,7 @@ bool Mesh::RemoveFacesHalfEdgeImpl(std::vector<FIndex>& faceRemoves, std::vector
 	for (VIndex vertex : removedVerts) {
 		vertices[vertex] = vertices.back();
 		vertices.pop_back();
-		VertexAttributesSwapPop(vertex);
+		VertexAttributesSwapPop(vertex, {});
 	}
 	InvalidateFaces();
 	ASSERT(vertices.size() == halfMesh.VSize());

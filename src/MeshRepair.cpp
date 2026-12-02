@@ -509,7 +509,7 @@ Mesh::FIndex Mesh::RemoveDegenerateFacesHalfEdge(Type thArea)
 			// the survivor moves to the midpoint, so any authored normal it carried
 			// is stale; drop them before the swap-pop rather than shuffle them first
 			InvalidateVertexNormals();
-			VertexAttributesSwapPop(removedData.verts[0]);
+			VertexAttributesSwapPop(removedData.verts[0], {});
 			vertices[vertexMoved] = midpoint;
 			++numCollapses;
 			topologyChanged = repaired = true;
@@ -960,8 +960,14 @@ Mesh::FIndex Mesh::RemoveLongEdgeFacesCapped(float factor, float reach, float co
 	// as shallow as the face is wide, then every whole edge length up to reach. The
 	// centroid lies on the mesh, so a probe farther than diagonal / (1 - cone) from it
 	// is more than cone x its distance from every mesh point and cannot hit: each
-	// face stops there, which bounds its probe count for any finite reach
+	// face stops there. Far out the step grows to half the ball radius (consecutive
+	// balls still overlap) and never drops below 1/1024 of the distance, so the
+	// probe count stays logarithmic even for a face tiny against the mesh
 	const double maxDistance = bvh.GetAABBox().diagonal().norm() / (1.0 - cone);
+	if (!std::isfinite(maxDistance)) {
+		SyncFacesOnPublicExit(); // no finite face for a probe to hit
+		return initialFaces - halfMesh.FSize();
+	}
 	std::vector<uint8_t> capped(candidates.size(), 0);
 	BS::light_thread_pool pool;
 	ParallelForPool(pool, candidates.size(), [&](std::size_t i) {
@@ -979,7 +985,7 @@ Mesh::FIndex Mesh::RemoveLongEdgeFacesCapped(float factor, float reach, float co
 		const Vertex centroid = (corners[0] + corners[1] + corners[2]) / Type(3);
 		const float longestEdge = longestEdges[idxFace];
 		const double maxUnits = std::min<double>(reach, maxDistance / longestEdge);
-		for (double d = 0.5; d <= maxUnits; d = std::floor(d) + 1) {
+		for (double d = 0.5; d <= maxUnits; d = std::floor(d) + std::max({1.0, std::floor(d * cone * 0.5), std::floor(d / 1024)})) {
 			const Type dist = static_cast<Type>(static_cast<float>(d) * longestEdge);
 			for (const Type side : {Type(1), Type(-1)}) {
 				const Vertex probe = centroid + normal * (side * dist);

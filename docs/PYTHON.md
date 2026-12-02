@@ -241,7 +241,8 @@ disables, a non-finite `factor` raises `ValueError`; the per-vertex cost grows w
 
 Drop long-edged faces (longest edge > `factor` × the median longest edge over all
 faces) that cap a cavity: probes on both sides of the centroid along the normal,
-at 0.5, 1, 2, …, `reach` × the longest edge, hit when the nearest mesh surface
+at 0.5, 1, 2, …, `reach` × the longest edge (past a 4-edge probe radius, every
+half radius), hit when the nearest mesh surface
 lies within `cone` × the probe distance. A lid across an open box or a sheet
 under a chassis has surface behind it and goes; a coarsely sampled real surface
 has nothing behind it and stays, which no edge-length statistic can tell apart.

@@ -126,8 +126,9 @@ class Mesh
 	};
 	TexLayout ClassifyTexLayout() const;
 	// Mirror the vertices' swap-pop: move the last entry into `idx` and shrink
-	// (the texture arrays too, where `tex` says they are per vertex).
-	void VertexAttributesSwapPop(VIndex idx, TexLayout tex = {});
+	// (the texture arrays too, where `tex` says they are per vertex). A half-edge
+	// native op passes `{}`: it drops the texture arrays in InvalidateFaces().
+	void VertexAttributesSwapPop(VIndex idx, TexLayout tex);
 	// Append a copy of `source`'s entries, for a vertex split.
 	void VertexAttributesAppendFrom(VIndex source);
 	// Drop the attributes that moving a vertex invalidates; call this from any
@@ -541,7 +542,8 @@ class Mesh
 	// of it along its normal spans occluded space (a lid across an open box, a sheet
 	// under a chassis), whereas a real surface that is merely sampled coarsely has
 	// nothing behind it. Probe points are placed on both sides of the centroid at
-	// 0.5, 1, 2, ..., reach x the longest edge; the face is capped when the surface
+	// 0.5, 1, 2, ..., reach x the longest edge (farther out, once a probe's radius
+	// passes 4 edges, every half radius); the face is capped when the surface
 	// nearest to some probe lies within cone x that probe's distance (a cone around
 	// the normal, so a hole in the surface behind does not hide it). Edge length alone
 	// cannot tell the two apart; this test does (factor, reach or cone <= 0 disables;

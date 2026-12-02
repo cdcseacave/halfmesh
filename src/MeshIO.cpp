@@ -607,8 +607,10 @@ bool Mesh::SavePLY(const std::string& fileName, bool binary) const
 	// the block below -- declare it out here beside normFaceTexcoords.
 	std::vector<int32_t> texnumbers;
 	if (HasTextureCoordinates()) {
+		// classified once so the blobs follow the UVs on a V == F tie, as everywhere
+		const TexLayout tex = ClassifyTexLayout();
 		normFaceTexcoords = FTexcoordsNormalizeFlipY();
-		if (normFaceTexcoords.size() == vertices.size() && normFaceTexcoords.size() != faces.size() * 3) {
+		if (tex.uvs == TexKeying::Vertex) {
 			// Per-vertex UV layout: expand to per-face-corner so PLY receives faces.size() * 3 UVs.
 			std::vector<TexCoord> expanded(faces.size() * 3);
 			FOREACHIDX (FIndex, f, faces)
@@ -623,10 +625,10 @@ bool Mesh::SavePLY(const std::string& fileName, bool binary) const
 			// The blob ids are uint8 in memory now, but the PLY property stays
 			// INT32 so already-written files and their readers are unaffected;
 			// widen through the scratch rather than changing the on-disk type.
-			if (faceTexblobs.size() == faces.size()) {
+			if (tex.blobs == TexKeying::Face) {
 				texnumbers.assign(faceTexblobs.begin(), faceTexblobs.end());
 			} else {
-				ASSERT(faceTexblobs.size() == vertices.size());
+				ASSERT(tex.blobs == TexKeying::Vertex);
 				texnumbers.resize(faces.size());
 				FOREACHIDX (FIndex, f, faces)
 					texnumbers[f] = static_cast<int32_t>(faceTexblobs[faces[f][0]]);
@@ -1268,16 +1270,12 @@ bool Mesh::SaveGLTF(const std::string& fileName, bool binary,
 	const char* const imageMimeType =
 	    imageFormat == ImageFormat::PNG ? "image/png" : "image/jpeg";
 	std::vector<Mesh> meshes;
+	const bool uvsPerVertex = ClassifyTexLayout().uvs == TexKeying::Vertex;
 	if (HasTexture())
-		meshes = (faceTexcoords.size() == vertices.size() && faceTexcoords.size() != faces.size() * 3)
-		             ? ToOneMeshPerTexblob()
-		             : ToTexCoordPerVertex().ToOneMeshPerTexblob();
+		meshes = uvsPerVertex ? ToOneMeshPerTexblob() : ToTexCoordPerVertex().ToOneMeshPerTexblob();
 	else if (HasTextureCoordinates())
 		// UV-only path: convert per-face-corner UVs to per-vertex (no image)
-		meshes.emplace_back(
-		    (faceTexcoords.size() == vertices.size() && faceTexcoords.size() != faces.size() * 3)
-		        ? *this
-		        : ToTexCoordPerVertexUVOnly());
+		meshes.emplace_back(uvsPerVertex ? *this : ToTexCoordPerVertexUVOnly());
 	else
 		meshes.emplace_back(*this);
 	const bool doubleSided = true;

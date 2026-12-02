@@ -990,7 +990,7 @@ unsigned RemeshData::CollapseShortEdges()
 		// mirror the half-edge swap-pop on the parallel per-vertex arrays
 		mesh.vertices[newIdxVertex] = mesh.vertices.back();
 		mesh.vertices.pop_back();
-		mesh.VertexAttributesSwapPop(newIdxVertex);
+		mesh.VertexAttributesSwapPop(newIdxVertex, {});
 		if (!sizing.empty()) {
 			sizing[newIdxVertex] = sizing.back();
 			sizing.pop_back();

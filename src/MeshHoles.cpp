@@ -1398,7 +1398,9 @@ static void WeldCopies(Mesh& mesh, const std::vector<Mesh::VIndex>& copies, Vert
 	for (std::size_t c = 1; c < copies.size(); ++c) {
 		const Mesh::VIndex a = slots(kept);
 		const Mesh::EIndex edge = mesh.halfMesh.EEdge(a, slots(copies[c]));
-		// the copies' disjoint one-rings (PinchSplitter) satisfy the link condition
+		// the link condition holds: the copies' parent one-rings are disjoint
+		// (PinchSplitter), and an edge between two welded points that already
+		// exists through other copies is forbidden to the lobe fill by its aliases
 		ASSERT(edge != math::NO_ID && mesh.halfMesh.EIsCollapseValidTopologically(edge));
 		HalfMesh::RemovedData removed;
 		mesh.halfMesh.ERemove(edge, removed);
@@ -1408,7 +1410,7 @@ static void WeldCopies(Mesh& mesh, const std::vector<Mesh::VIndex>& copies, Vert
 		const Mesh::VIndex last = static_cast<Mesh::VIndex>(mesh.vertices.size() - 1);
 		mesh.vertices[freed] = mesh.vertices.back();
 		mesh.vertices.pop_back();
-		mesh.VertexAttributesSwapPop(freed);
+		mesh.VertexAttributesSwapPop(freed, {});
 		slots.Move(last, freed);
 	}
 }

@@ -321,10 +321,11 @@ half-edge core accepts:
 - `RemoveLongEdgeFacesCapped(factor = 2, reach = 4, cone = 0.35)` — drop
   long-edged faces (longest edge > `factor` × the median longest edge) that have
   mesh surface close behind or in front of them along their normal: probes at
-  0.5, 1, 2, …, `reach` × the longest edge on both sides of the centroid, hit
+  0.5, 1, 2, …, `reach` × the longest edge on both sides of the centroid (past a
+  4-edge probe radius the step grows to half that radius), hit
   when the nearest surface lies within `cone` × the probe distance (`cone` < 1,
   or the face's own plane would count). A face's probes end once they are too
-  far to reach the mesh, so any finite `reach` terminates. A lid across an open box or a sheet
+  far to reach the mesh, and the growing step keeps their count logarithmic. A lid across an open box or a sheet
   under a chassis is capped; a coarsely sampled real surface has nothing behind
   it and survives, which no edge-length statistic can tell apart. Probes run in
   parallel on a `TriangleBVH`.

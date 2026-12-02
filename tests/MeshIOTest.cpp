@@ -1183,6 +1183,36 @@ TEST(MeshIoAccuracy, PLYMultiPageUVsUseEachPageSize)
 	std::filesystem::remove_all(dir);
 }
 
+// With per-vertex UVs, per-vertex blobs stay per vertex even when V == F (two
+// tetrahedra, faces interleaved so a per-face reading of the blobs is wrong).
+TEST(MeshIoAccuracy, PLYPerVertexBlobsOnVertexFaceTie)
+{
+	halfmesh::Mesh mesh;
+	for (int t = 0; t < 2; ++t) {
+		const float x = 3.f * static_cast<float>(t);
+		mesh.vertices.insert(mesh.vertices.end(), {{x, 0, 0}, {x + 1, 0, 0}, {x, 1, 0}, {x, 0, 1}});
+	}
+	const halfmesh::Mesh::Face tetra[4] = {{0, 2, 1}, {0, 1, 3}, {1, 2, 3}, {0, 3, 2}};
+	for (const halfmesh::Mesh::Face& f : tetra)
+		for (const halfmesh::Mesh::VIndex base : {0u, 4u})
+			mesh.faces.emplace_back(f[0] + base, f[1] + base, f[2] + base);
+	ASSERT_EQ(mesh.vertices.size(), mesh.faces.size());
+	for (int v = 0; v < 8; ++v)
+		mesh.faceTexcoords.emplace_back(static_cast<float>(v % 4), static_cast<float>(v / 4));
+	mesh.faceTexblobs = {0, 0, 0, 0, 1, 1, 1, 1};
+	mesh.texturesDiffuse.emplace_back(cv::Mat(8, 8, CV_8UC3, cv::Scalar(10, 20, 30)));
+	mesh.texturesDiffuse.emplace_back(cv::Mat(4, 4, CV_8UC3, cv::Scalar(30, 20, 10)));
+
+	const std::filesystem::path dir = std::filesystem::temp_directory_path() / "halfmesh_blob_tie";
+	std::filesystem::create_directories(dir);
+	const std::string ply = (dir / "tie.ply").string();
+	ASSERT_TRUE(mesh.SavePLY(ply, /*binary=*/true));
+	halfmesh::Mesh reloaded;
+	ASSERT_TRUE(reloaded.LoadPLY(ply));
+	EXPECT_EQ(reloaded.faceTexblobs, (std::vector<halfmesh::Mesh::TexIndex>{0, 1, 0, 1, 0, 1, 0, 1}));
+	std::filesystem::remove_all(dir);
+}
+
 // ---------------------------------------------------------------------------
 // LoadGLTF must keep texture coordinates aligned when an untextured primitive
 // precedes a UV-bearing one (backfill earlier faces with (0,0)) rather than

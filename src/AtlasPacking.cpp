@@ -1030,7 +1030,7 @@ AtlasResult PackAtlas(Mesh& mesh,
 					// the footprints at this scale, in one page of the resolution
 					uint64_t area = 0;
 					ChartFootprints(pool, mesh, chartFaceList, crects, kk, params, pad, chartFaces, masks, gutters);
-					const bool fit = detail::FootprintsFitOnePage(masks, ChartFootprintParams(static_cast<int>(targetRes), params.allowRotation), area);
+					const bool fit = detail::FootprintsFitOnePage(masks, ChartFootprintParams(static_cast<int>(std::min(targetRes, 1u << 30)), params.allowRotation), area);
 					probeArea = static_cast<float>(area);
 					return fit;
 				}
@@ -1121,11 +1121,11 @@ AtlasResult PackAtlas(Mesh& mesh,
 	if (params.packFootprints) {
 		// square pages of the resolution, grown to the largest footprint
 		ChartFootprints(pool, mesh, chartFaceList, crects, 1.f, params, pad, chartFaces, masks, gutters);
-		int page = static_cast<int>(params.resolution);
+		int page = static_cast<int>(std::min(params.resolution, 1u << 30));
 		for (const cv::Mat& mask : masks)
 			page = std::max({page, mask.cols, mask.rows});
 		if (params.powerOfTwo)
-			page = static_cast<int>(NextPow2(static_cast<unsigned>(page)));
+			page = NextPow2Int(page);
 		uint64_t area = 0;
 		numPages = PackChartFootprints(masks, page, params.allowRotation, footprintPlacements, area);
 		ASSERT(numPages > 0); // every footprint fits a page alone

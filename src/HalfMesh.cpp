@@ -580,7 +580,9 @@ HalfMesh::HIndex HalfMesh::HeRemove(HIndex iHe)
 		// the swap-pop when iHeTwin preceded iHeLast along the boundary loop.
 		ERemoveOnly(HeEdge(iHe));
 		if (vWasRep) {
-			if (repCandidate == lastEven)
+			if (repCandidate == iHe)
+				vHalfedges[v] = NO_ID; // no other outgoing half-edge: v is left isolated
+			else if (repCandidate == lastEven)
 				vHalfedges[v] = iHe;
 			else if (repCandidate == lastOdd)
 				vHalfedges[v] = iHeTwin;
