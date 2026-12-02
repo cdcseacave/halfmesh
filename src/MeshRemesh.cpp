@@ -808,8 +808,6 @@ bool RemeshData::TestEdgeCollapse(HalfMesh::HIndex iHe,
 	const Mesh::Type minLenghPercentage = 0.1f;
 	if (m.EHeIsBoundary(iHe))
 		return false;
-	if (IsVertexMarkedDirty(m.HeTailVertex(iHe)) || IsVertexMarkedDirty(m.HeHeadVertex(iHe)))
-		return false;
 	if (relaxed)
 		return CheckCollapseFacesAroundFirstVertex(iHe, newPos, relaxed ? 1 : 0);
 
@@ -839,7 +837,13 @@ unsigned RemeshData::CollapseShortEdges()
 	};
 	const std::size_t nf = m.FSize();
 	std::vector<Cand> cand(nf);
-	std::vector<std::tuple<HalfMesh::VIndex, HalfMesh::VIndex, Mesh::Vertex>> collapseEdges;
+	struct Collapse
+	{
+		HalfMesh::VIndex tail, head;
+		Mesh::Vertex newPos;
+		bool relaxed;
+	};
+	std::vector<Collapse> collapseEdges;
 
 	// ---- short edges: parallel geometric predicate (pure reads) ----
 	ParallelForPool(pool, nf, [&](std::size_t f) {
@@ -864,7 +868,7 @@ unsigned RemeshData::CollapseShortEdges()
 			continue;
 		VertexMarkDirty(v0);
 		VertexMarkDirty(v1);
-		collapseEdges.emplace_back(v0, v1, cand[f].newPos);
+		collapseEdges.push_back({v0, v1, cand[f].newPos, false});
 	}
 
 	// ---- cross edges: parallel predicate over the post-short dirty snapshot ----
@@ -916,7 +920,7 @@ unsigned RemeshData::CollapseShortEdges()
 		const Mesh::VIndex v1 = m.HeHeadVertex(iHe);
 		VertexMarkDirty(v0);
 		VertexMarkDirty(v1);
-		collapseEdges.emplace_back(v0, v1, cand[f].newPos);
+		collapseEdges.push_back({v0, v1, cand[f].newPos, true});
 	}
 	// collapse edges
 	//
@@ -933,14 +937,31 @@ unsigned RemeshData::CollapseShortEdges()
 	for (size_t i = 0; i < nv0; ++i)
 		phys[i] = logl[i] = static_cast<Mesh::VIndex>(i);
 
-	FOREACH (idxEdgePoint, collapseEdges) {
-		const auto& edgePoint = collapseEdges[idxEdgePoint];
-		const Mesh::VIndex pa = phys[std::get<0>(edgePoint)];
-		const Mesh::VIndex pb = phys[std::get<1>(edgePoint)];
+	// The queue was tested on the mesh as it stood, and a collapse applied beside
+	// another changes the faces that one was tested on: two can each be sound and
+	// together flatten the face between them. So a collapse next to a vertex an
+	// earlier one merged is tested again, on the mesh as it is now.
+	std::vector<uint8_t> merged(nv0, 0); // by logical id
+	const auto besideMerged = [&](Mesh::VIndex v) {
+		for (const Mesh::VIndex w : m.VAdjacentVertices(v))
+			if (merged[logl[w]])
+				return true;
+		return false;
+	};
+	for (Collapse& collapse : collapseEdges) {
+		const Mesh::VIndex pa = phys[collapse.tail];
+		const Mesh::VIndex pb = phys[collapse.head];
 		if (pa == math::NO_ID || pb == math::NO_ID || pa == pb)
 			continue;
 		const Mesh::EIndex iE = m.EEdge(pa, pb);
-		if (iE == math::NO_ID || !m.EIsCollapseValidTopologically(iE) || !m.EIsCollapseValidGeometrically(iE, std::get<2>(edgePoint), mesh.vertices))
+		if (iE == math::NO_ID)
+			continue;
+		if (besideMerged(pa) || besideMerged(pb)) {
+			const HalfMesh::HIndex iHe = m.EHalfedge(iE);
+			if (!TestEdgeCollapse(m.HeTailVertex(iHe) == pa ? iHe : m.HeTwin(iHe), collapse.newPos, collapse.relaxed))
+				continue;
+		}
+		if (!m.EIsCollapseValidTopologically(iE) || !m.EIsCollapseValidGeometrically(iE, collapse.newPos, mesh.vertices))
 			continue;
 		// each removed face fuses its two other edges into one, a crease if either was
 		for (const HalfMesh::HIndex iHe : {m.EHalfedge(iE), m.HeTwin(m.EHalfedge(iE))}) {
@@ -992,7 +1013,8 @@ unsigned RemeshData::CollapseShortEdges()
 			phys[movedLogical] = newIdxVertex;
 		}
 		logl.pop_back();
-		mesh.vertices[vertexMoved] = std::get<2>(edgePoint);
+		mesh.vertices[vertexMoved] = collapse.newPos;
+		merged[logl[vertexMoved]] = 1;
 	}
 	return collapseEdges.size();
 }

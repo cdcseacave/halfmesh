@@ -1533,6 +1533,40 @@ TEST(MeshRemesh, CrowdedCreasesMergeWithinTolerance)
 	EXPECT_EQ(kept, corners);
 }
 
+// Collapses are tested on the mesh as it stood and applied one after another. Two
+// that are each sound can together flatten the face between them: here Q onto A
+// and P onto B would turn (M, P, Q) into (M, B, A), with M on the boundary segment
+// from A to B.
+TEST(MeshRemesh, NeighbouringCollapsesKeepTheFaceBetweenThem)
+{
+	const float positions[][2] = {
+	    {-0.85f, 0.f}, // A
+	    {0.f, 0.f}, // M
+	    {0.85f, 0.f}, // B
+	    {-0.2f, 0.4f}, // Q
+	    {0.2f, 0.4f}, // P
+	    {-0.85f, 0.9f},
+	    {0.f, 0.9f},
+	    {0.85f, 0.9f},
+	};
+	// the first two faces lead with the edges Q-A and B-P: the collapses that get queued
+	const Mesh::VIndex triangles[][3] = {{3, 0, 1}, {2, 4, 1}, {1, 4, 3}, {0, 3, 5}, {3, 6, 5}, {3, 4, 6}, {4, 7, 6}, {4, 2, 7}};
+	Mesh mesh;
+	for (const auto& position : positions)
+		mesh.vertices.emplace_back(position[0], position[1], 0.f);
+	for (const auto& triangle : triangles)
+		mesh.faces.emplace_back(triangle[0], triangle[1], triangle[2]);
+	Mesh::RemeshParams p;
+	p.SetEdgeLength(1.f);
+	p.iterations = 1;
+	p.doSplit = p.doFlip = p.doSmooth = p.doProject = false;
+	mesh.RemeshIsotropic(p);
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+	EXPECT_EQ(mesh.vertices.size(), 7u) << "one of the two collapses goes through";
+	for (const Mesh::Face& face : mesh.faces)
+		EXPECT_GT(mesh.ComputeFaceDoubleArea(face), 0.1f);
+}
+
 TEST(MeshRemesh, ExtremeCoordsAndDegenerateFaceDoNotHangOrNaN)
 {
 	// Extreme coordinates where (a + b) * 0.5f == a must terminate SplitLongEdges,
