@@ -1024,14 +1024,42 @@ bool CanonicallyEqual(const Mesh& a, const Mesh& b, float posTol)
 		return false;
 
 	const CanonicalForm ca = Canonicalize(a, posTol);
-	const CanonicalForm cb = Canonicalize(b, posTol);
+	CanonicalForm cb = Canonicalize(b, posTol);
 
-	// Compare sorted vertices within tolerance.
-	for (size_t i = 0; i < ca.sortedVertices.size(); ++i) {
-		if ((ca.sortedVertices[i] - cb.sortedVertices[i]).norm() > posTol)
+	// Pair each vertex of b with one of a by POSITION, the nearest free one within
+	// the tolerance, not by rank in each mesh's own sorted order: a difference far
+	// below the tolerance (one ulp, between two compilers or math libraries) swaps
+	// the ranks of two vertices that share a coordinate. Equally near candidates
+	// (exact duplicates) pair in sorted order.
+	const std::size_t nv = ca.sortedVertices.size();
+	std::vector<uint32_t> toA(nv);
+	std::vector<bool> used(nv, false);
+	for (std::size_t i = 0; i < nv; ++i) {
+		const Mesh::Vertex& p = cb.sortedVertices[i];
+		std::size_t k = static_cast<std::size_t>(std::lower_bound(ca.sortedVertices.begin(), ca.sortedVertices.end(), p.x() - posTol,
+		                                                          [](const Mesh::Vertex& v, float x) { return v.x() < x; })
+		                                         - ca.sortedVertices.begin());
+		std::size_t best = nv;
+		float bestDist = posTol;
+		for (; k < nv && ca.sortedVertices[k].x() <= p.x() + posTol; ++k) {
+			const float dist = (ca.sortedVertices[k] - p).norm();
+			if (!used[k] && (dist < bestDist || (best == nv && dist <= bestDist))) {
+				best = k;
+				bestDist = dist;
+			}
+		}
+		if (best == nv)
 			return false;
+		used[best] = true;
+		toA[i] = static_cast<uint32_t>(best);
 	}
-	// Compare sorted faces exactly (canonical IDs must match).
+	// b's faces in a's vertex ids, each rotated to start at its smallest id
+	for (auto& tri : cb.sortedFaces) {
+		for (uint32_t& v : tri)
+			v = toA[v];
+		std::rotate(tri.begin(), std::min_element(tri.begin(), tri.end()), tri.end());
+	}
+	std::sort(cb.sortedFaces.begin(), cb.sortedFaces.end());
 	return ca.sortedFaces == cb.sortedFaces;
 }
 

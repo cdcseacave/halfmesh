@@ -682,8 +682,13 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y clang-format-18 clang-tidy-18
+          # --set, not just --install: a runner image that ships a newer clang as
+          # the higher-priority alternative would otherwise keep winning
           sudo update-alternatives --install /usr/bin/clang-format clang-format /usr/bin/clang-format-18 100
           sudo update-alternatives --install /usr/bin/clang-tidy   clang-tidy   /usr/bin/clang-tidy-18   100
+          sudo update-alternatives --set clang-format /usr/bin/clang-format-18
+          sudo update-alternatives --set clang-tidy   /usr/bin/clang-tidy-18
+          clang-format --version
 
       - name: clang-format dry-run (blocking — 0 violations expected)
         run: |
@@ -695,6 +700,7 @@ jobs:
           for f in $FILES; do
             if ! diff -q <(clang-format "$f") "$f" > /dev/null 2>&1; then
               echo "FAIL: $f needs formatting"
+              diff <(clang-format "$f") "$f" | head -20
               FAIL=1
             fi
           done

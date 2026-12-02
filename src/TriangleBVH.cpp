@@ -104,7 +104,7 @@ void TriangleBVH::Build(unsigned leafSize)
 	if (n == 0)
 		return;
 
-	prims.resize(n);
+	prims.reserve(n);
 	centroids.resize(n);
 	// Per-face AABBs, computed once here (like centroids) so Subdivide extends node
 	// boxes with one gather + 6 scalars per face instead of chasing faces[] -> 3
@@ -112,11 +112,16 @@ void TriangleBVH::Build(unsigned leafSize)
 	// identical to AABB-of-vertices, so node boxes and query answers are unchanged.
 	faceBoxes.resize(n);
 	for (uint32_t i = 0; i < n; ++i) {
-		prims[i] = i;
 		const Mesh::Face& f = mesh.faces[i];
 		const Point& a = mesh.vertices[f[0]];
 		const Point& b = mesh.vertices[f[1]];
 		const Point& c = mesh.vertices[f[2]];
+		// a face with a non-finite corner has no extent and no query can hit it: it
+		// stays out of the tree, where a NaN would otherwise reach every box above it
+		// (min/max of a NaN differs between instruction sets)
+		if (!a.allFinite() || !b.allFinite() || !c.allFinite())
+			continue;
+		prims.push_back(i);
 		centroids[i] = (a + b + c) / Scalar(3);
 		AABBox& box = faceBoxes[i];
 		box.setEmpty();
@@ -125,9 +130,12 @@ void TriangleBVH::Build(unsigned leafSize)
 		box.extend(c);
 	}
 
-	nodes.reserve(2 * n);
+	const uint32_t count = static_cast<uint32_t>(prims.size());
+	if (count == 0)
+		return;
+	nodes.reserve(2 * count);
 	nodes.emplace_back(); // root at index 0
-	Subdivide(0, 0, n, std::max(1u, leafSize), 0);
+	Subdivide(0, 0, count, std::max(1u, leafSize), 0);
 
 	bbox.min() = Point(nodes[0].bmin[0], nodes[0].bmin[1], nodes[0].bmin[2]);
 	bbox.max() = Point(nodes[0].bmax[0], nodes[0].bmax[1], nodes[0].bmax[2]);
@@ -197,11 +205,7 @@ void TriangleBVH::Subdivide(uint32_t nodeIdx, uint32_t first, uint32_t count,
 		std::nth_element(begin, begin + half, end, [&](uint32_t a, uint32_t b) {
 			const Scalar ca = centroids[a][axis];
 			const Scalar cb = centroids[b][axis];
-			const bool na = std::isnan(ca);
-			const bool nb = std::isnan(cb);
-			if (na != nb)
-				return !na; // NaNs sort last so the comparator stays a strict weak order
-			if (!na && ca != cb)
+			if (ca != cb)
 				return ca < cb;
 			return a < b; // deterministic tie handling
 		});
@@ -230,10 +234,7 @@ void TriangleBVH::Subdivide(uint32_t nodeIdx, uint32_t first, uint32_t count,
 			bn.count = 0;
 		}
 		auto binOf = [&](uint32_t p) -> int {
-			const Scalar v = (centroids[p][axis] - cmin) * scale;
-			if (!std::isfinite(v))
-				return 0;
-			int b = static_cast<int>(v);
+			int b = static_cast<int>((centroids[p][axis] - cmin) * scale);
 			if (b < 0)
 				b = 0;
 			else if (b >= SAH_BINS)

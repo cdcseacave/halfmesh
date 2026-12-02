@@ -216,7 +216,8 @@ bool ScanFinite(const halfmesh::Mesh& mesh);
 // triangulation (same combinatorial + geometric structure within posTol).
 //
 // Algorithm:
-//   1. Sort vertices by (x, y, z) within posTol → assign canonical vertex IDs.
+//   1. Sort vertices by (x, y, z) → assign canonical vertex IDs; CanonicallyEqual
+//      then pairs the two meshes' vertices by position, the nearest within posTol.
 //   2. For each face, rotate the 3 vertex indices to start at the smallest
 //      canonical ID → gives a canonical face triple.
 //   3. Sort the canonical face triples.

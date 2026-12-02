@@ -648,6 +648,19 @@ TEST(Canonicalization, DifferentTopology_IsNotEqual)
 	    << "Different topology must NOT be canonically equal";
 }
 
+// A difference of one ulp, as between two compilers or math libraries, reorders the
+// vertices that share a coordinate; they must still pair up by position.
+TEST(Canonicalization, UlpNoiseOnSharedCoordinatesStaysEqual)
+{
+	const halfmesh::Mesh a = hmtest::corpus::UVSphere(8, 12);
+	halfmesh::Mesh b = a;
+	for (std::size_t i = 0; i < b.vertices.size(); ++i)
+		for (int k = 0; k < 3; ++k)
+			b.vertices[i][k] = std::nextafter(b.vertices[i][k], (i + k) % 2 ? 2.f : -2.f);
+	EXPECT_TRUE(CanonicallyEqual(a, b, 1e-5f));
+	EXPECT_FALSE(CanonicallyEqual(a, b, 0.f));
+}
+
 // Vertex positions perturbed within posTol → canonically equal (final comparison uses tol).
 // Vertex positions perturbed beyond posTol → canonically NOT equal.
 // This verifies deterministic sort (exact comparator) + tolerance only in final check.
