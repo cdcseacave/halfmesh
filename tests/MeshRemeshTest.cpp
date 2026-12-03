@@ -30,12 +30,14 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <functional>
 #include <set>
 #include <string>
 #include <cmath>
 #include <limits>
 #include <algorithm>
 #include <numeric>
+#include <random>
 
 namespace halfmesh {
 namespace {
@@ -56,6 +58,121 @@ static std::string TestMeshPath()
 static bool LoadTestMesh(Mesh& m)
 {
 	return m.Load(TestMeshPath());
+}
+
+// ---------------------------------------------------------------------------
+// Helper: catenoid tube x=cosh(v)cos u, y=cosh(v)sin u, z=v, v in [-vmax, vmax];
+// closed in u, open rims. A minimal surface: H ~ 0, K < 0 everywhere.
+// ---------------------------------------------------------------------------
+static Mesh Catenoid(int NU, int NV, float vmax)
+{
+	Mesh m;
+	for (int j = 0; j <= NV; ++j) {
+		const float v = -vmax + 2.f * vmax * static_cast<float>(j) / static_cast<float>(NV);
+		const float ch = std::cosh(v);
+		for (int i = 0; i < NU; ++i) {
+			const float u = 2.f * static_cast<float>(M_PI) * static_cast<float>(i) / static_cast<float>(NU);
+			m.vertices.emplace_back(ch * std::cos(u), ch * std::sin(u), v);
+		}
+	}
+	auto vid = [&](int i, int j) { return static_cast<Mesh::VIndex>(j * NU + (i % NU)); };
+	for (int j = 0; j < NV; ++j)
+		for (int i = 0; i < NU; ++i) {
+			m.faces.emplace_back(Mesh::Face{vid(i, j), vid(i + 1, j), vid(i + 1, j + 1)});
+			m.faces.emplace_back(Mesh::Face{vid(i, j), vid(i + 1, j + 1), vid(i, j + 1)});
+		}
+	return m;
+}
+
+// ---------------------------------------------------------------------------
+// Helper: a 90-degree tent ridge z = 1 - |x| along y in [0, 4], its apex rounded by
+// a fillet of radius r in `arcSegs` facets, each bending less than the crease angle
+// (so the input has no crease edge), the slopes tessellated at ~0.05.
+// ---------------------------------------------------------------------------
+static Mesh FilletedRidge(float r, int arcSegs)
+{
+	const float s = std::sqrt(0.5f);
+	const float zc = 1.f - r * std::sqrt(2.f); // fillet centre height
+	std::vector<std::pair<float, float>> profile; // (x, z), left to right
+	const int slopeSegs = 20;
+	for (int i = 0; i < slopeSegs; ++i) {
+		const float x = -1.f + (1.f - r * s) * static_cast<float>(i) / static_cast<float>(slopeSegs);
+		profile.emplace_back(x, 1.f + x);
+	}
+	for (int i = 0; i <= arcSegs; ++i) {
+		const float a = static_cast<float>(M_PI) * (0.75f - 0.5f * static_cast<float>(i) / static_cast<float>(arcSegs));
+		profile.emplace_back(r * std::cos(a), zc + r * std::sin(a));
+	}
+	for (int i = slopeSegs - 1; i >= 0; --i)
+		profile.emplace_back(-profile[i].first, profile[i].second);
+	Mesh m;
+	const int NY = 80, NP = static_cast<int>(profile.size());
+	for (int j = 0; j <= NY; ++j)
+		for (const auto& [x, z] : profile)
+			m.vertices.emplace_back(x, 4.f * static_cast<float>(j) / static_cast<float>(NY), z);
+	for (int j = 0; j < NY; ++j)
+		for (int i = 0; i + 1 < NP; ++i) {
+			const Mesh::VIndex v00 = j * NP + i, v10 = v00 + 1, v01 = v00 + NP, v11 = v01 + 1;
+			m.faces.emplace_back(Mesh::Face{v00, v01, v11});
+			m.faces.emplace_back(Mesh::Face{v00, v11, v10});
+		}
+	return m;
+}
+
+// ---------------------------------------------------------------------------
+// Helper: closed cylinder of radius 1 over z in [-1, 1]: a smooth side, flat caps
+// and two 90-degree crease rims. NU segments around (fine enough that the side
+// has no crease), NV side rows, NR concentric cap rings.
+// ---------------------------------------------------------------------------
+static Mesh CappedCylinder(int NU, int NV, int NR)
+{
+	Mesh m;
+	const auto ring = [&](float r, float z) {
+		const Mesh::VIndex first = static_cast<Mesh::VIndex>(m.vertices.size());
+		for (int i = 0; i < NU; ++i) {
+			const float u = 2.f * static_cast<float>(M_PI) * static_cast<float>(i) / static_cast<float>(NU);
+			m.vertices.emplace_back(r * std::cos(u), r * std::sin(u), z);
+		}
+		return first;
+	};
+	// a band of quads between two rings; `up` orients it so the CCW ring direction
+	// followed by the step from ring a to ring b faces outward
+	const auto band = [&](Mesh::VIndex a, Mesh::VIndex b, bool up) {
+		for (int i = 0; i < NU; ++i) {
+			const Mesh::VIndex a0 = a + i, a1 = a + (i + 1) % NU, b0 = b + i, b1 = b + (i + 1) % NU;
+			if (up) {
+				m.faces.emplace_back(Mesh::Face{a0, a1, b1});
+				m.faces.emplace_back(Mesh::Face{a0, b1, b0});
+			} else {
+				m.faces.emplace_back(Mesh::Face{a0, b1, a1});
+				m.faces.emplace_back(Mesh::Face{a0, b0, b1});
+			}
+		}
+	};
+	const auto cap = [&](Mesh::VIndex rim, float z, bool top) {
+		Mesh::VIndex outer = rim;
+		for (int k = 1; k < NR; ++k) {
+			const Mesh::VIndex inner = ring(1.f - static_cast<float>(k) / static_cast<float>(NR), z);
+			band(outer, inner, top);
+			outer = inner;
+		}
+		const Mesh::VIndex center = static_cast<Mesh::VIndex>(m.vertices.size());
+		m.vertices.emplace_back(0.f, 0.f, z);
+		for (int i = 0; i < NU; ++i) {
+			const Mesh::VIndex o0 = outer + i, o1 = outer + (i + 1) % NU;
+			m.faces.emplace_back(top ? Mesh::Face{o0, o1, center} : Mesh::Face{o0, center, o1});
+		}
+	};
+	Mesh::VIndex prev = ring(1.f, -1.f);
+	const Mesh::VIndex bottom = prev;
+	for (int j = 1; j <= NV; ++j) {
+		const Mesh::VIndex next = ring(1.f, -1.f + 2.f * static_cast<float>(j) / static_cast<float>(NV));
+		band(prev, next, true);
+		prev = next;
+	}
+	cap(prev, 1.f, true);
+	cap(bottom, -1.f, false);
+	return m;
 }
 
 // ---------------------------------------------------------------------------
@@ -427,7 +544,7 @@ TEST(MeshRemesh, ZeroIterations)
 	p.iterations = 0; // nothing should happen
 	m.RemeshIsotropic(p);
 
-	// Topology should be unchanged (TagCreaseEdges runs but no iterations)
+	// Topology should be unchanged (TagFeatures runs but no iterations)
 	EXPECT_EQ(m.vertices.size(), origVertices);
 	EXPECT_EQ(m.faces.size(), origFaces);
 }
@@ -803,7 +920,12 @@ TEST(MeshRemesh, AdaptiveCoarsensFlatRegionsPastUniformCap)
 // ---------------------------------------------------------------------------
 TEST(MeshRemesh, AdaptiveSizingImprovesFidelityPerFace)
 {
-	const Mesh input = hmtest::corpus::TorusMesh(48, 24);
+	// An elliptic tube (the torus stretched 2x along its axis), so the largest
+	// principal curvature — which the sizing field follows — varies around it: on
+	// a round torus it is 1/r everywhere and the field would be uniform.
+	Mesh input = hmtest::corpus::TorusMesh(48, 24);
+	for (Mesh::Vertex& v : input.vertices)
+		v.y() *= 2.f;
 	Mesh tmp = input;
 	tmp.ListHalfEdges();
 	const float L = static_cast<float>(ComputeEdgeStats(tmp).meanLen);
@@ -860,24 +982,7 @@ TEST(MeshRemesh, AdaptiveSizingImprovesFidelityPerFace)
 // ---------------------------------------------------------------------------
 TEST(MeshRemesh, AdaptiveSizingRefinesSaddleRegions)
 {
-	// Catenoid tube: x=cosh(v)cos u, y=cosh(v)sin u, z=v; closed in u, open rims.
-	Mesh input;
-	const int NU = 48, NV = 20;
-	const float vmax = 0.9f;
-	for (int j = 0; j <= NV; ++j) {
-		const float v = -vmax + 2.f * vmax * static_cast<float>(j) / static_cast<float>(NV);
-		const float ch = std::cosh(v);
-		for (int i = 0; i < NU; ++i) {
-			const float u = 2.f * static_cast<float>(M_PI) * static_cast<float>(i) / static_cast<float>(NU);
-			input.vertices.emplace_back(ch * std::cos(u), ch * std::sin(u), v);
-		}
-	}
-	auto vid = [&](int i, int j) { return static_cast<Mesh::VIndex>(j * NU + (i % NU)); };
-	for (int j = 0; j < NV; ++j)
-		for (int i = 0; i < NU; ++i) {
-			input.faces.emplace_back(Mesh::Face{vid(i, j), vid(i + 1, j), vid(i + 1, j + 1)});
-			input.faces.emplace_back(Mesh::Face{vid(i, j), vid(i + 1, j + 1), vid(i, j + 1)});
-		}
+	const Mesh input = Catenoid(48, 20, 0.9f);
 	Mesh tmp = input;
 	tmp.ListHalfEdges();
 	const float base = static_cast<float>(ComputeEdgeStats(tmp).meanLen);
@@ -907,7 +1012,7 @@ TEST(MeshRemesh, AdaptiveSizingRefinesSaddleRegions)
 		}
 	std::cout << "[SaddleFidelity] worst interior edge-midpoint dist to surface=" << worst << "\n";
 	// |H|-only sizing coarsens the whole minimal surface (dist ~0.11);
-	// kappaMax keeps it refined (dist ~0.049).
+	// kappaMax keeps it refined.
 	EXPECT_LT(worst, 0.06) << "adaptive sizing left the saddle surface under-refined";
 }
 
@@ -1291,6 +1396,212 @@ TEST(MeshRemesh, SizingFieldIntersectsCurvature)
 	p.vertexSizing = shortField;
 	refused.RemeshIsotropic(p);
 	EXPECT_EQ(refused.faces.size(), curvatureOnly);
+}
+
+// Features are a property of the input surface. Coarsening a smooth curved surface
+// raises the dihedral angles of its approximation past the crease threshold; those
+// edges must not become creases (their vertices would only slide or be locked and
+// never relax). The input's own features must stay features, vertex for vertex, and
+// stay ON the input feature: the cylinder rims are curved creases, the cube has
+// creases and corners, the cone tip is a corner none of whose edges is sharp, and
+// the filleted ridge is a crease at the target scale though no input edge is one.
+TEST(MeshRemesh, FeaturesComeFromTheInputSurface)
+{
+	const auto onCylinderRim = [](const Mesh::Vertex& v) {
+		// every chord of the 64-gon rim stays outside radius cos(pi/64) > 0.998
+		return std::abs(std::abs(v.z()) - 1.f) < 1e-4f && std::hypot(v.x(), v.y()) > 0.998f;
+	};
+	const auto onCubeEdge = [](const Mesh::Vertex& v) {
+		int extremal = 0;
+		for (int k = 0; k < 3; ++k)
+			extremal += std::abs(v[k]) < 1e-4f || std::abs(v[k] - 1.f) < 1e-4f;
+		return extremal >= 2;
+	};
+	const auto onConeTip = [](const Mesh::Vertex& v) { return (v - Mesh::Vertex(0.f, 1.f, 0.f)).norm() < 1e-4f; };
+	const float filletRadius = 0.04f;
+	const auto onFillet = [&](const Mesh::Vertex& v) {
+		const float zc = 1.f - filletRadius * std::sqrt(2.f);
+		return std::abs(v.x()) <= filletRadius * std::sqrt(0.5f) + 1e-4f && std::abs(std::hypot(v.x(), v.z() - zc) - filletRadius) < 1e-3f;
+	};
+	const auto nowhere = [](const Mesh::Vertex&) { return false; };
+	struct Case
+	{
+		const char* name;
+		Mesh mesh;
+		float edgeLength; // target, absolute
+		bool adaptive;
+		std::function<bool(const Mesh::Vertex&)> onInputFeature;
+		unsigned minFeatureVertices; // the expected feature set must not be trivially empty
+	};
+	Case cases[] = {
+	    {"catenoid", Catenoid(48, 20, 0.9f), 0.5f, false, nowhere, 0},
+	    {"catenoid-adaptive", Catenoid(48, 20, 0.9f), 0.5f, true, nowhere, 0},
+	    {"capped-cylinder", CappedCylinder(64, 16, 8), 0.4f, false, onCylinderRim, 16},
+	    {"capped-cylinder-adaptive", CappedCylinder(64, 16, 8), 0.4f, true, onCylinderRim, 16},
+	    {"cube", hmtest::corpus::CubeMesh(1.f), 0.25f, false, onCubeEdge, 8},
+	    {"cone", hmtest::corpus::Cone(48), 0.4f, false, onConeTip, 1},
+	    {"filleted-ridge", FilletedRidge(filletRadius, 6), 0.4f, false, onFillet, 5},
+	};
+	for (Case& c : cases) {
+		SCOPED_TRACE(c.name);
+		Mesh& m = c.mesh;
+		Mesh::RemeshParams p;
+		p.SetEdgeLength(c.edgeLength);
+		p.iterations = 5;
+		if (c.adaptive)
+			p.SetAdaptive(0.02f, 0.25f, 6.f);
+		Mesh::RemeshStats stats;
+		m.RemeshIsotropic(p, &stats);
+		EXPECT_TRUE(m.ValidateHalfMesh());
+		EXPECT_GT(stats.flipCount, 0u);
+		unsigned expected = 0;
+		for (Mesh::VIndex v = 0; v < static_cast<Mesh::VIndex>(m.vertices.size()); ++v)
+			expected += c.onInputFeature(m.vertices[v]) && !m.halfMesh.VIsBoundary(v);
+		std::cout << "[InputFeatures " << c.name << "] V=" << m.vertices.size()
+		          << " feature vertices=" << stats.featureVertices << " on input features=" << expected << "\n";
+		EXPECT_GE(expected, c.minFeatureVertices);
+		EXPECT_EQ(stats.featureVertices, expected);
+	}
+}
+
+// Height field over an n x n grid of unit cells, each cell split along its flatter
+// diagonal so the faces of a pyramid stay planar.
+static Mesh HeightField(int n, const std::function<float(int, int)>& height)
+{
+	Mesh mesh;
+	for (int i = 0; i <= n; ++i)
+		for (int j = 0; j <= n; ++j)
+			mesh.vertices.emplace_back(float(i), float(j), height(i, j));
+	const auto id = [n](int i, int j) { return static_cast<Mesh::VIndex>(i * (n + 1) + j); };
+	for (int i = 0; i < n; ++i)
+		for (int j = 0; j < n; ++j) {
+			const Mesh::VIndex a = id(i, j), b = id(i + 1, j), c = id(i + 1, j + 1), d = id(i, j + 1);
+			if (std::abs(mesh.vertices[a].z() - mesh.vertices[c].z()) <= std::abs(mesh.vertices[b].z() - mesh.vertices[d].z())) {
+				mesh.faces.emplace_back(a, b, c);
+				mesh.faces.emplace_back(a, c, d);
+			} else {
+				mesh.faces.emplace_back(a, b, d);
+				mesh.faces.emplace_back(b, c, d);
+			}
+		}
+	return mesh;
+}
+
+// Creases packed closer than the target length lock each other's vertices, so a
+// rough surface never coarsens. Two such vertices merge when that moves the surface
+// by no more than the remesh tolerance, and only then: relief above the tolerance
+// is a feature and stays, vertex for vertex.
+TEST(MeshRemesh, CrowdedCreasesMergeWithinTolerance)
+{
+	const int n = 48;
+	const auto remesh = [](Mesh mesh, float approxError, int iterations) {
+		Mesh::RemeshParams p;
+		p.SetEdgeLength(2.f);
+		p.iterations = iterations;
+		p.approxError = approxError;
+		mesh.RemeshIsotropic(p);
+		EXPECT_TRUE(mesh.ValidateHalfMesh());
+		return mesh;
+	};
+	// roughness within +-0.2 of a plane: every face tilts and most edges are creases
+	std::mt19937 rng(7);
+	const Mesh rough = HeightField(n, [&](int, int) { return 0.4f * (static_cast<float>(rng() % 1024) / 1023.f - 0.5f); });
+	// a merge needs a short crease edge between two locked vertices, which each pass
+	// uncovers a few more of: the count converges over many passes
+	const int passes = 20;
+	const std::size_t flat = remesh(HeightField(n, [](int, int) { return 0.f; }), 0.f, passes).vertices.size();
+	const std::size_t pinned = remesh(rough, 1e-6f, passes).vertices.size(); // no vertex lies that close to its neighbour's faces
+	const std::size_t merged = remesh(rough, 2.f, passes).vertices.size(); // tolerance above the relief
+	std::cout << "[CrowdedCreases] flat V=" << flat << " rough: pinned V=" << pinned << " merged V=" << merged << "\n";
+	EXPECT_LT(pinned - flat, 4 * (pinned - merged)) << "merging recovers a clear share of what the creases pin above the smooth result";
+
+	// mesas one cell across and one high on 45 degree slopes, a period apart: their
+	// relief is above the default tolerance, so every top corner survives in place
+	const int period = 8;
+	const auto profile = [=](int t) { return std::clamp(std::min(t % period - 3, 6 - t % period), 0, 1); };
+	const Mesh mesas = remesh(HeightField(n, [&](int i, int j) { return static_cast<float>(std::min(profile(i), profile(j))); }), 0.f, 5);
+	unsigned corners = 0, kept = 0;
+	for (int i = 0; i <= n; ++i)
+		for (int j = 0; j <= n; ++j) {
+			if (profile(i) == 0 || profile(j) == 0)
+				continue;
+			++corners;
+			const Mesh::Vertex corner(static_cast<float>(i), static_cast<float>(j), 1.f);
+			kept += std::any_of(mesas.vertices.begin(), mesas.vertices.end(), [&](const Mesh::Vertex& v) { return (v - corner).norm() < 1e-4f; });
+		}
+	EXPECT_GT(corners, 0u);
+	EXPECT_EQ(kept, corners);
+}
+
+// Collapses are tested on the mesh as it stood and applied one after another. Two
+// that are each sound can together flatten the face between them: here Q onto A
+// and P onto B would turn (M, P, Q) into (M, B, A), with M on the boundary segment
+// from A to B.
+TEST(MeshRemesh, NeighbouringCollapsesKeepTheFaceBetweenThem)
+{
+	const float positions[][2] = {
+	    {-0.85f, 0.f}, // A
+	    {0.f, 0.f}, // M
+	    {0.85f, 0.f}, // B
+	    {-0.2f, 0.4f}, // Q
+	    {0.2f, 0.4f}, // P
+	    {-0.85f, 0.9f},
+	    {0.f, 0.9f},
+	    {0.85f, 0.9f},
+	};
+	// the first two faces lead with the edges Q-A and B-P: the collapses that get queued
+	const Mesh::VIndex triangles[][3] = {{3, 0, 1}, {2, 4, 1}, {1, 4, 3}, {0, 3, 5}, {3, 6, 5}, {3, 4, 6}, {4, 7, 6}, {4, 2, 7}};
+	Mesh mesh;
+	for (const auto& position : positions)
+		mesh.vertices.emplace_back(position[0], position[1], 0.f);
+	for (const auto& triangle : triangles)
+		mesh.faces.emplace_back(triangle[0], triangle[1], triangle[2]);
+	Mesh::RemeshParams p;
+	p.SetEdgeLength(1.f);
+	p.iterations = 1;
+	p.doSplit = p.doFlip = p.doSmooth = p.doProject = false;
+	mesh.RemeshIsotropic(p);
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+	EXPECT_EQ(mesh.vertices.size(), 7u) << "one of the two collapses goes through";
+	for (const Mesh::Face& face : mesh.faces)
+		EXPECT_GT(mesh.ComputeFaceDoubleArea(face), 0.1f);
+}
+
+TEST(MeshRemesh, ExtremeCoordsAndDegenerateFaceDoNotHangOrNaN)
+{
+	// Extreme coordinates where (a + b) * 0.5f == a must terminate SplitLongEdges,
+	// and a zero-area sliver triangle must not emit NaN normals/vertices.
+	Mesh tinySliver;
+	tinySliver.vertices = {
+	    {0.f, 0.f, 0.f},
+	    {1.f, 0.f, 0.f},
+	    {0.5f, 0.f, 0.f}, // collinear boundary sliver
+	    {0.5f, 1.f, 0.f}};
+	tinySliver.faces = {{0, 2, 1}, {0, 1, 3}};
+	Mesh::RemeshParams p;
+	p.SetEdgeLength(0.5f);
+	p.iterations = 1;
+	tinySliver.RemeshIsotropic(p);
+	EXPECT_TRUE(tinySliver.ValidateInvariants());
+	for (const auto& v : tinySliver.vertices)
+		EXPECT_TRUE(v.allFinite());
+
+	// ULP saturation on SplitLongEdges: ~2 ULPs at 1e30f cannot keep halving down to 1e22f
+	Mesh huge;
+	huge.vertices = {
+	    {1e30f, 1e30f, 0.f},
+	    {std::nextafter(std::nextafter(1e30f, 2e30f), 2e30f), 1e30f, 0.f},
+	    {1e30f, std::nextafter(std::nextafter(1e30f, 2e30f), 2e30f), 0.f}};
+	huge.faces = {{0, 1, 2}};
+	Mesh::RemeshParams ph;
+	ph.SetEdgeLength(1e20f);
+	ph.doCollapse = false;
+	ph.doFlip = false;
+	ph.doSmooth = false;
+	ph.doProject = false;
+	ph.iterations = 1;
+	huge.RemeshIsotropic(ph);
+	EXPECT_TRUE(huge.ValidateInvariants());
 }
 
 } // namespace

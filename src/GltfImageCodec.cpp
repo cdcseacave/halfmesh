@@ -129,7 +129,9 @@ bool GltfWriteImageData(const std::string* basepath, const std::string* filename
 
 	// tinygltf derives the filename extension from the image's mimeType, so the
 	// extension is what actually selects the encoder here.
-	const std::string ext = tinygltf::GetFilePathExtension(*filename);
+	std::string ext = tinygltf::GetFilePathExtension(*filename);
+	for (char& ch : ext)
+		ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
 	const char* header = nullptr; // data-URI prefix for the embedded case
 	const char* cvExt = nullptr; // extension cv::imencode picks its codec from
 	std::vector<int> params;
@@ -157,25 +159,27 @@ bool GltfWriteImageData(const std::string* basepath, const std::string* filename
 		// bytes are the file, pass them through untouched.
 		data = image->image;
 	} else {
-		if (image->width <= 0 || image->height <= 0 || image->component <= 0)
+		if (image->width <= 0 || image->height <= 0)
+			return false;
+		if (image->component != 1 && image->component != 3 && image->component != 4)
 			return false;
 		if (image->bits != 8 && image->bits != 16)
 			return false;
+		const size_t bytesPerPixel = static_cast<size_t>(image->component) * static_cast<size_t>(image->bits / 8);
 		const size_t texels = static_cast<size_t>(image->width) * static_cast<size_t>(image->height);
-		const size_t expected = texels * static_cast<size_t>(image->component * (image->bits / 8));
-		if (image->image.size() < expected)
+		if (texels > image->image.size() / bytesPerPixel)
 			return false;
-		const cv::Mat rgb(image->height, image->width,
-		                  CV_MAKETYPE(image->bits == 16 ? CV_16U : CV_8U, image->component),
-		                  const_cast<unsigned char*>(image->image.data()));
-		cv::Mat bgr;
-		switch (image->component) {
-		case 1: bgr = rgb; break;
-		case 3: cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR); break;
-		case 4: cv::cvtColor(rgb, bgr, cv::COLOR_RGBA2BGRA); break;
-		default: return false;
-		}
 		try {
+			const cv::Mat rgb(image->height, image->width,
+			                  CV_MAKETYPE(image->bits == 16 ? CV_16U : CV_8U, image->component),
+			                  const_cast<unsigned char*>(image->image.data()));
+			cv::Mat bgr;
+			switch (image->component) {
+			case 1: bgr = rgb; break;
+			case 3: cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR); break;
+			case 4: cv::cvtColor(rgb, bgr, cv::COLOR_RGBA2BGRA); break;
+			default: return false;
+			}
 			if (!cv::imencode(cvExt, bgr, data, params) || data.empty())
 				return false;
 		} catch (const std::exception&) {

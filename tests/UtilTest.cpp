@@ -17,6 +17,9 @@
 #include <halfmesh/Util/Log.h>
 #include <halfmesh/Util/Loop.h>
 #include <halfmesh/Util/Maths.h>
+#include <halfmesh/Util/PixelTraits.h>
+#include <halfmesh/Util/Raster.h>
+#include <halfmesh/Util/Sampler.h>
 
 #include <cmath>
 #include <limits>
@@ -356,4 +359,61 @@ TEST(Log, StatusLogRedirectAndSilence)
 
 	halfmesh::SetStatusLog(&std::cout); // restore the default for other tests
 	EXPECT_EQ(halfmesh::GetStatusLog(), &std::cout);
+}
+
+TEST(RasterSampler, NonFiniteAndExtremeCoordsDoNotCrash)
+{
+	const float inf = std::numeric_limits<float>::infinity();
+	const float nan = std::numeric_limits<float>::quiet_NaN();
+	int hits = 0;
+	halfmesh::RasterizeTriangleBary<float>(
+	    {nan, 0.f}, {1.f, 0.f}, {0.f, 1.f}, 8, 8, [&](int, int, const Eigen::Vector3f&) { ++hits; });
+	halfmesh::RasterizeTriangleBary<float>(
+	    {0.f, 0.f}, {1e30f, 0.f}, {0.f, 1e30f}, 8, 8, [&](int, int, const Eigen::Vector3f&) { ++hits; });
+	EXPECT_GE(hits, 0);
+
+	cv::Mat_<uint8_t> img(4, 4, uint8_t(128));
+	EXPECT_DOUBLE_EQ(halfmesh::SampleImage(img, Eigen::Vector2d(nan, 1.0)), 0.0);
+	EXPECT_DOUBLE_EQ(halfmesh::SampleImage(img, Eigen::Vector2d(inf, 1.0)), 0.0);
+	EXPECT_DOUBLE_EQ(halfmesh::SampleImage(img, Eigen::Vector2d(1e30, 1.0)), 0.0);
+}
+
+// NaN has no meaningful value (0); infinities saturate like any out-of-range value.
+template <typename Ch, typename V>
+static void CheckStoreChannelTable()
+{
+	const V inf = std::numeric_limits<V>::infinity();
+	const V nan = std::numeric_limits<V>::quiet_NaN();
+	const Ch lo = std::numeric_limits<Ch>::lowest();
+	const Ch hi = std::numeric_limits<Ch>::max();
+	const struct
+	{
+		const char* name;
+		V in;
+		Ch expect;
+	} table[] = {
+	    {"nan", nan, Ch(0)},
+	    {"+inf", inf, hi},
+	    {"-inf", -inf, lo},
+	    {"below-min", V(-1e30), lo},
+	    {"above-max", V(1e30), hi},
+	    {"in-range", V(42.4), Ch(42)},
+	};
+	for (const auto& row : table) {
+		SCOPED_TRACE(row.name);
+		EXPECT_EQ(halfmesh::detail::StoreChannel<Ch>(row.in), row.expect);
+	}
+}
+
+TEST(PixelTraitsTest, StoreChannelNonFiniteSaturates)
+{
+	CheckStoreChannelTable<uint8_t, float>();
+	CheckStoreChannelTable<uint8_t, double>();
+	CheckStoreChannelTable<int8_t, float>();
+	CheckStoreChannelTable<uint16_t, float>();
+	CheckStoreChannelTable<uint16_t, double>();
+	CheckStoreChannelTable<int16_t, double>();
+	CheckStoreChannelTable<int32_t, double>();
+	// floating channels pass through untouched
+	EXPECT_TRUE(std::isinf(halfmesh::detail::StoreChannel<float>(std::numeric_limits<double>::infinity())));
 }

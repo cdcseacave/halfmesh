@@ -241,6 +241,10 @@ int main(int argc, char** argv)
 	// chart-overlap error (a well-registered identity rebake measures 50+ dB
 	// on scan meshes; the texture-space --smooth gradient cannot exceed ~27).
 	if (Flag(argc, argv, "--surface-smooth")) {
+		if (!mesh.HasTexture() || mesh.faceTexcoords.size() != mesh.faces.size() * 3) {
+			std::cerr << "Error: --surface-smooth requires a textured mesh with per-corner UVs\n";
+			return EXIT_FAILURE;
+		}
 		const auto box = mesh.ComputeAABBox();
 		const Vector3 bmin = box.min().cast<real>(), bmax = box.max().cast<real>();
 		const Vector3 ext = (bmax - bmin).cwiseMax(1e-12);
@@ -303,7 +307,7 @@ int main(int argc, char** argv)
 	bp.accelerator = Flag(argc, argv, "--kdtree") ? Accelerator::KdTree : Accelerator::BVH;
 
 	if (cmd == "rebake") {
-		const double dec = NumArg(argc, argv, "--decimation", "0.3", std::numeric_limits<double>::min(), std::numeric_limits<double>::max());
+		const double dec = NumArg(argc, argv, "--decimation", "0.3", std::numeric_limits<double>::min(), std::numeric_limits<float>::max());
 		// Decimate a copy and bake from the full-res source. glTF stores textured
 		// meshes unwelded (one vertex per corner); weld + clean so the target has
 		// the shared connectivity decimation and charting need.
@@ -326,13 +330,22 @@ int main(int argc, char** argv)
 		std::cout << "rebake: " << r.numPages << " page(s) " << r.width << "x" << r.height
 		          << ", empty_texel_ratio=" << r.emptyTexelRatio << " ("
 		          << Seconds(tb0, tb1) << " s)\n";
+		if (r.numPages == 0) {
+			std::cerr << "Error: rebake produced no output pages\n";
+			return EXIT_FAILURE;
+		}
 
 		if (Flag(argc, argv, "--measure")) {
 			std::cout << "[in-memory] ";
 			DoFidelity(mesh, target, 100000);
 		}
-		if (!out.empty() && target.Save(out))
+		if (!out.empty()) {
+			if (!target.Save(out)) {
+				std::cerr << "Error: failed to save '" << out << "'\n";
+				return EXIT_FAILURE;
+			}
 			std::cout << "saved " << out << "\n";
+		}
 	} else if (cmd == "defrag") {
 		// glTF meshes are unwelded; --weld recovers shared connectivity (needed for
 		// the half-edge build) while keeping per-corner UVs + textures.
@@ -351,12 +364,21 @@ int main(int argc, char** argv)
 		std::cout << "defrag: " << r.numPages << " page(s) " << r.width << "x" << r.height
 		          << ", empty_texel_ratio=" << r.emptyTexelRatio << " ("
 		          << Seconds(tb0, tb1) << " s)\n";
+		if (r.numPages == 0) {
+			std::cerr << "Error: defrag produced no output pages\n";
+			return EXIT_FAILURE;
+		}
 		if (measure) {
 			std::cout << "[in-memory] ";
 			DoFidelity(ref, mesh, 100000);
 		}
-		if (!out.empty() && mesh.Save(out))
+		if (!out.empty()) {
+			if (!mesh.Save(out)) {
+				std::cerr << "Error: failed to save '" << out << "'\n";
+				return EXIT_FAILURE;
+			}
 			std::cout << "saved " << out << "\n";
+		}
 	} else {
 		std::cerr << "unknown command '" << cmd << "'\n";
 		return EXIT_FAILURE;

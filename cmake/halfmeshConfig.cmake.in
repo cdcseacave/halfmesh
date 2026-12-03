@@ -3,7 +3,7 @@
 include(CMakeFindDependencyMacro)
 
 find_dependency(Eigen3 CONFIG)
-find_dependency(OpenCV)
+find_dependency(OpenCV COMPONENTS core imgproc imgcodecs)
 find_dependency(tinyply CONFIG)
 # tinygltf is header-only; no CMake config to find_dependency for it.
 

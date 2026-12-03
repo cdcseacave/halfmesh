@@ -24,12 +24,14 @@
 #include "MeshRemeshShared.h"
 #include "ParallelFor.h"
 
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <tuple>
 #include <cmath>
 #include <limits>
 #include <algorithm>
+#include <numeric>
 #include <BS_thread_pool.hpp>
 #ifdef HALFMESH_TEST_HOOKS
 	#include <chrono>
@@ -102,7 +104,8 @@ class RemeshData
 	    params(_params),
 	    bvh(originalMesh) {}
 
-	void TagCreaseEdges(bool forceTag = false);
+	void TagFeatures();
+	void RetagCreases();
 	void ClassifyFeatureVertices();
 	void BuildSizingField();
 	void AdoptSizingField(); // fold params.vertexSizing into the sizing field, keeping the finer target
@@ -114,12 +117,16 @@ class RemeshData
 	                          bool cotangentCheck = false);
 	void TangentialSmoothing(int iterations, Mesh::Type delta);
 	void ProjectVerticesToSurface();
+#ifdef HALFMESH_TEST_HOOKS
+	unsigned CountFeatureVertices();
+#endif
 
 	private:
 	bool CheckVertexCanMoveOnCollapse(HalfMesh::HIndex iHe, bool relaxed);
 	bool CheckFacesAfterCollapse(HalfMesh::HIndex iHe,
 	                             const TPoint3<Mesh::Type>& newPos,
 	                             bool relaxed);
+	bool MergeLockedVertices(HalfMesh::HIndex iHe, Mesh::Vertex& newPos) const;
 	bool CheckCollapseFacesAroundFirstVertex(HalfMesh::HIndex iHe,
 	                                         Mesh::Vertex& newPos,
 	                                         unsigned relaxed);
@@ -130,6 +137,8 @@ class RemeshData
 	bool TestEdgeFlip(const HalfMesh::HIndex iHe, float cosAngleNormals);
 	// Per-edge length thresholds: the scalar bounds unless a sizing field is
 	// active, in which case they follow it (PMP is_too_long/short).
+	// the geometric deviation the remesh may introduce (adaptive sizing, crease merging)
+	Mesh::Type ApproxError() const { return params.approxError > 0 ? params.approxError : params.edgeMinLength * Mesh::Type(0.1); }
 	Mesh::Type SplitThreshold(Mesh::VIndex a, Mesh::VIndex b) const;
 	Mesh::Type CollapseThreshold(Mesh::VIndex a, Mesh::VIndex b) const;
 
@@ -155,10 +164,18 @@ class RemeshData
 	void VertexMarkDirty(size_t i) { vSelectionDirty[i] = vMarkDirty; }
 	bool IsVertexMarkedDirty(size_t i) const { return vSelectionDirty[i] == vMarkDirty; }
 
-	void ResetFaceVertexMark() { ++fvMark; }
-	void FaceVertexMark(size_t i) { fvSelection[i] = fvMark; }
-	void FaceVertexUnmark(size_t i) { fvSelection[i] = fvMark - 1; }
-	bool IsFaceVertexMarked(size_t i) const { return fvSelection[i] == fvMark; }
+	struct FaceShape
+	{
+		Mesh::Vertex normal; // unnormalized
+		bool wellShaped; // enough for the normal to be trusted
+	};
+	FaceShape ShapeOf(HalfMesh::FIndex f) const;
+	bool IsSharp(const FaceShape& a, const FaceShape& b) const;
+	void TagConePoints();
+
+	// a feature edge is a mesh boundary or an input crease
+	bool IsFeatureEdge(HalfMesh::EIndex e) const { return eCrease[e] != 0 || m.EIsBoundary(e); }
+	bool IsFeature(HalfMesh::HIndex iHe) const { return IsFeatureEdge(m.HeEdge(iHe)); }
 
 	private:
 	const Mesh originalMesh;
@@ -169,71 +186,205 @@ class RemeshData
 	BS::light_thread_pool pool; // persistent worker pool for the whole remesh stage
 	std::vector<Mesh::FIndex> projectHint; // per-vertex last nearest face (ProjectVerticesToSurface warm start; empty until first projection)
 	std::vector<uint8_t> vSelectionDirty; // dirty flag per vertex
-	std::vector<uint8_t> fvSelection; // selection per face-vertex (faces*3)
-	std::vector<uint8_t> vFeatureDegree; // # incident feature edges per vertex (ClassifyFeatureVertices)
+	std::vector<uint8_t> eInputCrease; // per edge: on a crease of the input (TagFeatures), carried through split/collapse, dropped by a flip
+	std::vector<uint8_t> eCrease; // per edge: an input crease still sharp on the current surface (RetagCreases)
+	Mesh creaseMesh; // the input creases as degenerate (a, b, b) triangles: where crease vertices project to
+	std::optional<TriangleBVH> creaseBvh; // over creaseMesh; empty when the input has no crease
+	std::vector<uint8_t> vCone; // per vertex: a cone point of the input (TagConePoints), carried through split/collapse
+	std::vector<uint32_t> vFeatureDegree; // # incident feature edges per vertex (ClassifyFeatureVertices)
 	std::vector<std::vector<Mesh::VIndex>> vFeatureNbrs; // feature-edge neighbours per vertex
 	std::vector<float> sizing; // per-vertex target edge length (curvature and/or params.vertexSizing; empty if neither)
 	uint8_t vMarkDirty; // current "dirty" sentinel
-	uint8_t fvMark; // current face-vertex "marked" sentinel
 };
 
 // ---------------------------------------------------------------------------
-// TagCreaseEdges
-// Mark face-vertices that lie on boundary or crease edges.
+// Feature predicates
+// Two faces meet sharply when their normals diverge past the crease angle without
+// folding back onto each other, and both are shaped well enough for a normal to be
+// trusted.
 // ---------------------------------------------------------------------------
-void RemeshData::TagCreaseEdges(bool /*forceTag*/)
+RemeshData::FaceShape RemeshData::ShapeOf(HalfMesh::FIndex f) const
 {
-	const Mesh::Type thQualityRadii = Mesh::Type(0.0001);
-	fvSelection.clear();
-	fvSelection.resize(m.FSize() * 3, fvMark = 0);
-	ResetFaceVertexMark();
-	// Precompute the per-face normal and a per-face quality-pass byte once, in
-	// parallel. The old marking scan recomputed the own-face normal ~6x per interior
-	// face (3 own halfedges + 3 neighbour visits) and the adjacent quality per crease
-	// candidate. Both are pure functions of the face vertices, so the cached values
-	// are bitwise identical -> fvSelection marks and goldens are unchanged.
-	const std::size_t nf = m.FSize();
-	std::vector<Mesh::Vertex> faceNormal(nf);
-	std::vector<uint8_t> qualityOk(nf);
-	ParallelForPool(pool, nf, [&](std::size_t f) {
-		const Mesh::Face face = m.F(static_cast<HalfMesh::FIndex>(f));
-		faceNormal[f] = mesh.ComputeFaceNormal(face);
-		const Mesh::Type q = TriangleQualityRadii(mesh.vertices[face[0]],
-		                                          mesh.vertices[face[1]],
-		                                          mesh.vertices[face[2]]);
-		qualityOk[f] = q > thQualityRadii ? uint8_t(1) : uint8_t(0);
+	const Mesh::Face face = m.F(f);
+	const Mesh::Type quality = TriangleQualityRadii(mesh.vertices[face[0]], mesh.vertices[face[1]], mesh.vertices[face[2]]);
+	return {mesh.ComputeFaceNormal(face), quality > Mesh::Type(0.0001)};
+}
+
+bool RemeshData::IsSharp(const FaceShape& a, const FaceShape& b) const
+{
+	const Mesh::Type cosMaxAngle = -0.98f;
+	const Mesh::Type normSq = a.normal.squaredNorm() * b.normal.squaredNorm();
+	if (!a.wellShaped || !b.wellShaped || normSq <= 0)
+		return false;
+	const Mesh::Type cosAngle = a.normal.dot(b.normal) / std::sqrt(normSq);
+	return cosAngle <= params.thCreaseCosAngle && cosAngle >= cosMaxAngle;
+}
+
+// ---------------------------------------------------------------------------
+// TagFeatures
+// Mark the features of the INPUT surface: its creases and cone points. Run once,
+// before any pass; split and collapse carry the marks, and a flip, which never
+// touches a feature edge, drops the mark of a crease that has flattened. Deriving
+// them from the partially remeshed surface instead would read a coarse
+// approximation of a smooth curved region as creases and pin its vertices for good.
+// ---------------------------------------------------------------------------
+void RemeshData::TagFeatures()
+{
+	std::vector<FaceShape> shapes(m.FSize());
+	ParallelForPool(pool, shapes.size(), [&](std::size_t f) { shapes[f] = ShapeOf(static_cast<HalfMesh::FIndex>(f)); });
+	eInputCrease.assign(m.ESize(), 0);
+	ParallelForPool(pool, m.ESize(), [&](std::size_t e) {
+		const HalfMesh::EIndex iE = static_cast<HalfMesh::EIndex>(e);
+		if (m.EIsBoundary(iE))
+			return;
+		const auto [fa, fb] = m.EAdjacentFaceIndices(iE);
+		eInputCrease[e] = IsSharp(shapes[fa], shapes[fb]);
 	});
-	FOREACHRAWIDX (HalfMesh::FIndex, idxFace, m.FSize()) {
-		if (!qualityOk[idxFace])
+	eCrease = eInputCrease;
+	TagConePoints();
+	// A vertex on a curved crease that a collapse or split moved off it projects
+	// back onto the crease, not merely onto one of the two sheets meeting there,
+	// else the crease drifts a little inside the surface each iteration.
+	std::vector<Mesh::VIndex> creaseVertex(mesh.vertices.size(), math::NO_ID);
+	const auto addCreaseVertex = [&](Mesh::VIndex v) {
+		if (creaseVertex[v] == math::NO_ID) {
+			creaseVertex[v] = static_cast<Mesh::VIndex>(creaseMesh.vertices.size());
+			creaseMesh.vertices.push_back(mesh.vertices[v]);
+		}
+		return creaseVertex[v];
+	};
+	for (HalfMesh::EIndex e = 0; e < m.ESize(); ++e) {
+		if (!eInputCrease[e])
 			continue;
-		for (HalfMesh::HIndex iHe : m.FAdjacentHalfedges(idxFace)) {
-			if (m.EHeIsBoundary(iHe)) {
-				FaceVertexMark(idxFace * 3 + m.FVertexIth(iHe, m.F(idxFace)));
-				continue;
-			}
-			// check the value of the scalar prod to the cos of the crease threshold
-			const Mesh::FIndex idxFaceAdj = m.FAdjacent(iHe);
-			const Mesh::Vertex& normal = faceNormal[idxFace];
-			const Mesh::Vertex& adjNormal = faceNormal[idxFaceAdj];
-			const Mesh::Type normalNormSq = normal.squaredNorm() * adjNormal.squaredNorm();
-			if (normalNormSq <= 0)
-				continue;
-			const Mesh::Type cosAngle = normal.dot(adjNormal) / std::sqrt(normalNormSq);
-			const Mesh::Type cosMaxAngle = -0.98f;
-			if (cosAngle > params.thCreaseCosAngle || cosAngle < cosMaxAngle)
-				continue;
-			if (qualityOk[idxFaceAdj]) {
-				const Mesh::Face faceAdj = m.F(idxFaceAdj);
-				FaceVertexMark(idxFace * 3 + m.FVertexIth(iHe, m.F(idxFace)));
-				FaceVertexMark(idxFaceAdj * 3 + m.FVertexIth(m.HeTwin(iHe), faceAdj));
+		const Mesh::VIndex a = addCreaseVertex(m.HeTailVertex(m.EHalfedge(e)));
+		const Mesh::VIndex b = addCreaseVertex(m.HeHeadVertex(m.EHalfedge(e)));
+		creaseMesh.faces.emplace_back(a, b, b);
+	}
+	if (!creaseMesh.faces.empty())
+		creaseBvh.emplace(creaseMesh);
+}
+
+// ---------------------------------------------------------------------------
+// TagConePoints
+// A cone point is an input vertex off every crease where the surface still comes
+// to a point at the target scale: the tip of a finely tessellated cone, none of
+// whose edges bends enough to be a crease. Its angle defect (2pi minus its corner
+// angles) exceeds that of a circular cone whose normals span the crease angle, and
+// by Gauss-Bonnet the vertices within one target edge length do not cancel it, as
+// they do around a bump or scan noise (total curvature ~0 over the bump).
+// ---------------------------------------------------------------------------
+void RemeshData::TagConePoints()
+{
+	const size_t nv = mesh.vertices.size();
+	std::vector<Mesh::Type> defect(nv, 0);
+	ParallelForPool(pool, nv, [&](std::size_t i) {
+		const Mesh::VIndex v = static_cast<Mesh::VIndex>(i);
+		if (m.VIsBoundary(v))
+			return; // a boundary vertex bends the rim, not the surface
+		Mesh::Type angles = 0;
+		for (const HalfMesh::HIndex iHe : m.VOutgoingHalfedges(v)) {
+			const Mesh::Vertex e0 = mesh.vertices[m.HeHeadVertex(iHe)] - mesh.vertices[v];
+			const Mesh::Vertex e1 = mesh.vertices[m.HeTailVertex(m.HePrev(iHe))] - mesh.vertices[v];
+			const Mesh::Type norms = std::sqrt(e0.squaredNorm() * e1.squaredNorm());
+			if (norms > 0)
+				angles += std::acos(CLAMP(e0.dot(e1) / norms, Mesh::Type(-1), Mesh::Type(1)));
+		}
+		defect[i] = Mesh::Type(2 * M_PI) - angles;
+	});
+	// cone of half-angle a: normals span pi - 2a, defect 2pi (1 - sin a)
+	const Mesh::Type minDefect = Mesh::Type(2 * M_PI) * (1 - std::sqrt((1 + params.thCreaseCosAngle) / 2));
+	const Mesh::Type radius = params.edgeMaxLength * Mesh::Type(0.75); // target edge length
+	const unsigned maxDisk = 256; // vertices; bounds the cost when the input is far finer
+	vCone.assign(nv, 0);
+	std::vector<uint8_t> onCrease(nv, 0);
+	for (HalfMesh::EIndex e = 0; e < m.ESize(); ++e)
+		if (eInputCrease[e])
+			onCrease[m.HeTailVertex(m.EHalfedge(e))] = onCrease[m.HeHeadVertex(m.EHalfedge(e))] = 1;
+	std::vector<Mesh::VIndex> disk;
+	std::vector<uint32_t> visited(nv, 0);
+	uint32_t stamp = 0;
+	for (Mesh::VIndex v = 0; v < nv; ++v) {
+		if (onCrease[v] || !(std::abs(defect[v]) > minDefect))
+			continue;
+		// net defect of the vertices within one target edge length (breadth-first)
+		++stamp;
+		disk.assign(1, v);
+		visited[v] = stamp;
+		Mesh::Type net = 0;
+		for (std::size_t k = 0; k < disk.size(); ++k) {
+			net += defect[disk[k]];
+			for (const Mesh::VIndex w : m.VAdjacentVertices(disk[k])) {
+				if (visited[w] == stamp || disk.size() >= maxDisk || (mesh.vertices[w] - mesh.vertices[v]).squaredNorm() > radius * radius)
+					continue;
+				visited[w] = stamp;
+				disk.push_back(w);
 			}
 		}
+		vCone[v] = net * defect[v] > 0 && std::abs(net) > Mesh::Type(0.5) * std::abs(defect[v]);
 	}
 }
 
 // ---------------------------------------------------------------------------
+// RetagCreases
+// The creases acting in the next passes. An input crease acts while it is still
+// sharp on the current surface: an isolated one flattens out as the faces around
+// it coarsen and stops pinning vertices. Creases crowded into a network lock each
+// other's vertices (CheckVertexCanMoveOnCollapse), never coarsen, and stay.
+// Any other current edge sharper than the crease angle is a crease only if the
+// INPUT has a feature there at the target scale L: its normals, sampled L/4 to
+// either side of the edge, turn past the crease angle, and that turn is
+// concentrated (a fillet or rounded ridge far narrower than L), not spread out
+// as on a smooth curved surface, where the turn over L/4 is half that over L/2.
+// So a coarse approximation of a smooth region never becomes a crease.
+// ---------------------------------------------------------------------------
+void RemeshData::RetagCreases()
+{
+	ASSERT(eInputCrease.size() == m.ESize());
+	const auto angle = [](const Mesh::Vertex& a, const Mesh::Vertex& b) {
+		const Mesh::Type n = std::sqrt(a.squaredNorm() * b.squaredNorm());
+		return n > 0 ? std::acos(CLAMP(a.dot(b) / n, Mesh::Type(-1), Mesh::Type(1))) : Mesh::Type(0);
+	};
+	const Mesh::Type creaseAngle = std::acos(CLAMP(params.thCreaseCosAngle, -1.f, 1.f));
+	const auto inputNormalAt = [&](const Mesh::Vertex& p, Mesh::VIndex near) {
+		const Mesh::FIndex hint = near < projectHint.size() ? projectHint[near] : math::NO_ID;
+		const TriangleBVH::NearestNeighbor nn = bvh.NearestPoint(p, std::numeric_limits<Mesh::Type>::max(), hint);
+		return nn.IsValid() ? originalMesh.ComputeFaceNormal(nn.idxFace) : Mesh::Vertex(Mesh::Vertex::Zero());
+	};
+	ParallelForPool(pool, m.ESize(), [&](std::size_t e) {
+		const HalfMesh::EIndex iE = static_cast<HalfMesh::EIndex>(e);
+		eCrease[e] = 0;
+		if (m.EIsBoundary(iE))
+			return;
+		const auto [fa, fb] = m.EAdjacentFaceIndices(iE);
+		if (!IsSharp(ShapeOf(fa), ShapeOf(fb)))
+			return;
+		if (eInputCrease[e]) {
+			eCrease[e] = 1;
+			return;
+		}
+		const HalfMesh::HIndex iHe = m.EHalfedge(iE);
+		const Mesh::VIndex a = m.HeTailVertex(iHe), b = m.HeHeadVertex(iHe);
+		const Mesh::VIndex c = m.HeVertex(m.HePrev(iHe)), d = m.HeVertex(m.HePrev(m.HeTwin(iHe)));
+		const Mesh::Vertex mid = (mesh.vertices[a] + mesh.vertices[b]) * Mesh::Type(0.5);
+		const Mesh::Vertex t = (mesh.vertices[b] - mesh.vertices[a]).normalized();
+		const auto across = [&](Mesh::VIndex v) { // unit direction from the edge into the face of v
+			const Mesh::Vertex u = mesh.vertices[v] - mid;
+			return Mesh::Vertex(u - t * t.dot(u)).normalized();
+		};
+		const Mesh::Vertex uc = across(c), ud = across(d);
+		const Mesh::Type L = sizing.empty() ? params.edgeMaxLength * Mesh::Type(0.75) : std::min(sizing[a], sizing[b]);
+		const Mesh::Type w = Mesh::Type(0.25) * L;
+		const Mesh::Type nearTurn = angle(inputNormalAt(mid + uc * w, c), inputNormalAt(mid + ud * w, d));
+		if (!(nearTurn >= creaseAngle))
+			return;
+		const Mesh::Type farTurn = angle(inputNormalAt(mid + uc * (2 * w), c), inputNormalAt(mid + ud * (2 * w), d));
+		eCrease[e] = nearTurn > Mesh::Type(0.75) * farTurn; // concentrated ~1, spread 0.5
+	});
+}
+
+// ---------------------------------------------------------------------------
 // ClassifyFeatureVertices
-// From the per-corner crease/boundary marks (TagCreaseEdges) derive, per vertex,
+// From the feature edges (boundary + TagFeatures) derive, per vertex,
 // the number of incident feature edges and the feature-edge neighbours.  Drives
 // PMP-style corner locking and 1D crease sliding: a vertex with exactly two
 // feature edges lies on a smooth feature curve (it may slide along it), while
@@ -243,23 +394,15 @@ void RemeshData::ClassifyFeatureVertices()
 {
 	vFeatureDegree.assign(mesh.vertices.size(), 0);
 	vFeatureNbrs.assign(mesh.vertices.size(), {});
-	std::vector<bool> edgeDone(m.ESize(), false);
-	FOREACHRAWIDX (HalfMesh::FIndex, idxFace, m.FSize()) {
-		const Mesh::Face face = m.F(idxFace);
-		for (HalfMesh::HIndex iHe : m.FAdjacentHalfedges(idxFace)) {
-			const HalfMesh::EIndex e = m.HeEdge(iHe);
-			if (edgeDone[e])
-				continue;
-			edgeDone[e] = true;
-			if (!IsFaceVertexMarked(idxFace * 3 + m.FVertexIth(iHe, face)))
-				continue; // not a feature edge
-			const Mesh::VIndex a = m.HeTailVertex(iHe);
-			const Mesh::VIndex b = m.HeHeadVertex(iHe);
-			++vFeatureDegree[a];
-			++vFeatureDegree[b];
-			vFeatureNbrs[a].push_back(b);
-			vFeatureNbrs[b].push_back(a);
-		}
+	for (HalfMesh::EIndex e = 0; e < m.ESize(); ++e) {
+		if (!IsFeatureEdge(e))
+			continue;
+		const Mesh::VIndex a = m.HeTailVertex(m.EHalfedge(e));
+		const Mesh::VIndex b = m.HeHeadVertex(m.EHalfedge(e));
+		++vFeatureDegree[a];
+		++vFeatureDegree[b];
+		vFeatureNbrs[a].push_back(b);
+		vFeatureNbrs[b].push_back(a);
 	}
 }
 
@@ -323,9 +466,7 @@ void RemeshData::BuildSizingField()
 	const Mesh::Type L = params.edgeMaxLength * Mesh::Type(0.75); // SetEdgeLength: edge_max = 4/3 L
 	const Mesh::Type lo = L * params.minAdaptiveMult;
 	const Mesh::Type hi = L * params.maxAdaptiveMult;
-	Mesh::Type e = params.approxError;
-	if (e <= 0)
-		e = params.edgeMinLength * Mesh::Type(0.1);
+	const Mesh::Type e = ApproxError();
 	const Mesh::Type eps = std::numeric_limits<Mesh::Type>::epsilon();
 	sizing.assign(nv, hi);
 	for (size_t v = 0; v < nv; ++v) {
@@ -445,9 +586,20 @@ unsigned RemeshData::SplitLongEdges()
 			const Mesh::Type th = SplitThreshold(a, b);
 			if ((mesh.vertices[a] - mesh.vertices[b]).squaredNorm() <= th * th)
 				continue;
+			const Mesh::Vertex mid = (mesh.vertices[a] + mesh.vertices[b]) * Mesh::Type(0.5);
+			if (mid == mesh.vertices[a] || mid == mesh.vertices[b])
+				continue;
+			const uint8_t inputCrease = eInputCrease[iE];
+			const uint8_t crease = eCrease[iE];
 			[[maybe_unused]] const HalfMesh::VIndex mNew = m.ESplit(iE);
 			ASSERT(mNew == static_cast<HalfMesh::VIndex>(mesh.vertices.size()));
-			mesh.vertices.push_back((mesh.vertices[a] + mesh.vertices[b]) * Mesh::Type(0.5));
+			// iE keeps its (a, mid) half and (mid, b) is the first edge appended; the
+			// spokes to the opposite corners cross the old faces, never a crease
+			eInputCrease.push_back(inputCrease);
+			eInputCrease.resize(m.ESize(), 0);
+			eCrease.push_back(crease);
+			eCrease.resize(m.ESize(), 0);
+			mesh.vertices.push_back(mid);
 			if (!mesh.vertexColors.empty()) {
 				// the split vertex sits at the edge midpoint; its colour interpolates
 				// the same way the position does
@@ -458,16 +610,13 @@ unsigned RemeshData::SplitLongEdges()
 				sizing.push_back(Mesh::Type(0.5) * (sizing[a] + sizing[b]));
 			if (maintainHint)
 				projectHint.push_back(math::NO_ID); // split-created vertex: cold projection next time
+			vCone.push_back(0);
 			++sweepSplits;
 		}
 		numSplits += sweepSplits;
 	}
-	if (numSplits == 0)
-		return 0;
-
-	// Refresh the per-face-vertex crease marks from the updated connectivity so
-	// the following collapse pass sees a consistently sized fvSelection.
-	TagCreaseEdges();
+	if (numSplits != 0)
+		RetagCreases();
 	return numSplits;
 }
 
@@ -480,6 +629,8 @@ bool RemeshData::CheckVertexCanMoveOnCollapse(HalfMesh::HIndex iHe, bool relaxed
 	ASSERT(!m.HeIsBoundary(iHe));
 	if (relaxed)
 		return !m.VIsBoundary(m.HeVertex(iHe));
+	if (vCone[m.HeVertex(iHe)])
+		return false;
 	unsigned numIncidentFeatures = 0;
 	// Per-call scratch: which 1-ring neighbours have already been counted as a
 	// feature endpoint (was a shared v_selection_/v_mark_ mark; made call-local
@@ -489,31 +640,35 @@ bool RemeshData::CheckVertexCanMoveOnCollapse(HalfMesh::HIndex iHe, bool relaxed
 		return std::find(seen.begin(), seen.end(), v) != seen.end();
 	};
 	const Mesh::Type cosMaxAngleBetweenAdjFaces = 0.9f;
-	const Mesh::FIndex idxFace = m.HeFace(iHe);
-	const Mesh::Face face = m.F(idxFace);
-	const Mesh::Vertex edgeVector =
-	    (mesh.vertices[m.HeTailVertex(iHe)] - mesh.vertices[m.HeHeadVertex(iHe)]).normalized();
+	const bool edgeIsFeature = IsFeature(iHe);
+	const Mesh::Vertex edgeRaw = mesh.vertices[m.HeTailVertex(iHe)] - mesh.vertices[m.HeHeadVertex(iHe)];
+	const Mesh::Type edgeLenSq = edgeRaw.squaredNorm();
+	if (!(edgeLenSq > 0))
+		return false;
+	const Mesh::Vertex edgeVector = edgeRaw / std::sqrt(edgeLenSq);
 	for (HalfMesh::HIndex iHeAdj : m.VOutgoingHalfedges(m.HeVertex(iHe))) {
 		if (m.HeIsBoundary(iHeAdj))
 			continue;
-		const Mesh::FIndex idxFaceAdj = m.HeFace(iHeAdj);
-		const Mesh::Face faceAdj = m.F(idxFaceAdj);
-		if (IsFaceVertexMarked(idxFaceAdj * 3 + m.FVertexIth(iHeAdj, faceAdj)) && !IsSeen(m.HeHeadVertex(iHeAdj))) {
+		if (IsFeature(iHeAdj) && !IsSeen(m.HeHeadVertex(iHeAdj))) {
 			seen.push_back(m.HeHeadVertex(iHeAdj));
-			const Mesh::Vertex movingEdgeVector0 =
-			    (mesh.vertices[m.HeHeadVertex(iHeAdj)] - mesh.vertices[m.HeTailVertex(iHeAdj)]).normalized();
-			if (std::abs(movingEdgeVector0.dot(edgeVector)) < cosMaxAngleBetweenAdjFaces || !IsFaceVertexMarked(idxFace * 3 + m.FVertexIth(iHe, face)))
+			const Mesh::Vertex moveRaw0 = mesh.vertices[m.HeHeadVertex(iHeAdj)] - mesh.vertices[m.HeTailVertex(iHeAdj)];
+			const Mesh::Type moveLenSq0 = moveRaw0.squaredNorm();
+			if (!(moveLenSq0 > 0) || !edgeIsFeature)
+				return false;
+			const Mesh::Vertex movingEdgeVector0 = moveRaw0 / std::sqrt(moveLenSq0);
+			if (!(std::abs(movingEdgeVector0.dot(edgeVector)) >= cosMaxAngleBetweenAdjFaces))
 				return false;
 			++numIncidentFeatures;
 		}
 		const HalfMesh::HIndex iHeAdjPrev = m.HePrev(iHeAdj);
-		const Mesh::FIndex idxFaceAdjPrev = m.HeFace(iHeAdjPrev);
-		const Mesh::Face faceAdjPrev = m.F(idxFaceAdjPrev);
-		if (IsFaceVertexMarked(idxFaceAdjPrev * 3 + m.FVertexIth(iHeAdjPrev, faceAdjPrev)) && !IsSeen(m.HeTailVertex(iHeAdjPrev))) {
+		if (IsFeature(iHeAdjPrev) && !IsSeen(m.HeTailVertex(iHeAdjPrev))) {
 			seen.push_back(m.HeTailVertex(iHeAdjPrev));
-			const Mesh::Vertex movingEdgeVector1 =
-			    (mesh.vertices[m.HeTailVertex(iHeAdjPrev)] - mesh.vertices[m.HeHeadVertex(iHeAdjPrev)]).normalized();
-			if (std::abs(movingEdgeVector1.dot(edgeVector)) < cosMaxAngleBetweenAdjFaces || !IsFaceVertexMarked(idxFace * 3 + m.FVertexIth(iHe, face)))
+			const Mesh::Vertex moveRaw1 = mesh.vertices[m.HeTailVertex(iHeAdjPrev)] - mesh.vertices[m.HeHeadVertex(iHeAdjPrev)];
+			const Mesh::Type moveLenSq1 = moveRaw1.squaredNorm();
+			if (!(moveLenSq1 > 0) || !edgeIsFeature)
+				return false;
+			const Mesh::Vertex movingEdgeVector1 = moveRaw1 / std::sqrt(moveLenSq1);
+			if (!(std::abs(movingEdgeVector1.dot(edgeVector)) >= cosMaxAngleBetweenAdjFaces))
 				return false;
 			++numIncidentFeatures;
 		}
@@ -581,6 +736,46 @@ bool RemeshData::CheckFacesAfterCollapse(HalfMesh::HIndex iHe,
 }
 
 // ---------------------------------------------------------------------------
+// MergeLockedVertices
+// Neither end of the short crease edge iHe can move: two crease vertices held by
+// their creases, closer than the target allows. Creases packed that tightly (a
+// rough scan) lock every vertex and the surface never coarsens, so one end merges
+// into the other when the kept position lies within the remesh tolerance of the
+// plane of every face around the removed one: relief below the tolerance is not
+// a feature. The end cheaper to remove goes, so a corner, off the planes of its
+// neighbour's faces, outlives a junction of shallow creases beside it. Boundary
+// vertices and cone points are only ever kept. Only along a crease edge: across
+// any other edge the merge would pinch two separate creases together.
+// ---------------------------------------------------------------------------
+bool RemeshData::MergeLockedVertices(HalfMesh::HIndex iHe, Mesh::Vertex& newPos) const
+{
+	if (!eCrease[m.HeEdge(iHe)])
+		return false;
+	const Mesh::VIndex ends[2] = {m.HeTailVertex(iHe), m.HeHeadVertex(iHe)};
+	Mesh::Type best = ApproxError();
+	bool merged = false;
+	for (int k = 0; k < 2; ++k) {
+		const Mesh::VIndex removed = ends[k], kept = ends[1 - k];
+		if (m.VIsBoundary(removed) || vCone[removed])
+			continue;
+		const Mesh::Vertex move = mesh.vertices[kept] - mesh.vertices[removed];
+		Mesh::Type deviation = 0;
+		for (const HalfMesh::HIndex iHeAdj : m.VOutgoingHalfedges(removed)) {
+			const Mesh::Vertex normal = mesh.ComputeFaceNormal(m.F(m.HeFace(iHeAdj)));
+			const Mesh::Type norm = normal.norm();
+			if (norm > 0)
+				deviation = std::max(deviation, std::abs(normal.dot(move)) / norm);
+		}
+		if (deviation <= best) {
+			best = deviation;
+			newPos = mesh.vertices[kept];
+			merged = true;
+		}
+	}
+	return merged;
+}
+
+// ---------------------------------------------------------------------------
 // CheckCollapseFacesAroundFirstVertex
 //  - relaxed: 0 - full check, 1 - full check only move, 2 - partial check
 // ---------------------------------------------------------------------------
@@ -593,10 +788,10 @@ bool RemeshData::CheckCollapseFacesAroundFirstVertex(HalfMesh::HIndex iHe,
 	const bool moveable1 = CheckVertexCanMoveOnCollapse(m.HeTwin(iHe), relaxed > 1);
 
 	// if both movable => go to midpoint, else collapse on movable one
-	if (!moveable0 && !moveable1)
+	if (moveable0 || moveable1)
+		newPos = (mesh.vertices[m.HeTailVertex(iHe)] * static_cast<int>(moveable1) + mesh.vertices[m.HeHeadVertex(iHe)] * static_cast<int>(moveable0)) / (static_cast<int>(moveable0) + static_cast<int>(moveable1));
+	else if (relaxed != 0 || !MergeLockedVertices(iHe, newPos))
 		return false;
-
-	newPos = (mesh.vertices[m.HeTailVertex(iHe)] * static_cast<int>(moveable1) + mesh.vertices[m.HeHeadVertex(iHe)] * static_cast<int>(moveable0)) / (static_cast<int>(moveable0) + static_cast<int>(moveable1));
 
 	return CheckFacesAfterCollapse(iHe, newPos, relaxed > 0) && CheckFacesAfterCollapse(m.HeTwin(iHe), newPos, relaxed > 0);
 }
@@ -612,8 +807,6 @@ bool RemeshData::TestEdgeCollapse(HalfMesh::HIndex iHe,
 	const Mesh::Type minAreaPercentage = 0.01f;
 	const Mesh::Type minLenghPercentage = 0.1f;
 	if (m.EHeIsBoundary(iHe))
-		return false;
-	if (IsVertexMarkedDirty(m.HeTailVertex(iHe)) || IsVertexMarkedDirty(m.HeHeadVertex(iHe)))
 		return false;
 	if (relaxed)
 		return CheckCollapseFacesAroundFirstVertex(iHe, newPos, relaxed ? 1 : 0);
@@ -644,7 +837,13 @@ unsigned RemeshData::CollapseShortEdges()
 	};
 	const std::size_t nf = m.FSize();
 	std::vector<Cand> cand(nf);
-	std::vector<std::tuple<HalfMesh::VIndex, HalfMesh::VIndex, Mesh::Vertex>> collapseEdges;
+	struct Collapse
+	{
+		HalfMesh::VIndex tail, head;
+		Mesh::Vertex newPos;
+		bool relaxed;
+	};
+	std::vector<Collapse> collapseEdges;
 
 	// ---- short edges: parallel geometric predicate (pure reads) ----
 	ParallelForPool(pool, nf, [&](std::size_t f) {
@@ -669,7 +868,7 @@ unsigned RemeshData::CollapseShortEdges()
 			continue;
 		VertexMarkDirty(v0);
 		VertexMarkDirty(v1);
-		collapseEdges.emplace_back(v0, v1, cand[f].newPos);
+		collapseEdges.push_back({v0, v1, cand[f].newPos, false});
 	}
 
 	// ---- cross edges: parallel predicate over the post-short dirty snapshot ----
@@ -721,7 +920,7 @@ unsigned RemeshData::CollapseShortEdges()
 		const Mesh::VIndex v1 = m.HeHeadVertex(iHe);
 		VertexMarkDirty(v0);
 		VertexMarkDirty(v1);
-		collapseEdges.emplace_back(v0, v1, cand[f].newPos);
+		collapseEdges.push_back({v0, v1, cand[f].newPos, true});
 	}
 	// collapse edges
 	//
@@ -738,28 +937,67 @@ unsigned RemeshData::CollapseShortEdges()
 	for (size_t i = 0; i < nv0; ++i)
 		phys[i] = logl[i] = static_cast<Mesh::VIndex>(i);
 
-	FOREACH (idxEdgePoint, collapseEdges) {
-		const auto& edgePoint = collapseEdges[idxEdgePoint];
-		const Mesh::VIndex pa = phys[std::get<0>(edgePoint)];
-		const Mesh::VIndex pb = phys[std::get<1>(edgePoint)];
+	// The queue was tested on the mesh as it stood, and a collapse applied beside
+	// another changes the faces that one was tested on: two can each be sound and
+	// together flatten the face between them. So a collapse next to a vertex an
+	// earlier one merged is tested again, on the mesh as it is now.
+	std::vector<uint8_t> merged(nv0, 0); // by logical id
+	const auto besideMerged = [&](Mesh::VIndex v) {
+		for (const Mesh::VIndex w : m.VAdjacentVertices(v))
+			if (merged[logl[w]])
+				return true;
+		return false;
+	};
+	for (Collapse& collapse : collapseEdges) {
+		const Mesh::VIndex pa = phys[collapse.tail];
+		const Mesh::VIndex pb = phys[collapse.head];
 		if (pa == math::NO_ID || pb == math::NO_ID || pa == pb)
 			continue;
 		const Mesh::EIndex iE = m.EEdge(pa, pb);
-		if (iE == math::NO_ID || !m.EIsCollapseValidTopologically(iE) || !m.EIsCollapseValidGeometrically(iE, std::get<2>(edgePoint), mesh.vertices))
+		if (iE == math::NO_ID)
 			continue;
+		if (besideMerged(pa) || besideMerged(pb)) {
+			const HalfMesh::HIndex iHe = m.EHalfedge(iE);
+			if (!TestEdgeCollapse(m.HeTailVertex(iHe) == pa ? iHe : m.HeTwin(iHe), collapse.newPos, collapse.relaxed))
+				continue;
+		}
+		if (!m.EIsCollapseValidTopologically(iE) || !m.EIsCollapseValidGeometrically(iE, collapse.newPos, mesh.vertices))
+			continue;
+		// each removed face fuses its two other edges into one, a crease if either was
+		for (const HalfMesh::HIndex iHe : {m.EHalfedge(iE), m.HeTwin(m.EHalfedge(iE))}) {
+			if (m.HeIsBoundary(iHe))
+				continue;
+			const HalfMesh::EIndex e1 = m.HeEdge(m.HeNext(iHe));
+			const HalfMesh::EIndex e2 = m.HeEdge(m.HePrev(iHe));
+			eInputCrease[e1] = eInputCrease[e2] = eInputCrease[e1] | eInputCrease[e2];
+			eCrease[e1] = eCrease[e2] = eCrease[e1] | eCrease[e2];
+		}
+		// whichever index survives sits on a cone point either endpoint was
+		const uint8_t cone = vCone[pa] | vCone[pb];
 		HalfMesh::RemovedData removedData;
 		const Mesh::VIndex vertexMoved = m.ERemove(iE, removedData);
 		ASSERT(removedData.numVerts == 1u);
+		// mirror the edge swap-pops, done in descending index order
+		for (unsigned i = 0; i < removedData.numEdges; ++i) {
+			eInputCrease[removedData.edges[i]] = eInputCrease.back();
+			eInputCrease.pop_back();
+			eCrease[removedData.edges[i]] = eCrease.back();
+			eCrease.pop_back();
+		}
+		ASSERT(eCrease.size() == m.ESize());
 		const Mesh::VIndex oldIdxVertex = mesh.vertices.size() - 1;
 		const Mesh::VIndex newIdxVertex = removedData.verts[0];
 		// mirror the half-edge swap-pop on the parallel per-vertex arrays
 		mesh.vertices[newIdxVertex] = mesh.vertices.back();
 		mesh.vertices.pop_back();
-		mesh.VertexAttributesSwapPop(newIdxVertex);
+		mesh.VertexAttributesSwapPop(newIdxVertex, {});
 		if (!sizing.empty()) {
 			sizing[newIdxVertex] = sizing.back();
 			sizing.pop_back();
 		}
+		vCone[newIdxVertex] = vCone.back();
+		vCone.pop_back();
+		vCone[vertexMoved] = cone;
 		if (!projectHint.empty()) {
 			// mirror the vertex swap-pop on the warm-start hints (indices reference
 			// the immutable originalMesh, so they stay valid across collapses)
@@ -775,7 +1013,8 @@ unsigned RemeshData::CollapseShortEdges()
 			phys[movedLogical] = newIdxVertex;
 		}
 		logl.pop_back();
-		mesh.vertices[vertexMoved] = std::get<2>(edgePoint);
+		mesh.vertices[vertexMoved] = collapse.newPos;
+		merged[logl[vertexMoved]] = 1;
 	}
 	return collapseEdges.size();
 }
@@ -795,10 +1034,7 @@ Mesh::VIndex RemeshData::IdealValence(Mesh::VIndex iV)
 // ---------------------------------------------------------------------------
 bool RemeshData::TestEdgeFlip(const HalfMesh::HIndex iHe, float cosAngleNormals)
 {
-	if (m.EHeIsBoundary(iHe))
-		return false;
-	const Mesh::FIndex idxFace = m.HeFace(iHe);
-	if (IsFaceVertexMarked(idxFace * 3 + m.FVertexIth(iHe, m.F(idxFace))))
+	if (IsFeature(iHe))
 		return false;
 
 	// Stencil: iV0/iV2 are the shared-edge endpoints (they LOSE the edge on a
@@ -832,17 +1068,24 @@ bool RemeshData::TestEdgeFlip(const HalfMesh::HIndex iHe, float cosAngleNormals)
 	const Mesh::Vertex& v2 = mesh.vertices[iV2];
 	const Mesh::Vertex& v3 = mesh.vertices[iV3];
 
-	const Mesh::Vertex oldNormal0 = Mesh::ComputeTriangleNormal(v1, v0, v2).normalized();
-	const Mesh::Vertex oldNormal1 = Mesh::ComputeTriangleNormal(v3, v2, v0).normalized();
-	const Mesh::Vertex newNormal0 = Mesh::ComputeTriangleNormal(v0, v3, v1).normalized();
-	const Mesh::Vertex newNormal1 = Mesh::ComputeTriangleNormal(v2, v1, v3).normalized();
-	if (oldNormal0.dot(newNormal0) < cosAngleNormals)
+	const auto safeUnitNormal = [](const Mesh::Vertex& a, const Mesh::Vertex& b, const Mesh::Vertex& c, Mesh::Vertex& out) {
+		out = Mesh::ComputeTriangleNormal(a, b, c);
+		const Mesh::Type n2 = out.squaredNorm();
+		if (!(n2 > 0))
+			return false;
+		out /= std::sqrt(n2);
+		return true;
+	};
+	Mesh::Vertex oldNormal0, oldNormal1, newNormal0, newNormal1;
+	if (!safeUnitNormal(v1, v0, v2, oldNormal0) || !safeUnitNormal(v3, v2, v0, oldNormal1) || !safeUnitNormal(v0, v3, v1, newNormal0) || !safeUnitNormal(v2, v1, v3, newNormal1))
 		return false;
-	if (oldNormal0.dot(newNormal1) < cosAngleNormals)
+	if (!(oldNormal0.dot(newNormal0) >= cosAngleNormals))
 		return false;
-	if (oldNormal1.dot(newNormal0) < cosAngleNormals)
+	if (!(oldNormal0.dot(newNormal1) >= cosAngleNormals))
 		return false;
-	if (oldNormal1.dot(newNormal1) < cosAngleNormals)
+	if (!(oldNormal1.dot(newNormal0) >= cosAngleNormals))
+		return false;
+	if (!(oldNormal1.dot(newNormal1) >= cosAngleNormals))
 		return false;
 
 	const Mesh::Type oldQuality =
@@ -908,31 +1151,29 @@ unsigned RemeshData::ImproveValence()
 		const Mesh::VIndex iV3 = m.HeVertex(iHb2);
 		if (touched[iV0] || touched[iV1] || touched[iV2] || touched[iV3])
 			continue;
-		const Mesh::FIndex idxFaceA = static_cast<Mesh::FIndex>(f);
-		ASSERT(m.HeFace(iHa2) == idxFaceA);
-		const Mesh::FIndex idxFaceB = m.HeFace(iHb2);
-		const Mesh::Face faceA = m.F(idxFaceA);
-		const Mesh::Face faceB = m.F(idxFaceB);
-		const Mesh::VIndex idxFaceAVertex0 = m.FVertexIth(iHe, faceA);
-		const Mesh::VIndex idxFaceBVertex2 = m.FVertexIth(iHb0, faceB);
-		const Mesh::VIndex idxFaceAVertex1 = m.FVertexIth(iHa2, faceA);
-		const Mesh::VIndex idxFaceBVertex3 = m.FVertexIth(iHb2, faceB);
-		const bool creaseFa = IsFaceVertexMarked(idxFaceA * 3 + idxFaceAVertex1);
-		const bool creaseFb = IsFaceVertexMarked(idxFaceB * 3 + idxFaceBVertex3);
-		m.EFlip(m.HeEdge(iHe));
-		if (creaseFa)
-			FaceVertexMark(idxFaceB * 3 + idxFaceBVertex2);
-		else
-			FaceVertexUnmark(idxFaceB * 3 + idxFaceBVertex2);
-		if (creaseFb)
-			FaceVertexMark(idxFaceA * 3 + idxFaceAVertex0);
-		else
-			FaceVertexUnmark(idxFaceA * 3 + idxFaceAVertex0);
+		ASSERT(m.HeFace(iHa2) == static_cast<Mesh::FIndex>(f));
+		// EFlip keeps every edge index but turns the edge into the other diagonal,
+		// which lies on no input crease: only a crease that has flattened gets here
+		const HalfMesh::EIndex e = m.HeEdge(iHe);
+		ASSERT(!eCrease[e]);
+		m.EFlip(e);
+		eInputCrease[e] = 0;
 		touched[iV0] = touched[iV1] = touched[iV2] = touched[iV3] = 1u;
 		++numFlips;
 	}
 	return numFlips;
 }
+
+#ifdef HALFMESH_TEST_HOOKS
+unsigned RemeshData::CountFeatureVertices()
+{
+	ClassifyFeatureVertices();
+	unsigned count = 0;
+	for (Mesh::VIndex v = 0; v < static_cast<Mesh::VIndex>(mesh.vertices.size()); ++v)
+		count += (vFeatureDegree[v] > 0 || vCone[v]) && !m.VIsBoundary(v);
+	return count;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // VertexCoordLaplacian
@@ -942,12 +1183,11 @@ void RemeshData::VertexCoordLaplacian(int iterations,
                                       Mesh::Type delta,
                                       bool cotangentCheck)
 {
-	std::vector<bool> fixedVertices(mesh.vertices.size(), false);
-	FOREACHRAWIDX (HalfMesh::FIndex, idxFace, m.FSize()) {
-		const Mesh::Face face = m.F(idxFace);
-		for (int i = 0; i < 3; ++i) {
-			if (!fixedVertices[face[i]] && (m.VIsBoundary(face[i]) || IsFaceVertexMarked(idxFace * 3 + i)))
-				fixedVertices[face[i]] = true;
+	std::vector<bool> fixedVertices(vCone.begin(), vCone.end());
+	for (HalfMesh::EIndex e = 0; e < m.ESize(); ++e) {
+		if (IsFeatureEdge(e)) {
+			fixedVertices[m.HeTailVertex(m.EHalfedge(e))] = true;
+			fixedVertices[m.HeHeadVertex(m.EHalfedge(e))] = true;
 		}
 	}
 	typedef WeightedAccumulator<Mesh::Vertex> LaplacianInfo;
@@ -998,8 +1238,8 @@ void RemeshData::VertexCoordLaplacian(int iterations,
 // PMP-style tangential relaxation: move each free vertex toward its one-ring
 // centroid, with the displacement projected onto the vertex tangent plane
 // (normal component removed so the move stays on the surface), repeated
-// `iterations` times and Hausdorff-gated.  Boundary and crease vertices stay
-// fixed (1D crease sliding is a separate upgrade).  Markedly more uniform than
+// `iterations` times and Hausdorff-gated.  Boundary vertices and feature corners
+// stay fixed; crease vertices slide along their crease.  Markedly more uniform than
 // the single uniform-Laplacian pass.  Opt-in via params.smoothTangential.
 // ---------------------------------------------------------------------------
 void RemeshData::TangentialSmoothing(int iterations, Mesh::Type delta)
@@ -1016,7 +1256,7 @@ void RemeshData::TangentialSmoothing(int iterations, Mesh::Type delta)
 		// stays fully fixed for now.
 		ClassifyFeatureVertices();
 		for (size_t v = 0; v < nv; ++v) {
-			if (m.VIsBoundary(static_cast<Mesh::VIndex>(v)))
+			if (m.VIsBoundary(static_cast<Mesh::VIndex>(v)) || vCone[v])
 				mode[v] = FIXED;
 			else if (vFeatureDegree[v] == 0)
 				mode[v] = FREE2D;
@@ -1026,12 +1266,15 @@ void RemeshData::TangentialSmoothing(int iterations, Mesh::Type delta)
 				mode[v] = FIXED;
 		}
 	} else {
-		// otherwise: lock the boundary and every crease-marked corner.
-		FOREACHRAWIDX (HalfMesh::FIndex, idxFace, m.FSize()) {
-			const Mesh::Face face = m.F(idxFace);
-			for (int i = 0; i < 3; ++i)
-				if (m.VIsBoundary(face[i]) || IsFaceVertexMarked(idxFace * 3 + i))
-					mode[face[i]] = FIXED;
+		// otherwise: lock every boundary, crease and cone vertex.
+		for (size_t v = 0; v < nv; ++v)
+			if (vCone[v])
+				mode[v] = FIXED;
+		for (HalfMesh::EIndex e = 0; e < m.ESize(); ++e) {
+			if (IsFeatureEdge(e)) {
+				mode[m.HeTailVertex(m.EHalfedge(e))] = FIXED;
+				mode[m.HeHeadVertex(m.EHalfedge(e))] = FIXED;
+			}
 		}
 	}
 
@@ -1116,6 +1359,19 @@ void RemeshData::TangentialSmoothing(int iterations, Mesh::Type delta)
 		// in-loop (it slides toward its two feature neighbours, whose positions may
 		// already have been updated this pass — the sequential dependence the old
 		// code had, preserved bitwise).
+		// The 1D slide sees only those two neighbours, so it can drag a crossing edge
+		// past the split threshold, and after the last iteration nothing splits it
+		// again; refuse such a slide (the collapse pass enforces the same bound).
+		const auto slideKeepsEdgesShort = [&](Mesh::VIndex v, const Mesh::Vertex& pos) {
+			for (HalfMesh::HIndex iHe : m.VOutgoingHalfedges(v)) {
+				const Mesh::VIndex w = m.HeHeadVertex(iHe);
+				const Mesh::Type th = SplitThreshold(v, w);
+				const Mesh::Type len2 = (pos - mesh.vertices[w]).squaredNorm();
+				if (len2 > th * th && len2 > (mesh.vertices[v] - mesh.vertices[w]).squaredNorm())
+					return false;
+			}
+			return true;
+		};
 		FOREACHIDX (Mesh::VIndex, idxVert, mesh.vertices) {
 			if (mode[idxVert] == FREE2D) {
 				if (freeOk[idxVert])
@@ -1136,7 +1392,7 @@ void RemeshData::TangentialSmoothing(int iterations, Mesh::Type delta)
 				t /= std::sqrt(tlen2);
 				const Mesh::Vertex u = t * t.dot((w0 + w1) * Mesh::Type(0.5) - vertex);
 				const Mesh::Vertex newPos = vertex + u * delta;
-				if (!params.checkSurfDist || TestHausdorff(bvh, {newPos}, params.maxSurfDist))
+				if (slideKeepsEdgesShort(idxVert, newPos) && (!params.checkSurfDist || TestHausdorff(bvh, {newPos}, params.maxSurfDist)))
 					vertex = newPos;
 			}
 			// FIXED: nothing
@@ -1165,11 +1421,37 @@ void RemeshData::ProjectVerticesToSurface()
 	// cold (hint = NO_ID, ignored by the BVH as out of range).
 	if (projectHint.size() != mesh.vertices.size())
 		projectHint.assign(mesh.vertices.size(), math::NO_ID);
+	// incident crease edges per vertex (saturating; only 2 matters below)
+	std::vector<uint8_t> creaseDegree(mesh.vertices.size(), 0);
+	if (creaseBvh) {
+		for (HalfMesh::EIndex e = 0; e < m.ESize(); ++e) {
+			if (eCrease[e]) {
+				uint8_t& a = creaseDegree[m.HeTailVertex(m.EHalfedge(e))];
+				uint8_t& b = creaseDegree[m.HeHeadVertex(m.EHalfedge(e))];
+				a = std::min<uint8_t>(a + 1, 3);
+				b = std::min<uint8_t>(b + 1, 3);
+			}
+		}
+	}
 	// Phase 1 (parallel): pure nearest-point queries into a candidate buffer;
 	// vertices are not touched, so queries stay order-independent.
 	std::vector<Mesh::Vertex> candidate(mesh.vertices.size());
 	std::vector<char> hasCandidate(mesh.vertices.size(), 0);
 	ParallelForPool(pool, mesh.vertices.size(), [&](std::size_t i) {
+		if (creaseDegree[i] == 2 && !m.VIsBoundary(static_cast<Mesh::VIndex>(i))) {
+			// a vertex inside a crease curve goes back onto the input creases (few,
+			// so no warm start); only a short way, so it never jumps to another
+			// crease, else it falls back to the surface
+			Mesh::Type reach = std::numeric_limits<Mesh::Type>::max();
+			for (const HalfMesh::HIndex iHe : m.VOutgoingHalfedges(static_cast<Mesh::VIndex>(i)))
+				reach = std::min(reach, (mesh.vertices[m.HeHeadVertex(iHe)] - mesh.vertices[i]).squaredNorm());
+			const TriangleBVH::NearestNeighbor nn = creaseBvh->NearestPoint(mesh.vertices[i], Mesh::Type(0.25) * std::sqrt(reach));
+			if (nn.IsValid()) {
+				candidate[i] = nn.nearest;
+				hasCandidate[i] = 1;
+				return;
+			}
+		}
 		const TriangleBVH::NearestNeighbor nn = bvh.NearestPoint(
 		    mesh.vertices[i], std::numeric_limits<Mesh::Type>::max(), projectHint[i]);
 		if (nn.IsValid()) {
@@ -1260,7 +1542,6 @@ void Mesh::RemeshIsotropic(RemeshParams params)
 	ListHalfEdges();
 	RemeshData data(*this, params);
 	InvalidateFaces();
-	data.TagCreaseEdges();
 	if (params.adapt)
 		data.BuildSizingField();
 	if (!params.vertexSizing.empty())
@@ -1275,12 +1556,16 @@ void Mesh::RemeshIsotropic(RemeshParams params)
 		~PassTimer() { seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
 	};
 	#define HM_REMESH_PASS(pass) \
-		const PassTimer timer { acc.pass##Seconds }
+		const PassTimer timer{acc.pass##Seconds}
 	#define HM_REMESH_COUNT(pass, ops) acc.pass##Count += (ops)
 #else
 	#define HM_REMESH_PASS(pass)
 	#define HM_REMESH_COUNT(pass, ops) static_cast<void>(ops)
 #endif
+	{
+		HM_REMESH_PASS(tag);
+		data.TagFeatures();
+	}
 	for (int iter = 0; iter < params.iterations; ++iter) {
 		if (params.doSplit) {
 			HM_REMESH_PASS(split);
@@ -1292,7 +1577,7 @@ void Mesh::RemeshIsotropic(RemeshParams params)
 		}
 		{
 			HM_REMESH_PASS(tag);
-			data.TagCreaseEdges();
+			data.RetagCreases();
 		}
 		if (params.doFlip) {
 			HM_REMESH_PASS(flip);
@@ -1313,6 +1598,7 @@ void Mesh::RemeshIsotropic(RemeshParams params)
 #undef HM_REMESH_PASS
 #undef HM_REMESH_COUNT
 #ifdef HALFMESH_TEST_HOOKS
+	acc.featureVertices = data.CountFeatureVertices();
 	if (stats != nullptr)
 		*stats = acc;
 #endif

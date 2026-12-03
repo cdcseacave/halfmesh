@@ -12,6 +12,7 @@
 #include <Eigen/Sparse>
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 #include <vector>
 
@@ -69,8 +70,11 @@ bool FairMesh(std::vector<Eigen::Matrix<double, 3, 1>>& points,
 		// Cotangent Laplacian: per undirected edge (i,j), w_ij = sum over the incident
 		// triangles of cot(angle opposite the edge) / 2 (PMP/Liepa minimize_curvature).
 		// Accumulate contributions into a sorted flat vector (deterministic), clamp
-		// each edge weight to a small epsilon so obtuse-triangle negatives cannot
-		// break SPD.
+		// each angle's cotangent at cot(3 deg) (PMP's clamp_cot) without dividing by
+		// a vanishing cross product, and clamp each edge weight to a small epsilon so
+		// obtuse-triangle negatives cannot break SPD. Zero-area triangles (cross == 0)
+		// contribute 0 rather than injecting a large spurious weight.
+		constexpr double cotMax = 19.0811366877; // cot(3 deg)
 		std::vector<std::pair<std::pair<int, int>, double>> ew;
 		ew.reserve(tris.size() * 3);
 		for (const auto& f : tris) {
@@ -83,7 +87,16 @@ bool FairMesh(std::vector<Eigen::Matrix<double, 3, 1>>& points,
 				const Eigen::Matrix<double, 3, 1> u = points[i] - points[c];
 				const Eigen::Matrix<double, 3, 1> v = points[j] - points[c];
 				const double cross = u.cross(v).norm();
-				const double cot = (cross > 0.0) ? (u.dot(v) / cross) : 0.0;
+				const double dot = u.dot(v);
+				double cot = 0.0;
+				if (cross > 0.0) {
+					if (std::abs(dot) < cotMax * cross)
+						cot = dot / cross;
+					else if (dot > 0.0)
+						cot = cotMax;
+					else if (dot < 0.0)
+						cot = -cotMax;
+				}
 				int a = i, b = j;
 				if (a > b)
 					std::swap(a, b);
@@ -102,7 +115,7 @@ bool FairMesh(std::vector<Eigen::Matrix<double, 3, 1>>& points,
 				wsum += ew[j].second;
 				++j;
 			}
-			const double w = std::max(wsum, wMin);
+			const double w = std::isfinite(wsum) ? std::max(wsum, wMin) : wMin;
 			ltrip.emplace_back(key.first, key.second, -w);
 			ltrip.emplace_back(key.second, key.first, -w);
 			ltrip.emplace_back(key.first, key.first, w);
@@ -113,30 +126,68 @@ bool FairMesh(std::vector<Eigen::Matrix<double, 3, 1>>& points,
 	SpMat L(n, n);
 	L.setFromTriplets(ltrip.begin(), ltrip.end()); // duplicate diagonal terms sum -> deg
 
-	// A = L^k : k=1 membrane (||L x||), k=2 thin-plate (||L^2 x||), ...
-	SpMat A = L;
-	for (unsigned i = 1; i < k; ++i)
-		A = (A * L).eval();
+	// For k == 1, solve the symmetric membrane system A = L directly.
+	// For k >= 2, use the row-normalised Laplacian L_tilde = D^-1 L and form the
+	// symmetric SPD normal matrix A = (L_tilde^m)^T * [L] * (L_tilde^m) so that
+	// high-weight rim faces cannot overwhelm low-weight patch edges by w_rim/w_patch.
+	SpMat A;
+	if (k == 1) {
+		A = L;
+	} else {
+		std::vector<double> diag(n, 0.0);
+		for (const auto& t : ltrip) {
+			if (t.row() == t.col())
+				diag[t.row()] += t.value();
+		}
+		std::vector<Triplet> ltildeTrip;
+		ltildeTrip.reserve(ltrip.size());
+		for (const auto& t : ltrip) {
+			const double d = diag[t.row()];
+			if (d > 0.0)
+				ltildeTrip.emplace_back(t.row(), t.col(), t.value() / d);
+		}
+		SpMat Ltilde(n, n);
+		Ltilde.setFromTriplets(ltildeTrip.begin(), ltildeTrip.end());
+
+		const unsigned m = k / 2;
+		SpMat M = Ltilde;
+		for (unsigned i = 1; i < m; ++i)
+			M = (M * Ltilde).eval();
+		if (k % 2 == 0)
+			A = (M.transpose() * M).eval();
+		else
+			A = (M.transpose() * L * M).eval();
+	}
 
 	// Partition vertices into free (solved) and locked (Dirichlet on the rhs).
 	std::vector<int> idx(n, -1);
 	std::vector<int> freev;
 	freev.reserve(n);
+	Eigen::Matrix<double, 3, 1> center = Eigen::Matrix<double, 3, 1>::Zero();
+	int nLocked = 0;
 	for (int v = 0; v < n; ++v) {
 		if (!locked[v]) {
 			idx[v] = static_cast<int>(freev.size());
 			freev.push_back(v);
+		} else {
+			center += points[v];
+			++nLocked;
 		}
 	}
 	const int nf = static_cast<int>(freev.size());
 	if (nf == 0)
 		return false;
+	if (nLocked > 0)
+		center /= static_cast<double>(nLocked);
+	if (!center.allFinite())
+		return false;
 
-	// rhs = -(A * X_locked) restricted to the free rows (X_locked has free rows zeroed).
+	// rhs = -(A * X_locked) restricted to the free rows (centred at `center` so
+	// models far from the origin keep full double precision).
 	Eigen::MatrixXd xlock = Eigen::MatrixXd::Zero(n, 3);
 	for (int v = 0; v < n; ++v)
 		if (locked[v])
-			xlock.row(v) = points[v].transpose();
+			xlock.row(v) = (points[v] - center).transpose();
 	const Eigen::MatrixXd fullRhs = -(A * xlock);
 
 	// Extract the free-free block A_ff.
@@ -173,7 +224,7 @@ bool FairMesh(std::vector<Eigen::Matrix<double, 3, 1>>& points,
 		return false;
 
 	for (int i = 0; i < nf; ++i)
-		points[freev[i]] = Eigen::Matrix<double, 3, 1>(x(i, 0), x(i, 1), x(i, 2));
+		points[freev[i]] = center + Eigen::Matrix<double, 3, 1>(x(i, 0), x(i, 1), x(i, 2));
 	return true;
 }
 

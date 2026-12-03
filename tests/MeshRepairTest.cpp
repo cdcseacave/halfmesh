@@ -828,6 +828,39 @@ TEST(MeshRepairTest, RemoveLongEdgeFacesCappedHugeReachStopsAtMeshExtent)
 	EXPECT_EQ(mesh.faces.size(), 128u);
 }
 
+TEST(MeshRepairTest, RemoveLongEdgeFacesCappedTinyFaceProbesFinitely)
+{
+	// zero-area faces pull the median longest edge to 0, so a 1e-9 face is a
+	// candidate whose extent bound is ~1e16 edge lengths, past where a whole-unit
+	// step stops advancing a double (2^53); nothing lies off the shared plane
+	Mesh mesh;
+	mesh.vertices = {{0, 0, 0}, {1e-9f, 0, 0}, {0, 1e-9f, 0}, {1e7f, 0, 0}, {1e7f, 1e7f, 0}, {0, 1e7f, 0}};
+	mesh.faces = {{0, 1, 2}, {3, 4, 5}};
+	for (int k = 0; k < 5; ++k) {
+		const Mesh::VIndex v = static_cast<Mesh::VIndex>(mesh.vertices.size());
+		mesh.vertices.insert(mesh.vertices.end(), 3, Mesh::Vertex(5e6f, 5e6f, 0));
+		mesh.faces.emplace_back(v, v + 1, v + 2);
+	}
+	EXPECT_EQ(mesh.RemoveLongEdgeFacesCapped(2.f, 1e30f), 0u);
+	EXPECT_EQ(mesh.faces.size(), 7u);
+}
+
+TEST(MeshRepairTest, RemoveLongEdgeFacesCappedZeroMedianStopsAtMeshExtent)
+{
+	// most faces collapsed to a point: the median longest edge is 0, every other face
+	// is a candidate, and each one's probes still end at the mesh extent. The floor
+	// and the lid face each other, so all of them go
+	Mesh mesh = MakeFloorAndLid(100.f);
+	const Mesh::FIndex extended = static_cast<Mesh::FIndex>(mesh.faces.size());
+	for (Mesh::FIndex f = 0; f <= extended; ++f) {
+		const Mesh::VIndex v = static_cast<Mesh::VIndex>(mesh.vertices.size());
+		mesh.vertices.insert(mesh.vertices.end(), 3, Mesh::Vertex(4.f, 4.f, 50.f));
+		mesh.faces.emplace_back(v, v + 1, v + 2);
+	}
+	EXPECT_EQ(mesh.RemoveLongEdgeFacesCapped(2.f, 1e30f), extended);
+	EXPECT_EQ(mesh.faces.size(), extended + 1u);
+}
+
 // ---------------------------------------------------------------------------
 // RemoveSpuriousComponents
 // ---------------------------------------------------------------------------
@@ -1465,7 +1498,7 @@ TEST(MeshRepairTest, RemoveSpikesDispatchAttributePolicy)
 
 // vertexNormals rides the same per-vertex lockstep as vertexColors: the bowtie
 // split copy inherits the source normal (Mesh::VertexAttributesAppendFrom), so
-// the array stays parallel to `vertices`.
+// the array stays parallel to `vertices` while nothing moves.
 TEST(MeshRepairTest, FixNonManifoldKeepsVertexNormalsInLockstep)
 {
 	Mesh m;
@@ -1480,7 +1513,7 @@ TEST(MeshRepairTest, FixNonManifoldKeepsVertexNormalsInLockstep)
 	for (int i = 0; i < 5; ++i)
 		m.vertexNormals.emplace_back(float(i), 0.f, 1.f); // vertex i tagged by x
 
-	ASSERT_GE(m.FixNonManifold(/*thMoveDuplicate=*/0.01f), 1u);
+	ASSERT_GE(m.FixNonManifold(/*thMoveDuplicate=*/0.f), 1u);
 
 	ASSERT_EQ(m.vertexNormals.size(), m.vertices.size());
 	EXPECT_TRUE(m.ValidateInvariants());
@@ -1489,6 +1522,46 @@ TEST(MeshRepairTest, FixNonManifoldKeepsVertexNormalsInLockstep)
 		EXPECT_FLOAT_EQ(m.vertexNormals[i].x(), float(i)) << "original at slot " << i;
 	for (size_t i = 5; i < m.vertexNormals.size(); ++i)
 		EXPECT_FLOAT_EQ(m.vertexNormals[i].x(), 0.f) << "split copy of v0 at slot " << i;
+}
+
+// Normals follow the vertex-moving contract: a split alone keeps both arrays
+// aligned and valid; moving the copies drops both, never leaving stale values.
+TEST(MeshRepairTest, FixNonManifoldNormalsFollowMoveContract)
+{
+	struct Arm
+	{
+		float thMove;
+		bool keep;
+	};
+	for (const Arm& arm : {Arm{0.f, true}, Arm{0.01f, false}}) {
+		SCOPED_TRACE(arm.thMove);
+		Mesh m;
+		m.vertices = {
+		    {0.f, 0.f, 0.f}, // v0: bowtie centre
+		    {1.f, 1.f, 0.f},
+		    {-1.f, 1.f, 0.f},
+		    {1.f, -1.f, 0.f},
+		    {-1.f, -1.f, 0.f},
+		};
+		m.faces = {{0, 1, 2}, {0, 3, 4}};
+		m.ComputeFaceNormals();
+		m.vertexNormals = m.ComputeVertexNormals();
+
+		ASSERT_GE(m.FixNonManifold(arm.thMove), 1u);
+
+		EXPECT_TRUE(m.ValidateInvariants());
+		if (arm.keep) {
+			ASSERT_EQ(m.faceNormals.size(), m.faces.size());
+			ASSERT_EQ(m.vertexNormals.size(), m.vertices.size());
+			const std::vector<Mesh::Normal> cached = m.faceNormals;
+			m.ComputeFaceNormals();
+			for (size_t i = 0; i < cached.size(); ++i)
+				EXPECT_TRUE(cached[i].isApprox(m.faceNormals[i])) << "face " << i;
+		} else {
+			EXPECT_TRUE(m.faceNormals.empty());
+			EXPECT_TRUE(m.vertexNormals.empty());
+		}
+	}
 }
 
 // Welding renumbers vertices but never moves them, so an authored normal stays
@@ -1518,6 +1591,49 @@ TEST(MeshRepairTest, RemoveDuplicateVerticesKeepsVertexNormals)
 	for (size_t i = 0; i < m.vertices.size(); ++i) {
 		EXPECT_FLOAT_EQ(m.vertexNormals[i].x(), m.vertices[i].x()) << "slot " << i;
 		EXPECT_FLOAT_EQ(m.vertexNormals[i].y(), m.vertices[i].y()) << "slot " << i;
+	}
+}
+
+TEST(MeshRepairTest, NonFiniteAndBoundaryGuardNoOps)
+{
+	const float nan = std::numeric_limits<float>::quiet_NaN();
+	Mesh tri;
+	tri.vertices = {{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}};
+	tri.faces = {{0, 1, 2}};
+	{
+		Mesh m = tri;
+		EXPECT_EQ(m.RemoveLongEdgeFaces(nan), 0u);
+		EXPECT_EQ(m.RemoveLongEdgeFaces(-1.f), 0u);
+		EXPECT_EQ(m.RemoveSpuriousComponents(nan), 0u);
+		EXPECT_EQ(m.RemoveDuplicateVertices(nan), 0u);
+		EXPECT_EQ(m.faces.size(), 1u);
+	}
+	{
+		// Vertices-only mesh (no faces): RemoveSmallComponents/RemoveSpikes must not crash.
+		Mesh cloud;
+		cloud.vertices = {{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}};
+		cloud.RemoveSmallComponents(2u);
+		EXPECT_EQ(cloud.vertices.size(), 2u);
+		// Isolated valence-0 vertices have degree <= 1, so RemoveSpikes cleanly clears them.
+		cloud.RemoveSpikes();
+		EXPECT_TRUE(cloud.vertices.empty());
+	}
+	{
+		// All zero-length faces -> zero median edge length: RemoveLongEdgeFacesCapped must no-op.
+		Mesh deg;
+		deg.vertices = {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}};
+		deg.faces = {{0, 1, 2}};
+		EXPECT_EQ(deg.RemoveLongEdgeFacesCapped(1.5f, 10.f), 0u);
+		EXPECT_EQ(deg.faces.size(), 1u);
+	}
+	{
+		// Huge coordinates with tiny epsilon fall back safely without int overflow.
+		Mesh farMesh;
+		farMesh.vertices = {
+		    {1e30f, 0.f, 0.f}, {1e30f + 1e24f, 0.f, 0.f}, {1e30f, 1e24f, 0.f}, {1e30f, 0.f, 0.f}};
+		farMesh.faces = {{0, 1, 2}, {3, 1, 2}};
+		EXPECT_EQ(farMesh.RemoveDuplicateVertices(1e-6f), 1u);
+		EXPECT_EQ(farMesh.vertices.size(), 3u);
 	}
 }
 

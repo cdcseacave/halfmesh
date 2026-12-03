@@ -305,9 +305,12 @@ inline bool ResolveIndex(int64_t idx, size_t count, uint32_t& resolved)
 		resolved = static_cast<uint32_t>(idx - 1);
 		return true;
 	}
-	if (idx < 0 && -idx <= static_cast<int64_t>(count)) {
-		resolved = static_cast<uint32_t>(static_cast<int64_t>(count) + idx);
-		return true;
+	if (idx < 0) {
+		const uint64_t back = uint64_t(0) - static_cast<uint64_t>(idx);
+		if (back <= count) {
+			resolved = static_cast<uint32_t>(count - back);
+			return true;
+		}
 	}
 	return false;
 }
@@ -650,7 +653,8 @@ bool Mesh::LoadOBJ(const std::string& fileName)
 		return false;
 	}
 	file.seekg(0, std::ios::end);
-	const size_t fileSize = static_cast<size_t>(file.tellg());
+	const std::streampos endPos = file.tellg();
+	const size_t fileSize = endPos > 0 ? static_cast<size_t>(endPos) : 0;
 	file.seekg(0, std::ios::beg);
 	std::error_code canonEc;
 	std::filesystem::path canon = std::filesystem::canonical(std::filesystem::path(fileName), canonEc);
@@ -761,7 +765,7 @@ bool Mesh::LoadOBJ(const std::string& fileName)
 			for (std::string& library : chunk.libraries)
 				libraries.push_back(std::move(library));
 		}
-		if (bytesDone == 0 && !lastBlock && end > begin) {
+		if (bytesDone == 0 && !lastBlock && end > begin && fileSize > 0) {
 			// size the arrays for the whole file from its first block
 			const double scale = 1.05 * static_cast<double>(fileSize) / static_cast<double>(end - begin);
 			const auto estimate = [scale](size_t count) { return static_cast<size_t>(static_cast<double>(count) * scale); };
@@ -1064,8 +1068,9 @@ bool Mesh::SaveOBJ(const std::string& fileName, ImageFormat imageFormat) const
 	std::vector<uint32_t> vtCorners; // the corner holding each vt's value
 	std::vector<FIndex> order; // the faces grouped by texture blob
 	// blobs without textures (the pages of an untextured atlas) still group
-	const size_t numGroups = !hasTexcoords || faceTexblobs.empty() ? 1 : textured ? texturesDiffuse.size()
-	                                                                              : size_t(*std::max_element(faceTexblobs.begin(), faceTexblobs.end())) + 1;
+	const size_t maxBlobGroup = (!hasTexcoords || faceTexblobs.empty()) ? 1 : size_t(*std::max_element(faceTexblobs.begin(), faceTexblobs.end())) + 1;
+	const size_t numGroups = !hasTexcoords || faceTexblobs.empty() ? 1 : textured ? std::max(texturesDiffuse.size(), maxBlobGroup)
+	                                                                              : maxBlobGroup;
 	if (numGroups > 1) {
 		std::vector<size_t> offsets(numGroups + 1, 0);
 		for (const TexIndex idxTexblob : faceTexblobs) {

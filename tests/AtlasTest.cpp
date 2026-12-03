@@ -405,6 +405,41 @@ static unsigned CountChartTexelConflicts(const Mesh& mesh, const AtlasResult& re
 	return conflicts;
 }
 
+// The footprint contract from the final UVs: a chart owns every texel its UV
+// triangles overlap (8x8 supersampled at the texel-centre convention) grown by
+// its `gutter`, so two charts' texels must be more than 2*gutter texels apart.
+// Returns the texels that have another chart's texel that close.
+static size_t CountGutterViolations(const Mesh& mesh, const AtlasResult& res, int gutter)
+{
+	constexpr int S = 8;
+	std::vector<cv::Mat_<int>> owner;
+	for (unsigned p = 0; p < res.numPages; ++p)
+		owner.emplace_back(static_cast<int>(res.height), static_cast<int>(res.width), -1);
+	for (size_t fi = 0; fi < mesh.faces.size(); ++fi) {
+		const int c = static_cast<int>(res.faceChart[fi]);
+		cv::Mat_<int>& page = owner[res.chartPage[c]];
+		Eigen::Vector2d t[3];
+		for (int k = 0; k < 3; ++k)
+			t[k] = Eigen::Vector2d(mesh.faceTexcoords[fi * 3 + k].x() * res.width * S - .5, mesh.faceTexcoords[fi * 3 + k].y() * res.height * S - .5);
+		RasterizeTriangleBary<double>(t[0], t[1], t[2], page.cols * S, page.rows * S, [&](int x, int y, const Eigen::Vector3d&) {
+			int& o = page(y / S, x / S);
+			o = o < 0 || o == c ? c : std::numeric_limits<int>::max(); // max: shared by two charts
+		});
+	}
+	size_t violations = 0;
+	for (const cv::Mat_<int>& page : owner)
+		for (int y = 0; y < page.rows; ++y)
+			for (int x = 0; x < page.cols; ++x) {
+				const int o = page(y, x);
+				bool near = o == std::numeric_limits<int>::max();
+				for (int v = std::max(0, y - 2 * gutter); o >= 0 && !near && v <= std::min(page.rows - 1, y + 2 * gutter); ++v)
+					for (int u = std::max(0, x - 2 * gutter); !near && u <= std::min(page.cols - 1, x + 2 * gutter); ++u)
+						near = page(v, u) >= 0 && page(v, u) != o;
+				violations += near;
+			}
+	return violations;
+}
+
 static bool BoundingRectsDisjoint(const std::vector<BRect>& rects, unsigned numCharts)
 {
 	constexpr float eps = 1e-3f;
@@ -947,6 +982,67 @@ TEST(PackAtlas, DegenerateChartStaysInBounds)
 	EXPECT_TRUE(BoundingRectsDisjoint(rects, numCharts)) << "degenerate chart overlaps a real chart";
 }
 
+// A chart collapsed to a segment keeps a long x 1 slot in raw PackAtlas input (the
+// density-normalized pipeline collapses it to 1x1); when the packer rotates that slot
+// its centre must follow the swapped extents, or the point lands outside the slot.
+TEST(PackAtlas, DegenerateSegmentCentreFollowsRotation)
+{
+	Mesh mesh;
+	std::vector<unsigned> faceChart;
+	unsigned numCharts = 0;
+	BuildSyntheticCharts(mesh, faceChart, numCharts, 6u);
+	const unsigned numNormal = numCharts;
+
+	// Collinear-UV charts: alternating horizontal and vertical segments.
+	const std::vector<float> lengths = {40.f, 60.f, 90.f, 25.f};
+	for (unsigned i = 0; i < lengths.size(); ++i) {
+		const auto base = static_cast<Mesh::VIndex>(mesh.vertices.size());
+		for (int k = 0; k < 3; ++k)
+			mesh.vertices.push_back({100.f + static_cast<float>(i), static_cast<float>(k), 0.f});
+		mesh.faces.push_back({base, base + 1, base + 2});
+		faceChart.push_back(numCharts++);
+		for (int k = 0; k < 3; ++k) {
+			const float t = lengths[i] * static_cast<float>(k) / 2.f;
+			mesh.faceTexcoords.push_back(i % 2 == 0 ? Mesh::TexCoord(t, 0.f) : Mesh::TexCoord(0.f, t));
+		}
+	}
+
+	AtlasParams params;
+	params.resolution = 256;
+	params.padding = 2;
+	params.allowRotation = true;
+	const AtlasResult res = PackAtlas(mesh, faceChart, numCharts, params);
+
+	// Each point is the centre of its chart's slot, lying along x or y once packed.
+	// Some orientation per chart must keep every slot on the page and disjoint from
+	// the normal charts and from one another; a mis-centred point admits none.
+	const auto rects = ChartBBoxes(mesh, faceChart, numCharts, res.chartPage, res.width, res.height);
+	const auto slot = [&](unsigned i, bool alongX) {
+		const float hx = 0.5f * (alongX ? lengths[i] : 1.f), hy = 0.5f * (alongX ? 1.f : lengths[i]);
+		return BRect{rects[numNormal + i].x0 - hx, rects[numNormal + i].y0 - hy,
+		             rects[numNormal + i].x0 + hx, rects[numNormal + i].y0 + hy, rects[numNormal + i].page};
+	};
+	const auto overlap = [](const BRect& a, const BRect& b) {
+		return a.page == b.page && a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+	};
+	bool anyLayoutFits = false;
+	for (unsigned mask = 0; mask < (1u << lengths.size()) && !anyLayoutFits; ++mask) {
+		std::vector<BRect> slots;
+		for (unsigned i = 0; i < lengths.size(); ++i)
+			slots.push_back(slot(i, (mask >> i) & 1u));
+		bool ok = true;
+		for (size_t i = 0; i < slots.size(); ++i) {
+			ok = ok && slots[i].x0 >= 0.f && slots[i].y0 >= 0.f && slots[i].x1 <= static_cast<float>(res.width) && slots[i].y1 <= static_cast<float>(res.height);
+			for (unsigned c = 0; c < numNormal; ++c)
+				ok = ok && !overlap(slots[i], rects[c]);
+			for (size_t j = i + 1; j < slots.size(); ++j)
+				ok = ok && !overlap(slots[i], slots[j]);
+		}
+		anyLayoutFits = ok;
+	}
+	EXPECT_TRUE(anyLayoutFits) << "collapsed segments are not centred in non-overlapping slots";
+}
+
 // ---------------------------------------------------------------------------
 // A flip-free but severely area-compressed sliver chart (uvArea tiny yet
 // POSITIVE -- it passes the uvArea<=0 guard) must not collapse its siblings:
@@ -1237,10 +1333,44 @@ TEST(PackAtlas, FootprintsKeepWindingAndDoNotOverlap)
 	EXPECT_LE(res.fitAttempts, 11u);
 	EXPECT_GE(res.coverage, 0.97f * rect.coverage);
 	EXPECT_EQ(CountChartTexelConflicts(mesh, res), 0u);
+	EXPECT_EQ(CountGutterViolations(mesh, res, static_cast<int>(params.padding)), 0u);
 	for (size_t fi = 0; fi < mesh.faces.size(); ++fi) {
 		const float area = Mesh::ComputeTriangleDoubleArea2D(mesh.faceTexcoords[fi * 3 + 0], mesh.faceTexcoords[fi * 3 + 1], mesh.faceTexcoords[fi * 3 + 2]);
 		if (std::abs(signs[fi]) > 1e-6f)
 			EXPECT_GT(area * signs[fi], 0.f) << "face " << fi << " flipped its UV winding";
+	}
+}
+
+// Slanted chart edges cross texels at every fractional offset, and rotated and
+// unrotated charts nest against each other: a footprint mask that is not
+// rasterized on the page's texel grid (texel k spans [k, k+1]) under-reserves the
+// texels on one side of such edges and lets the packer close a gutter.
+TEST(PackAtlas, FootprintsKeepEveryGutterOnSlantedCharts)
+{
+	std::mt19937 rng(7);
+	std::uniform_real_distribution<float> leg(1.5f, 9.5f);
+	Mesh charts;
+	std::vector<unsigned> faceChart;
+	for (unsigned c = 0; c < 300; ++c) {
+		// right triangles, the right angle at each of the four bbox corners in turn
+		const float a = leg(rng), b = leg(rng);
+		const Mesh::TexCoord box[4] = {{0.f, 0.f}, {a, 0.f}, {a, b}, {0.f, b}};
+		const auto v = static_cast<Mesh::VIndex>(charts.vertices.size());
+		for (int k = 0; k < 3; ++k) {
+			charts.vertices.emplace_back(static_cast<float>(c), static_cast<float>(k), 0.f);
+			charts.faceTexcoords.push_back(box[(c + k) % 4]);
+		}
+		charts.faces.push_back({v, v + 1, v + 2});
+		faceChart.push_back(c);
+	}
+	for (const unsigned padding : {0u, 1u, 2u}) {
+		SCOPED_TRACE(padding);
+		Mesh mesh = charts;
+		AtlasParams params;
+		params.resolution = 256;
+		params.padding = padding;
+		const AtlasResult res = PackAtlas(mesh, faceChart, 300u, params);
+		EXPECT_EQ(CountGutterViolations(mesh, res, static_cast<int>(padding)), 0u);
 	}
 }
 
@@ -1265,6 +1395,8 @@ TEST(GenerateAtlas, FootprintsRaiseCoverageOnMeshPly)
 		const AtlasResult res = GenerateAtlas(mesh, pparams, aparams);
 		ASSERT_EQ(res.numPages, 1u);
 		coverage[fp] = res.coverage;
+		if (aparams.packFootprints)
+			EXPECT_EQ(CountGutterViolations(mesh, res, static_cast<int>(aparams.padding)), 0u);
 	}
 	std::printf("[GenerateAtlas] mesh.ply coverage: rects %.3f, footprints %.3f\n", coverage[0], coverage[1]);
 	EXPECT_GT(coverage[1], 1.3f * coverage[0]);
@@ -2443,6 +2575,74 @@ TEST(FootprintPacking, LeftOverOnlyWhenThePageHasNoPlace)
 	EXPECT_FALSE(placements[0].rotated);
 	EXPECT_TRUE(placements[1].rotated);
 	EXPECT_EQ(CountFootprintOverlaps(square, result, placements), 0u);
+}
+
+TEST(PackAtlas, FitToResolutionPowerOfTwoAndRotatedFootprintPadding)
+{
+	// Two unit-square charts normalized + packed with fitToResolution + powerOfTwo
+	// at a non-POT resolution (250 -> NextPow2 == 256) must fit within 256x256.
+	Mesh two;
+	two.vertices = {
+	    {0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {5, 0, 0}, {6, 0, 0}, {6, 1, 0}, {5, 1, 0}};
+	two.faces = {{0, 1, 2}, {0, 2, 3}, {4, 5, 6}, {4, 6, 7}};
+	std::vector<unsigned> faceChart{0, 0, 1, 1};
+	ParametrizeParams pparams;
+	ParametrizeCharts(two, faceChart, 2, pparams);
+
+	AtlasParams aparams;
+	aparams.resolution = 250;
+	aparams.fitToResolution = true;
+	aparams.powerOfTwo = true;
+	aparams.packFootprints = false;
+	Mesh pot = two;
+	NormalizeChartDensity(pot, faceChart, 2, aparams);
+	const AtlasResult res = PackAtlas(pot, faceChart, 2, aparams);
+	EXPECT_EQ(res.numPages, 1u);
+	EXPECT_LE(res.width, 256u);
+	EXPECT_LE(res.height, 256u);
+	EXPECT_EQ(res.width & (res.width - 1), 0u);
+	EXPECT_EQ(res.height & (res.height - 1), 0u);
+
+	// Rotated right-triangle charts packed via footprints with padding 0 and 1 stay in [0,1].
+	Mesh slant;
+	slant.vertices = {
+	    {0, 0, 0}, {2, 1, 0}, {0.1f, 0.3f, 0}, {5, 0, 0}, {7, 1, 0}, {5.1f, 0.3f, 0}};
+	slant.faces = {{0, 1, 2}, {3, 4, 5}};
+	std::vector<unsigned> slantCharts{0, 1};
+	for (unsigned pad : {0u, 1u}) {
+		Mesh copy = slant;
+		ParametrizeCharts(copy, slantCharts, 2, pparams);
+		AtlasParams ap;
+		ap.resolution = 64;
+		ap.padding = pad;
+		ap.allowRotation = true;
+		ap.orientCharts = true;
+		ap.packFootprints = true;
+		NormalizeChartDensity(copy, slantCharts, 2, ap);
+		const AtlasResult ar = PackAtlas(copy, slantCharts, 2, ap);
+		EXPECT_GE(ar.numPages, 1u);
+		for (const auto& uv : copy.faceTexcoords) {
+			EXPECT_TRUE(uv.allFinite());
+			EXPECT_GE(uv.x(), -1e-5f);
+			EXPECT_LE(uv.x(), 1.f + 1e-5f);
+			EXPECT_GE(uv.y(), -1e-5f);
+			EXPECT_LE(uv.y(), 1.f + 1e-5f);
+		}
+	}
+}
+
+TEST(FootprintPacking, LargePageAreaDoesNotOverflow32Bit)
+{
+	FootprintPackParams params;
+	params.blockSize = 2;
+	params.maxPageSize = 50000;
+	params.sizeMultiple = 46342; // 46342^2 > INT32_MAX
+	params.allowRotation = false;
+	std::vector<FootprintPlacement> placements;
+	const std::vector<cv::Mat> masks{cv::Mat(2, 2, CV_8UC1, cv::Scalar(255))};
+	const FootprintPackResult result = PackFootprints(masks, params, placements);
+	EXPECT_EQ(result.numPacked, 1u);
+	EXPECT_EQ(result.pageSizes.size(), 1u);
 }
 
 } // namespace

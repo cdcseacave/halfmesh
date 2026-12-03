@@ -240,6 +240,9 @@ Every tolerance is named and justified in the test; no silent magic numbers.
 - **Removal-only fill:** `RemoveVerticesAndFill` spans only the loops the removal
   created — pre-existing boundaries and regions touching them stay open — and the
   vertex count is asserted to shrink.
+- **Pinched loops:** holes meeting at one vertex, which a native removal splits
+  into coincident copies, fill with no back-to-back or zero-area face and leave
+  one vertex at the pinch (`CloseHoles` after a cut, `RemoveVerticesAndFill`).
 - **Regression:** vs golden snapshot.
 
 ### Triangle KD-tree (NearestPoint, IntersectedPoint)

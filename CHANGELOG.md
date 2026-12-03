@@ -5,6 +5,149 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2]
+
+### Fixed
+
+- **Hole fills no longer blow up on needle, cap, and zero-area rims.**
+  Thin-plate fairing (`FairMesh`, used by `CloseHoles`) clamps per-corner
+  cotangents at `cot(3 deg)` without dividing by a vanishing cross product,
+  solves `k >= 2` with the row-normalized operator so an extreme rim-to-patch
+  weight ratio cannot swamp the factorization, and centres the locked positions
+  for precision far from the origin (for every `k`, so `k = 1` output is not
+  bit-identical to 0.5.1).
+- **Holes that stayed open now close.** The refine sweeps (`FlipEdges`,
+  `RemoveCaps`, `CollapseOk`) no longer recreate an edge that already exists,
+  in the parent mesh or added earlier in the same sweep; two such flips left a
+  zero-area pillow that the patch insertion rejected.
+- **A hole loop passing twice through one point is filled lobe by lobe.** Holes
+  meeting at a vertex that a native removal split into coincident copies
+  (`RemoveFacesHalfEdge`, `RemoveVerticesAndFill`) merge into one loop;
+  spanning it as one disk bridged the copies with a triangle folded onto its
+  mirror image. Each lobe is now filled on its own and the copies are welded
+  back into one vertex, which moves the last vertex into the freed index. A
+  lobe whose edge would duplicate an existing edge through another copy leaves
+  the loop open.
+- **`RemoveVerticesAndFill` leaves open a loop that outlines its own
+  component**, the `CloseHoles` rule, testing only the loops it opened.
+- **`RemeshIsotropic` takes its features from the input, not from the coarse
+  remesh.** Crease tagging reran on the current surface after every pass, so a
+  coarse approximation of a smooth curved region crossed the crease angle and
+  was locked as creases and corners. Features are now the input's crease edges
+  (carried through split and collapse; a crease that flattens can flip, which
+  drops its mark), its cone points, and fillets whose normal turn is
+  concentrated well within the target length. Vertices on a curved crease
+  project back onto the input crease. The `UVSphere__RemeshIsotropic` golden is
+  regenerated (lower Hausdorff, no slivers).
+- **`RemeshIsotropic` merges crease vertices crowded within `approxError`.** On
+  rough scans a dense crease network held itself in place and the output stayed
+  denser than the target. Two crease vertices closer than the collapse
+  threshold now merge when the kept one lies within `approxError` of every face
+  around the removed one; `approxError` (default a tenth of `edgeMinLength`)
+  therefore applies to uniform remesh too.
+- **`RemeshIsotropic` tests a queued collapse again once a neighbouring one has
+  been applied.** Two collapses that were each valid could together flatten
+  the face between them (a zero-area face on the boundary) or break the
+  length, quality, and distance bounds each had passed.
+  `TangentialSmoothing` refuses a crease slide that would stretch an edge past
+  the split threshold, and `SplitLongEdges` stops when a midpoint rounds to an
+  endpoint.
+- **`Simplify` keeps near-singular quadrics on their edge.** The optimal point
+  is accepted only when its estimated condition number is at most 1e4;
+  near-singular creases slid a vertex up to 9% of the bounding-box diagonal
+  outside the input. Fast mode respects `minEdgeLength` and returns early when
+  already at the target.
+- **`RemoveLongEdgeFacesCapped` always terminates.** Each face's probes end
+  where they can no longer reach the mesh, the filter returns early when no
+  face is finite, and past a 4-edge probe radius the step grows to half that
+  radius (at least 1/1024 of the distance). A face tiny against the mesh needed
+  ~1e16 probes, and stalled once a whole-unit step stopped advancing a double.
+  Probes up to the default `reach = 4` are unchanged.
+- **Half-edge bookkeeping.** `HeRemove` / `FRemove` / `FRemoveCorner` /
+  `ERemoveOnly` fix tail-swap index updates, odd representatives,
+  detached-border walks, and self-loop overwrites, and `HeRemove` clears the
+  representative of a vertex left without an outgoing half-edge; `ERemove`
+  returns the relocated survivor of a corner-face removal at the tail;
+  `TriangulateHole` skips unfillable sub-spans and stops retrying when no face
+  attaches; `FAddImpl` bounds-checks every corner first; `EEdges()` is empty on
+  an empty mesh.
+- **Texture arrays keep their layout through removals and saves.**
+  `RemoveFaces`, `RemoveVertices`, and `RemoveUnreferencedVerticesArrays`
+  classify the `faceTexcoords` / `faceTexblobs` layout once on entry: per
+  removal, a per-vertex array whose size passed through `3F` or `F` was popped
+  as per-face. Per-vertex UVs and blobs are swap-popped with their vertices.
+  `SavePLY` and `SaveGLTF` use the same classification, so per-vertex blobs
+  beside per-vertex UVs on a mesh with `V == F` are no longer written per face.
+- **Loaders and writers.** `LoadGLTF` decodes index accessors at any
+  `byteStride`, detects node cycles, bounds-checks accessors, flips the winding
+  under a negative-determinant transform, and guards NaN colours; `LoadPLY`
+  validates buffer sizes and clears partial state on failure; `SaveGLTF` saves
+  the faces of an empty texture with their UVs and no image (with a warning)
+  instead of failing; `SaveGLTF` / `SavePLY` / `ExportSeamEdges` handle empty
+  input and report stream errors; `MeshIOOBJ` fixes an `INT64_MIN` negation,
+  non-seekable streams, and `SaveOBJ` multi-group bounds; `GltfImageCodec`
+  validates components and buffer sizes and compares extensions
+  case-insensitively.
+- **Spatial indices.** `TriangleBVH` leaves faces with a non-finite corner out
+  of the tree (their NaN reached every box above them and could invalidate
+  every query); `TriangleKdTree` sorts NaN centroids with a strict weak order.
+- **Atlas footprints sit on texel centres.** `ChartFootprints` rasterizes masks
+  at texel centres, at the exact `ceil(extent) + 2*gutter` size;
+  corner-sampled masks sat half a texel off and let the packer close gutters
+  along slanted edges.
+- **Charting and packing.** `CutChartToDisk` splits every pinch vertex before
+  cutting chords, and `FlattenChart` cuts transactionally; `PackAtlas` matches
+  the `powerOfTwo` target in `fitToResolution` and centres a rotated
+  degenerate chart on its swapped slot; `NextPow2`, `PackRectangles`,
+  `EstimateSquareTextureSize`, `PackFootprints`, and the footprint page sizes
+  avoid 32-bit overflow; `ParametrizeCharts` validates `faceChart.size()`;
+  `AtlasCharting` propagates worker exceptions and clamps `seedExtraMult`.
+- **Texture bake.** `DefragmentTexture` builds the half-edge mesh before
+  snapshotting UVs and checks `MAX_TEXBLOBS` and zero-width outputs;
+  `BakeAtlas` guards zero-area supersampling and no longer clamps off-page
+  centroids onto borders; `ListTexPatchFaces` separates adjacent faces of
+  different blobs.
+- Smaller guards: `RemoveVertices` updates every corner of a degenerate face;
+  `FSameVertices` syncs faces and compares sorted triples; `Join` keeps
+  `deferFaceSync` on an empty target; `FixNonManifold` with
+  `thMoveDuplicate > 0` drops face and vertex normals; `RemoveDuplicateVertices`
+  guards huge-coordinate / tiny-epsilon cells; `OBB::GetAABB()` is empty for an
+  empty OBB; `TQuadric` drops union type-punning; `HashCombine` avoids a
+  `>> 33` on 32-bit `size_t`; `RasterizeTriangleBary`, `SampleImage`, and
+  `StoreChannel` guard non-finite and out-of-range values; hole filling
+  propagates worker exceptions; the repair filters refuse non-finite factors
+  and accept vertices-only input (`RemoveSmallComponents`,
+  `RemoveSpikesHalfEdge`); remesh treats every boundary edge as a feature
+  whatever the shape of its face, counts feature degree in 32 bits, and guards
+  zero-vector normalizations (as do `TestEdgeFlip`,
+  `CheckVertexCanMoveOnCollapse`, and `Simplify`).
+
+### Changed
+
+- **`Mesh::VertexAttributesSwapPop(idx, tex)` takes the texture layout with no
+  default.** Array removers pass `ClassifyTexLayout()`; half-edge native
+  callers pass `{}`, since they drop the texture arrays in `InvalidateFaces()`.
+  New public `Mesh::ClassifyTexLayout()` / `TexLayout` / `TexKeying`.
+- **Python:** `remesh` accepts `approx_error` without `adapt`, as the crease
+  merge tolerance (it used to raise `ValueError`); `pack_footprints`
+  normalizes boolean and integer masks through `bool` (a value such as `256`
+  was truncated to `0`); `remove_long_edge_faces*`,
+  `remove_spurious_components`, `sample_points`, and `remesh`'s adaptive
+  multipliers reject non-finite floats with `ValueError`; `unwrap` avoids a
+  32-bit overflow in its padding check. Every op above inherits the C++ output
+  changes with no signature change; `close_holes` and
+  `remove_vertices_and_fill` may weld coincident vertices, shifting the
+  indices after each welded one.
+- **Tools:** the example CLIs validate finite parameters, empty meshes, and
+  integer bounds, and report save and bake errors.
+- **Build:** OpenCV is scoped to `core` / `imgproc` / `imgcodecs`; the Python
+  build picks the `x64-linux-pic` triplet on x86_64 Linux by querying
+  `OS_PLATFORM`, appending to an existing `VCPKG_OVERLAY_TRIPLETS`; Windows
+  builds set `WINDOWS_EXPORT_ALL_SYMBOLS`; `HalfMesh.cpp` builds
+  warning-free. Tests link halfmesh ahead of third-party archives (TSan saw
+  OpenCV's `shared_ptr` release), and a suppression file covers OpenCV's codec
+  registry.
+
 ## [0.5.1]
 
 ### Fixed
@@ -931,6 +1074,7 @@ Initial release.
   UV-atlas and remeshing benchmarks (`HALFMESH_BUILD_BENCH`), ASan+UBSan
   (`HALFMESH_SANITIZE`), and verbose atlas diagnostics (`HALFMESH_ATLAS_DEBUG`).
 
+[0.5.2]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.2
 [0.5.1]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.1
 [0.5.0]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.0
 [0.4.2]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.4.2

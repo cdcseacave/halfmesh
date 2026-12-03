@@ -12,8 +12,6 @@
 #include <halfmesh/Types.h>
 #include <halfmesh/Util/Maths.h>
 
-#include <limits>
-
 namespace halfmesh {
 
 // Store and use a quadric as half symmetric 4x4 matrix.
@@ -33,19 +31,13 @@ class TQuadric
 	         Scalar e, Scalar f, Scalar g,
 	         Scalar h, Scalar i,
 	         Scalar j) :
-	    a(a), b(b), c(c), d(d),
-	    e(e), f(f), g(g),
-	    h(h), i(i),
-	    j(j)
+	    m{a, b, c, d, e, f, g, h, i, j}
 	{
 	}
 
 	// construct quadric from a plane equation: ax+by+cz+d=0
 	TQuadric(Scalar a, Scalar b, Scalar c, Scalar d) :
-	    a(a * a), b(a * b), c(a * c), d(a * d),
-	    e(b * b), f(b * c), g(b * d),
-	    h(c * c), i(c * d),
-	    j(d * d)
+	    m{a * a, a * b, a * c, a * d, b * b, b * c, b * d, c * c, c * d, d * d}
 	{
 	}
 
@@ -56,45 +48,31 @@ class TQuadric
 	}
 
 	// set matrix to zero
-	void Clear() { a = b = c = d = e = f = g = h = i = j = 0; }
+	void Clear()
+	{
+		for (Scalar& v : m)
+			v = 0;
+	}
 
 	// add two quadrics
 	TQuadric operator+(const TQuadric& q) const
 	{
-		return TQuadric(
-		    a + q.a, b + q.b, c + q.c, d + q.d,
-		    e + q.e, f + q.f, g + q.g,
-		    h + q.h, i + q.i,
-		    j + q.j);
+		TQuadric out(*this);
+		out += q;
+		return out;
 	}
 	TQuadric& operator+=(const TQuadric& q)
 	{
-		a += q.a;
-		b += q.b;
-		c += q.c;
-		d += q.d;
-		e += q.e;
-		f += q.f;
-		g += q.g;
-		h += q.h;
-		i += q.i;
-		j += q.j;
+		for (int k = 0; k < 10; ++k)
+			m[k] += q.m[k];
 		return *this;
 	}
 
 	// multiply quadric by a scalar
 	TQuadric& operator*=(Scalar s)
 	{
-		a *= s;
-		b *= s;
-		c *= s;
-		d *= s;
-		e *= s;
-		f *= s;
-		g *= s;
-		h *= s;
-		i *= s;
-		j *= s;
+		for (Scalar& v : m)
+			v *= s;
 		return *this;
 	}
 
@@ -102,7 +80,9 @@ class TQuadric
 	Scalar operator*(const Point3& p) const
 	{
 		const Scalar x(p(0)), y(p(1)), z(p(2));
-		return a * x * x + 2 * b * x * y + 2 * c * x * z + 2 * d * x + e * y * y + 2 * f * y * z + 2 * g * y + h * z * z + 2 * i * z + j;
+		return m[0] * x * x + 2 * m[1] * x * y + 2 * m[2] * x * z + 2 * m[3] * x
+		       + m[4] * y * y + 2 * m[5] * y * z + 2 * m[6] * y
+		       + m[7] * z * z + 2 * m[8] * z + m[9];
 	}
 
 	// estimate the best point p replacing the given edge (p0, p1)
@@ -110,13 +90,21 @@ class TQuadric
 	Point3 ComputeOptimalPoint(const Point3& p0, const Point3& p1) const
 	{
 		const Scalar det = Determinant<0, 1, 2, 1, 4, 5, 2, 5, 7>();
-		// Scale-relative conditioning test, |det| > sqrt(eps)*||A||_F^3: for a
-		// well-formed corner |det| ~ ||A||^3, while an absolute epsilon admits
-		// nearly-coplanar plane sets whose Cramer solution lies arbitrarily far
-		// from the edge (spike vertices); those fall through to the segment
-		// parabola below, which is inherently edge-bounded.
-		const Scalar norm2 = a * a + e * e + h * h + 2 * (b * b + c * c + f * f);
-		if (det * det > std::numeric_limits<Scalar>::epsilon() * norm2 * norm2 * norm2) {
+		// Trust Cramer's rule only on a well-conditioned 3x3 block A: a near-singular one
+		// leaves the point free along a near-flat error valley (a flat patch, or a crease
+		// whose third eigenvalue is float noise), so its solution lies arbitrarily far
+		// from the edge (spike vertices); those fall through to the segment parabola
+		// below, which is inherently edge-bounded. For a PSD A, trace * e2 / det (e2 = sum
+		// of the principal 2x2 minors) is within 9x of the condition number: the trace is
+		// within 3x of the largest eigenvalue, det/e2 = 1/sum(1/lambda) of the smallest.
+		// A det-vs-||A||^3 test is no substitute: its implied cap moves by orders of
+		// magnitude between flat patches (two small eigenvalues) and creases (one).
+		// The cap asks the unit plane normals to lean ~1e-2 rad (rms) into every direction,
+		// far above the tilt noise of planes built from float vertices.
+		constexpr Scalar maxConditionNumber = 1e4;
+		const Scalar trace = m[0] + m[4] + m[7];
+		const Scalar minors = m[0] * m[4] - m[1] * m[1] + m[0] * m[7] - m[2] * m[2] + m[4] * m[7] - m[5] * m[5];
+		if (det > 0 && trace * minors < maxConditionNumber * det) {
 			// invertible (and well-conditioned)
 			return Point3(
 			    -Determinant<1, 2, 3, 4, 5, 6, 5, 7, 8>() / det,
@@ -159,10 +147,10 @@ class TQuadric
 	operator Matrix4() const
 	{
 		Matrix4 m4;
-		m4 << a, b, c, d,
-		    b, e, f, g,
-		    c, f, h, i,
-		    d, g, i, j;
+		m4 << m[0], m[1], m[2], m[3],
+		    m[1], m[4], m[5], m[6],
+		    m[2], m[5], m[7], m[8],
+		    m[3], m[6], m[8], m[9];
 		return m4;
 	}
 	Scalar operator[](int c) const { return m[c]; }
@@ -170,7 +158,7 @@ class TQuadric
 	// the accumulated plane weight: the sum of the squared normal lengths of every plane added
 	// (the trace of the 3x3 block), one per unit-normal plane; the error divided by it is the
 	// mean squared distance to those planes, a size independent of how many planes accumulated
-	Scalar Weight() const { return a + e + h; }
+	Scalar Weight() const { return m[0] + m[4] + m[7]; }
 
 	private:
 	// compose axis determinant
@@ -185,16 +173,7 @@ class TQuadric
 	}
 
 	private:
-	union {
-		Scalar m[10];
-		struct
-		{
-			Scalar a, b, c, d,
-			    e, f, g,
-			    h, i,
-			    j;
-		};
-	};
+	Scalar m[10];
 };
 
 // Convenience alias using the project-wide real scalar.

@@ -159,7 +159,7 @@ cv::Size ToSize(const PageSizeArg& size)
 // Build the half-edge up front for an op taking an argument stated over INPUT vertex
 // indices. A failed build would make the op repair and potentially remap vertices,
 // silently misaddressing the argument, so require callers to repair first instead.
-void RequireIndexStableBuild(Mesh& mesh, const char* name)
+void RequireIndexStableBuild(Mesh& mesh, const char* name, const char* elementKind = "vertices")
 {
 	if (mesh.faces.empty())
 		return;
@@ -169,7 +169,7 @@ void RequireIndexStableBuild(Mesh& mesh, const char* name)
 		built = mesh.halfMesh.Build(mesh);
 	}
 	if (!built)
-		throw py::value_error(std::string("input requires topology repair, so ") + name + " may no longer address its vertices; call repair() first and state it over its output");
+		throw py::value_error(std::string("input requires topology repair, so ") + name + " may no longer address its " + elementKind + "; call repair() first and state it over its output");
 }
 
 // The recommended pre-pass from the Simplify header docs: dissolves the phantom
@@ -264,12 +264,12 @@ PYBIND11_MODULE(_halfmesh, m)
 		std::vector<bool> mask(mesh.faces.size());
 		for (size_t i = 0; i < mask.size(); ++i)
 			mask[i] = flags.data()[i];
-		RequireIndexStableBuild(mesh, "selected");
+		RequireIndexStableBuild(mesh, "selected", "faces");
 		return ArraysWithCount(mesh, [&mask](Mesh& self) { return self.SubdivideFaces(mask); }); }, py::arg("vertices"), py::arg("faces"), py::arg("selected"), "Split every selected face 1-to-4 at its edge midpoints and every neighbour sharing a split edge into 2 or 3 (red-green closure), so the mesh stays conforming. Returns (vertices, faces, added vertices).");
 
 	m.def("sample_points", [](const VertArray& v, const FaceArray& f, double density, uint32_t seed) {
-		if (!(density >= 0))
-			throw py::value_error("density must be >= 0");
+		if (!(density >= 0) || !std::isfinite(density))
+			throw py::value_error("density must be finite and >= 0");
 		const Mesh mesh = MeshFromArrays(v, f);
 		std::vector<Mesh::Vertex> points;
 		{
@@ -346,7 +346,7 @@ PYBIND11_MODULE(_halfmesh, m)
 			removes.push_back(static_cast<Mesh::VIndex>(idx));
 		}
 		RequireIndexStableBuild(mesh, "vertex_indices");
-		return ArraysWithCount(mesh, [&removes](Mesh& self) { return self.RemoveVerticesAndFill(std::move(removes)); }); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_indices"), "Remove the given vertices with their incident faces, then close only the holes that removal created (Liepa triangulation, no refinement, so the vertex count always shrinks). Pre-existing holes stay open, as does a removed region reaching an existing boundary. Returns (vertices, faces, filled).");
+		return ArraysWithCount(mesh, [&removes](Mesh& self) { return self.RemoveVerticesAndFill(std::move(removes)); }); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_indices"), "Remove the given vertices with their incident faces, then close only the holes that removal created (Liepa triangulation, no refinement, so the vertex count always shrinks). Pre-existing holes stay open, as does a removed region reaching an existing boundary or a created loop that outlines its own connected component. Returns (vertices, faces, filled).");
 
 	m.def("remove_small_components", [](const VertArray& v, const FaceArray& f, unsigned min_faces) {
 		Mesh mesh = MeshFromArrays(v, f);
@@ -357,6 +357,8 @@ PYBIND11_MODULE(_halfmesh, m)
 		}); }, py::arg("vertices"), py::arg("faces"), py::arg("min_faces"), "Remove connected components with fewer than min_faces faces. Returns (vertices, faces, removed components).");
 
 	m.def("remove_spurious_components", [](const VertArray& v, const FaceArray& f, float factor) {
+		if (!std::isfinite(factor))
+			throw py::value_error("remove_spurious_components factor must be finite");
 		Mesh mesh = MeshFromArrays(v, f);
 		return ArraysWithCount(mesh, [=](Mesh& self) {
 			const Mesh::FIndex removed = self.RemoveSpuriousComponents(factor);
@@ -369,6 +371,8 @@ PYBIND11_MODULE(_halfmesh, m)
 		return ArraysWithCount(mesh, [=](Mesh& self) { return self.RemoveSpikes(max_iterations); }); }, py::arg("vertices"), py::arg("faces"), py::arg("max_iterations") = 100u, "Remove vertices incident to at most one face (isolated vertices and dangling-triangle tips) with their face, repeating while a removal starves a neighbour down to one face, up to max_iterations rounds. Returns (vertices, faces, removed vertices).");
 
 	m.def("remove_long_edge_faces", [](const VertArray& v, const FaceArray& f, float factor) {
+		if (!std::isfinite(factor))
+			throw py::value_error("remove_long_edge_faces factor must be finite");
 		Mesh mesh = MeshFromArrays(v, f);
 		return ArraysWithCount(mesh, [=](Mesh& self) {
 			const Mesh::FIndex removed = self.RemoveLongEdgeFaces(factor);
@@ -377,6 +381,8 @@ PYBIND11_MODULE(_halfmesh, m)
 		}); }, py::arg("vertices"), py::arg("faces"), py::arg("factor"), "Remove faces with an edge longer than percentile95(edge length) * factor, one global threshold over the mesh's own edge-length distribution; factor <= 0 disables. Returns (vertices, faces, removed).");
 
 	m.def("remove_long_edge_faces_local", [](const VertArray& v, const FaceArray& f, float factor, unsigned rings) {
+		if (!std::isfinite(factor))
+			throw py::value_error("remove_long_edge_faces_local factor must be finite");
 		Mesh mesh = MeshFromArrays(v, f);
 		return ArraysWithCount(mesh, [=](Mesh& self) {
 			const Mesh::FIndex removed = self.RemoveLongEdgeFacesLocal(factor, rings);
@@ -401,20 +407,17 @@ PYBIND11_MODULE(_halfmesh, m)
 			throw py::value_error("remesh iterations must be > 0");
 		// The struct defaults the multipliers to 1/1, which clamps the curvature field
 		// flat; SetAdaptive is what supplies the usable 0.25/4 range, so route through it.
+		if (approx_error < 0.f || !std::isfinite(approx_error))
+			throw py::value_error("approx_error must be finite and >= 0 (0 derives it from edge_length)");
 		if (adapt) {
-			if (approx_error < 0.f || !std::isfinite(approx_error))
-				throw py::value_error("approx_error must be finite and >= 0 (0 derives it from edge_length)");
-			if (!(min_adaptive_mult > 0.f) || !(max_adaptive_mult >= min_adaptive_mult))
-				throw py::value_error("need 0 < min_adaptive_mult <= max_adaptive_mult");
-		} else if (approx_error != 0.f) {
-			// silently remeshing uniform is the one outcome a caller who asked for a
-			// tolerance cannot detect from the result
-			throw py::value_error("approx_error has no effect without adapt=True");
+			if (!(min_adaptive_mult > 0.f) || !(max_adaptive_mult >= min_adaptive_mult) || !std::isfinite(min_adaptive_mult) || !std::isfinite(max_adaptive_mult))
+				throw py::value_error("need finite 0 < min_adaptive_mult <= max_adaptive_mult");
 		}
 		Mesh mesh = MeshFromArrays(v, f);
 		Mesh::RemeshParams params;
 		params.SetEdgeLength(edge_length);
 		params.iterations = iterations;
+		params.approxError = approx_error;
 		if (adapt)
 			params.SetAdaptive(approx_error, min_adaptive_mult, max_adaptive_mult);
 		if (!vertexSizing) {
@@ -436,7 +439,7 @@ PYBIND11_MODULE(_halfmesh, m)
 			py::gil_scoped_release release;
 			mesh.RemeshIsotropic(params);
 		}
-		return ArraysFromMesh(mesh); }, py::arg("vertices"), py::arg("faces"), py::arg("edge_length"), py::arg("iterations") = 3, py::arg("vertex_sizing") = py::none(), py::arg("adapt") = false, py::arg("approx_error") = 0.f, py::arg("min_adaptive_mult") = 0.25f, py::arg("max_adaptive_mult") = 4.f, "Isotropic remeshing toward a uniform target edge length (world units).\n\nvertex_sizing: optional [N] float32 per-vertex TARGET edge length (world units, one entry per input vertex) replacing the uniform target, so the split, collapse and smoothing passes grade the mesh where the caller asks. Every entry must be finite and > 0. Unlike simplify's vertex_max_error it is read-only, so the return stays (vertices, faces). Being per vertex is what makes a target stated in image pixels expressible (target_edge_px / footprint_v). edge_length is still required (the passes that never consult the field read it); the field's own mean is the natural value.\n\nadapt: curvature-adaptive sizing -- high-curvature regions get shorter edges, flat ones longer, for the same fidelity at fewer triangles. approx_error is the target geometric deviation (0 derives it from edge_length) and min/max_adaptive_mult clamp the per-vertex target to that multiple of the base length. Combined with vertex_sizing the two fields INTERSECT per vertex (the finer target wins), so a caller can ask for no face coarser than its own field allows and none so coarse it leaves the surface.");
+		return ArraysFromMesh(mesh); }, py::arg("vertices"), py::arg("faces"), py::arg("edge_length"), py::arg("iterations") = 3, py::arg("vertex_sizing") = py::none(), py::arg("adapt") = false, py::arg("approx_error") = 0.f, py::arg("min_adaptive_mult") = 0.25f, py::arg("max_adaptive_mult") = 4.f, "Isotropic remeshing toward a uniform target edge length (world units).\n\nvertex_sizing: optional [N] float32 per-vertex TARGET edge length (world units, one entry per input vertex) replacing the uniform target, so the split, collapse and smoothing passes grade the mesh where the caller asks. Every entry must be finite and > 0. Unlike simplify's vertex_max_error it is read-only, so the return stays (vertices, faces). Being per vertex is what makes a target stated in image pixels expressible (target_edge_px / footprint_v). edge_length is still required (the passes that never consult the field read it); the field's own mean is the natural value.\n\nadapt: curvature-adaptive sizing -- high-curvature regions get shorter edges, flat ones longer, for the same fidelity at fewer triangles. approx_error is the geometric deviation the remesh may introduce (0 derives it from edge_length): with adapt it sets the sizing, and in every mode crease vertices crowded closer than the target merge when that moves the surface by no more than it (a larger value thins a rough scan further, at the cost of relief of that size). min/max_adaptive_mult clamp the per-vertex target to that multiple of the base length. Combined with vertex_sizing the two fields INTERSECT per vertex (the finer target wins), so a caller can ask for no face coarser than its own field allows and none so coarse it leaves the surface.");
 
 	py::class_<Mesh>(m, "Mesh",
 	                 "Triangle mesh facade over halfmesh::Mesh (PLY / glTF / GLB / OBJ I/O).")
@@ -461,7 +464,7 @@ PYBIND11_MODULE(_halfmesh, m)
 			    throw std::runtime_error("Mesh.save: failed to save '" + path + "'"); }, py::arg("path"), py::arg("binary") = true, "Save as .ply / .gltf / .glb / .obj (format from extension; binary applies to PLY only: .glb / .gltf choose the glTF container, OBJ is text).")
 	    .def("join", [](Mesh& self, const Mesh& other) {
 		    py::gil_scoped_release release;
-		    self.Join(other); }, py::arg("other"), "Append a copy of other: its vertices and faces after this mesh's, indices shifted, nothing welded. An attribute (colors, normals, texture) survives only when both meshes carry it; textures are concatenated and other's blob ids shifted.")
+		    self.Join(other); }, py::arg("other"), "Append a copy of other: its vertices and faces after this mesh's, indices shifted, nothing welded. When this mesh is empty, all of other's attributes are preserved; otherwise an attribute (colors, normals, texture) survives only when both meshes carry it; textures are concatenated and other's blob ids shifted.")
 	    .def_property_readonly("n_vertices", [](const Mesh& self) { return self.vertices.size(); })
 	    .def_property_readonly("n_faces", [](Mesh& self) { self.SyncFaces(); return self.faces.size(); })
 	    .def_property_readonly("has_texcoords", &Mesh::HasTextureCoordinates)
@@ -471,7 +474,7 @@ PYBIND11_MODULE(_halfmesh, m)
 	m.def("unwrap", [](const std::string& input_path, const std::string& output_path, unsigned resolution, unsigned padding, bool allow_rotation, float max_cone_error, bool cut_to_disk, float max_uv_distortion, unsigned repair_carve_rings, unsigned fold_rescue_slits, float tiny_chart_side, unsigned debris_chart_faces, bool pack_footprints) {
 		if (resolution == 0u)
 			throw py::value_error("unwrap resolution must be > 0");
-		if (2u * padding >= resolution)
+		if (static_cast<uint64_t>(2) * padding >= resolution)
 			throw py::value_error("unwrap needs 2*padding < resolution, or no chart fits the page");
 		if (!(max_cone_error > 0.f) || !std::isfinite(max_cone_error))
 			throw py::value_error("max_cone_error must be finite and > 0 (default 0.05; larger = fewer, larger charts)");
@@ -621,8 +624,9 @@ PYBIND11_MODULE(_halfmesh, m)
 			const char kind = mask.dtype().kind();
 			if (kind != 'b' && kind != 'i' && kind != 'u')
 				throw py::value_error("every mask must be a boolean or integer array");
-			// copied: the packer never aliases the caller's buffers
-			const py::array_t<uint8_t, py::array::c_style | py::array::forcecast> m(mask);
+			// copied and normalized to {0, 1}: casting wider integers to uint8 truncates
+			// modulo 256 (turning 256 into 0), whereas bool maps any non-zero to 1.
+			const py::array_t<bool, py::array::c_style | py::array::forcecast> m(mask);
 			if (m.ndim() != 2)
 				throw py::value_error("every mask must be a 2-D array (rows, cols)");
 			cv::Mat mat(static_cast<int>(m.shape(0)), static_cast<int>(m.shape(1)), CV_8UC1);
@@ -664,7 +668,7 @@ PYBIND11_MODULE(_halfmesh, m)
 		double pageArea = 0;
 		for (const cv::Size& size : result.pageSizes) {
 			sizes.append(py::make_tuple(size.width, size.height));
-			pageArea += static_cast<double>(size.area());
+			pageArea += static_cast<double>(size.width) * static_cast<double>(size.height);
 		}
 		py::dict out;
 		out["rects"] = std::move(outRects);
@@ -675,7 +679,7 @@ PYBIND11_MODULE(_halfmesh, m)
 		out["n_packed"] = result.numPacked;
 		out["footprint_area"] = result.footprintArea;
 		out["occupancy"] = pageArea > 0. ? static_cast<double>(result.footprintArea) / pageArea : 0.;
-		return out; }, py::arg("masks"), py::arg("max_page_size") = 0, py::arg("size_multiple") = 0, py::arg("block_size") = 4u, py::arg("allow_rotation") = true, "Pack binary masks (2-D uint8 arrays, non-zero = footprint) into texture pages by their footprints, not their bounding rectangles, so irregular shapes nest into each other's empty corners; any gutter must be part of the masks. max_page_size bounds the page side (0: unbounded), each page is cropped to its content and rounded up to size_multiple (0: a power of two). A rotated mask is placed as np.rot90(mask) (counter-clockwise). Returns {rects [N,4] int32 (x, y, w, h), page [N], rotated [N], packed [N], page_sizes [(w, h)], n_packed, footprint_area, occupancy}, each per-mask array in input order.");
+		return out; }, py::arg("masks"), py::arg("max_page_size") = 0, py::arg("size_multiple") = 0, py::arg("block_size") = 4u, py::arg("allow_rotation") = true, "Pack binary masks (2-D boolean or integer arrays, non-zero = footprint) into texture pages by their footprints, not their bounding rectangles, so irregular shapes nest into each other's empty corners; any gutter must be part of the masks. max_page_size bounds the page side (0: unbounded), each page is cropped to its content and rounded up to size_multiple (0: a power of two). A rotated mask is placed as np.rot90(mask) (counter-clockwise). Returns {rects [N,4] int32 (x, y, w, h), page [N], rotated [N], packed [N], page_sizes [(w, h)], n_packed, footprint_area, occupancy}, each per-mask array in input order.");
 
 	m.def("estimate_square_texture_size", [](const py::array& sizes, int multiple, float target_occupancy) {
 		if (multiple < 0)

@@ -2,11 +2,11 @@
   "num_vertices": 272,
   "num_faces": 540,
   "op_count": 0,
-  "surface_area": 12.34065236710012,
-  "bbox_min": [-1, -1, -1],
-  "bbox_max": [1, 1, 1],
-  "hausdorff_to_input": 0.017617832869291306,
-  "edge_len_min": 0.16475655138492584,
-  "edge_len_max": 0.35617509484291077,
-  "edge_len_mean": 0.23986431718976409
+  "surface_area": 12.339775545522571,
+  "bbox_min": [-1, -0.99453359842300415, -1],
+  "bbox_max": [1, 0.99453359842300415, 1],
+  "hausdorff_to_input": 0.016747312620282173,
+  "edge_len_min": 0.16475591063499451,
+  "edge_len_max": 0.32254093885421753,
+  "edge_len_mean": 0.23944229669409034
 }

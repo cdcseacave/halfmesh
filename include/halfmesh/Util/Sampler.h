@@ -109,6 +109,11 @@ SampleImage(const Image& image,
 	using Type = typename Interp::Type;
 	using Acc = typename detail::AccumPixel<typename Image::value_type, Type>::type;
 
+	if (image.rows <= 0 || image.cols <= 0)
+		return detail::AccumZero<Acc>();
+	if (!(pt.x() >= -Type(Interp::halfWidth) && pt.x() <= static_cast<Type>(image.cols + Interp::halfWidth) && pt.y() >= -Type(Interp::halfWidth) && pt.y() <= static_cast<Type>(image.rows + Interp::halfWidth)))
+		return detail::AccumZero<Acc>();
+
 	const Interp interp;
 	const int bx = static_cast<int>(std::floor(pt.x()));
 	const int by = static_cast<int>(std::floor(pt.y()));

@@ -31,13 +31,23 @@ namespace detail {
 template <class T>
 inline void HashCombine(std::size_t& seed, T const& v)
 {
-	std::size_t x = seed + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + std::hash<T>()(v);
-	x ^= x >> 33;
-	x *= static_cast<std::size_t>(0xff51afd7ed558ccdULL);
-	x ^= x >> 33;
-	x *= static_cast<std::size_t>(0xc4ceb9fe1a85ec53ULL);
-	x ^= x >> 33;
-	seed = x;
+	if constexpr (sizeof(std::size_t) >= 8) {
+		std::size_t x = seed + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + std::hash<T>()(v);
+		x ^= x >> 33;
+		x *= static_cast<std::size_t>(0xff51afd7ed558ccdULL);
+		x ^= x >> 33;
+		x *= static_cast<std::size_t>(0xc4ceb9fe1a85ec53ULL);
+		x ^= x >> 33;
+		seed = x;
+	} else {
+		std::size_t x = seed + static_cast<std::size_t>(0x9e3779b9U) + std::hash<T>()(v);
+		x ^= x >> 16;
+		x *= static_cast<std::size_t>(0x85ebca6bU);
+		x ^= x >> 13;
+		x *= static_cast<std::size_t>(0xc2b2ae35U);
+		x ^= x >> 16;
+		seed = x;
+	}
 }
 
 // Recursive tuple hashing

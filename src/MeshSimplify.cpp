@@ -101,6 +101,10 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 	const size_t numTargetFaces(minEdgeLength > 0 || (bounded && decimateRatio == 1.f) ? 1u
 	                            : decimateRatio > 1.f                                  ? static_cast<size_t>(std::llround(decimateRatio))
 	                                                                                   : RoundCast<size_t>(numFaces * decimateRatio));
+	if (numFaces <= numTargetFaces) {
+		SyncFacesOnPublicExit();
+		return;
+	}
 	BS::light_thread_pool pool; // persistent worker pool for the parallel setup phases
 	// Build one quadric per vertex: the sum of the plane quadrics (n, d) of every
 	// incident face, where the plane is n.x + d = 0 with unit normal n. Summing
@@ -118,10 +122,17 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 	std::vector<Quadric> facesQuadric(numFaces);
 	ParallelForPool(pool, numFaces, [&](std::size_t iF) {
 		const Face face = halfMesh.F(static_cast<FIndex>(iF));
-		const Normal normal = ComputeFaceNormal(face).normalized();
-		facesNormal[iF] = normal;
-		const Type d = -normal.dot(vertices[face(0)]);
-		facesQuadric[iF] = Quadric(normal.x(), normal.y(), normal.z(), d);
+		const Normal rawNormal = ComputeFaceNormal(face);
+		const Type lenSq = rawNormal.squaredNorm();
+		if (lenSq > 0) {
+			const Normal normal = rawNormal / std::sqrt(lenSq);
+			facesNormal[iF] = normal;
+			const Type d = -normal.dot(vertices[face(0)]);
+			facesQuadric[iF] = Quadric(normal.x(), normal.y(), normal.z(), d);
+		} else {
+			facesNormal[iF] = Normal::Zero();
+			facesQuadric[iF] = Quadric(0, 0, 0, 0);
+		}
 	});
 	for (FIndex iF = 0; iF < numFaces; ++iF) {
 		const Normal& normal = facesNormal[iF];
@@ -137,7 +148,11 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 			// edge; this pins boundary vertices and preserves the silhouette.
 			// extend border surface with fake surface pulling the edge towards exterior
 			const VIndex iV1 = halfMesh.HeHeadVertex(iHe);
-			const Normal discNormal = (vertices[iV1] - vertices[iV0]).cross(normal).normalized() * discontinuityMultiplier;
+			const Normal rawDisc = (vertices[iV1] - vertices[iV0]).cross(normal);
+			const Type discLenSq = rawDisc.squaredNorm();
+			if (!(discLenSq > 0))
+				continue;
+			const Normal discNormal = (rawDisc / std::sqrt(discLenSq)) * discontinuityMultiplier;
 			const Type discD = -discNormal.dot(vertices[iV1]);
 			const Quadric qDiscontinuity(discNormal.x(), discNormal.y(), discNormal.z(), discD);
 			verticesQuadric[iV0] += qDiscontinuity;
@@ -145,6 +160,7 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 		}
 	}
 	if (aggressiveness > 0) {
+		const Type minEdgeLengthSq = SQUARE(minEdgeLength);
 		// Fast mode: no global priority queue. Precompute a per-face error (the
 		// collapse error of each of the face's three edges) and sweep all faces over
 		// up to 100 passes, raising an acceptance threshold geometrically each pass
@@ -192,6 +208,8 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 					continue;
 				const Face face = halfMesh.F(iF);
 				const VIndex iV0 = face(i), iV1 = face((i + 1) % 3);
+				if (minEdgeLength > 0 && (vertices[iV0] - vertices[iV1]).squaredNorm() > minEdgeLengthSq)
+					continue;
 				const EIndex iE = halfMesh.EEdge(iV0, iV1);
 				if (!halfMesh.EIsCollapseValidTopologically(iE))
 					continue;

@@ -670,6 +670,7 @@ class HalfMesh
 			if ((currentElem.idx += 2) >= currentElem.mesh.heNexts.size())
 				currentElem = 0;
 		}
+		bool IsValid() const { return currentElem.idx < currentElem.mesh.heNexts.size(); }
 		ReturnType Value() const { return currentElem.mesh.HeEdge(currentElem); }
 	};
 	struct EdgeAdjacentHalfedgeIterator : HalfedgeIterator

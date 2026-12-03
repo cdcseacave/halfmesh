@@ -22,6 +22,7 @@
 // huge reductions), while a positive value (e.g. 7) is the fast threshold sweep.
 #include <halfmesh/Mesh.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -52,12 +53,12 @@ int main(int argc, char* argv[])
 		return EXIT_FAILURE;
 	}
 
-	if (!(target > 0.0)) {
-		std::cerr << "Error: target must be > 0 (ratio in (0,1], or absolute face count > 1)\n";
+	if (!(target > 0.0) || !std::isfinite(static_cast<float>(target))) {
+		std::cerr << "Error: target must be finite and > 0 (ratio in (0,1], or absolute face count > 1)\n";
 		return EXIT_FAILURE;
 	}
-	if (!(aggressiveness >= 0.f)) {
-		std::cerr << "Error: aggressiveness must be >= 0\n";
+	if (!(aggressiveness >= 0.f) || !std::isfinite(aggressiveness)) {
+		std::cerr << "Error: aggressiveness must be finite and >= 0\n";
 		return EXIT_FAILURE;
 	}
 
@@ -87,9 +88,10 @@ int main(int argc, char* argv[])
 
 	const auto facesAfter = static_cast<unsigned>(mesh.faces.size());
 	const auto vertsAfter = static_cast<unsigned>(mesh.vertices.size());
+	const float pct = facesBefore > 0 ? (100.f * facesAfter / facesBefore) : 0.f;
 	std::cout << "Decimated: " << vertsAfter << " vertices, "
 	          << facesAfter << " faces"
-	          << " (kept " << (100.f * facesAfter / facesBefore) << "% of faces)\n";
+	          << " (kept " << pct << "% of faces)\n";
 
 	if (!mesh.Save(outPath)) {
 		std::cerr << "Error: failed to save '" << outPath << "'\n";

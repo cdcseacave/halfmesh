@@ -43,6 +43,7 @@
 #include <halfmesh/Types.h>
 
 #include "MeshRemeshShared.h"
+#include "ParallelFor.h"
 
 #include <BS_thread_pool.hpp>
 
@@ -50,12 +51,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <numbers>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -94,11 +98,15 @@ class HoleFilling
 	// oppNorms: outward normal of the existing face opposite boundary edge
 	//            (loop[i] -> loop[i+1]); used as the dihedral neighbour for the
 	//            corresponding boundary edge (PMP opposite_normal()).
+	// aliases:   (loop index, parent vertex) pairs naming further coincident
+	//            copies of a loop vertex that are welded into it after the fill
+	//            (a lobe of a pinched loop); their edges count as its own.
 	HoleFilling(const Mesh& mesh,
 	            const std::vector<VIndex>& loop,
-	            const std::vector<Point>& oppNorms) :
+	            const std::vector<Point>& oppNorms,
+	            const std::vector<std::pair<int, VIndex>>& aliases = {}) :
 	    nb(static_cast<int>(loop.size())), hm(&mesh.halfMesh), pverts(&mesh.vertices),
-	    oppNorms(oppNorms)
+	    oppNorms(oppNorms), aliases(aliases)
 	{
 		points.reserve(loop.size());
 		parentVidx.reserve(loop.size());
@@ -202,14 +210,13 @@ class HoleFilling
 		const int n = nb;
 		interiorEdge.assign(n, std::vector<char>(n, 0));
 		std::unordered_map<VIndex, int> local;
-		local.reserve(static_cast<std::size_t>(n) * 2);
+		local.reserve(static_cast<std::size_t>(n) * 2 + aliases.size());
 		for (int i = 0; i < n; ++i)
 			if (parentVidx[i] != math::NO_ID)
 				local.emplace(parentVidx[i], i);
-		for (int i = 0; i < n; ++i) {
-			const VIndex a = parentVidx[i];
-			if (a == math::NO_ID)
-				continue;
+		for (const auto& [i, copy] : aliases)
+			local.emplace(copy, i);
+		const auto MarkInteriorEdges = [&](int i, VIndex a) {
 			for (const HalfMesh::HIndex he : hm->VOutgoingHalfedges(a)) {
 				const auto it = local.find(hm->HeHeadVertex(he));
 				if (it == local.end() || it->second == i)
@@ -217,7 +224,12 @@ class HoleFilling
 				if (!hm->EIsBoundary(hm->HeEdge(he)))
 					interiorEdge[i][it->second] = 1; // interior edge -> forbidden
 			}
-		}
+		};
+		for (int i = 0; i < n; ++i)
+			if (parentVidx[i] != math::NO_ID)
+				MarkInteriorEdges(i, parentVidx[i]);
+		for (const auto& [i, copy] : aliases)
+			MarkInteriorEdges(i, copy);
 		// A loop vertex becomes a full interior vertex once THIS hole is filled iff
 		// its only boundary wedge is this hole (exactly one outgoing boundary
 		// half-edge). Such vertices are scored against interior target valence 6;
@@ -446,6 +458,25 @@ class HoleFilling
 	}
 
 	double EdgeLen(int a, int b) const { return (points[a] - points[b]).norm(); }
+
+	// Edges added by the flips of the current sweep. A sweep tests each new edge
+	// against its start-of-sweep table, which cannot see them, and two
+	// triangle-disjoint flips can share both opposite corners: both would add the
+	// same edge, leaving it on four triangles, and the patch is then rejected.
+	using EdgeSet = std::unordered_set<std::uint64_t>;
+	static std::uint64_t EdgeId(int x, int y)
+	{
+		const EdgeKey k(x, y);
+		return (static_cast<std::uint64_t>(k.a) << 32) | static_cast<std::uint32_t>(k.b);
+	}
+
+	// May a flip add edge c-d? Not if c and d are already joined: in the patch
+	// (the sweep's table, or an edge an earlier flip of the sweep added) or
+	// through the parent mesh's interior.
+	bool FlipEdgeFree(const std::vector<EdgeEntry>& tbl, const EdgeSet& added, int c, int d) const
+	{
+		return !EdgeExists(tbl, c, d) && !added.contains(EdgeId(c, d)) && !(c < nb && d < nb && IsInteriorEdge(c, d));
+	}
 
 	// -----------------------------------------------------------------------
 	// Refine — isotropic remeshing of the patch (PMP refine()).
@@ -773,6 +804,11 @@ class HoleFilling
 				++j;
 			}
 		}
+		if (keep < nb) {
+			for (const int w : nr)
+				if (w < nb && w != keep && IsInteriorEdge(keep, w))
+					return false;
+		}
 		// Fold-over / degeneracy: only triangles incident to `remove` can change.
 		// Iterating v2t[remove] (ascending triangle index) visits exactly the same
 		// triangles in the same order as the old full-tris scan filtered by
@@ -819,9 +855,13 @@ class HoleFilling
 		std::vector<int> bseed(nb);
 		for (int i = 0; i < nb; ++i)
 			bseed[i] = static_cast<int>(hm->VDegree(parentVidx[i])) - 2;
+		for (const auto& [i, copy] : aliases)
+			bseed[i] += static_cast<int>(hm->VDegree(copy));
 		std::vector<EdgeEntry> tbl;
+		EdgeSet added;
 		for (int pass = 0; pass < 10; ++pass) {
 			BuildEdgeTable(tbl);
+			added.clear();
 			std::vector<int> valence(points.size(), 0);
 			for (int i = 0; i < nb; ++i)
 				valence[i] = bseed[i];
@@ -847,13 +887,14 @@ class HoleFilling
 				const int d = OppositeCorner(t1, a, b);
 				if (c < 0 || d < 0 || c == d)
 					continue;
-				if (EdgeExists(tbl, c, d))
-					continue; // new edge already present
+				if (!FlipEdgeFree(tbl, added, c, d))
+					continue;
 				if (!FlipImprovesValence(a, b, c, d, valence))
 					continue;
 				if (!FlipGeometryOk(t0, t1, a, b, c, d))
 					continue;
 				DoFlip(t0, t1, a, b, c, d);
+				added.insert(EdgeId(c, d));
 				triDirty[t0] = triDirty[t1] = 1;
 				--valence[a];
 				--valence[b];
@@ -964,6 +1005,7 @@ class HoleFilling
 		const double aa = std::cos(170.0 * std::numbers::pi / 180.0);
 		std::vector<EdgeEntry> tbl;
 		BuildEdgeTable(tbl);
+		EdgeSet added;
 		std::vector<char> triDirty(tris.size(), 0);
 		for (const auto& e : tbl) {
 			if (e.count != 2)
@@ -984,11 +1026,12 @@ class HoleFilling
 			const double a1 = (points[a] - points[vd]).normalized().dot((points[b] - points[vd]).normalized());
 			const double amin = std::min(a0, a1);
 			if (amin < aa) {
-				if (EdgeExists(tbl, vb, vd))
+				if (!FlipEdgeFree(tbl, added, vb, vd))
 					continue;
 				if (!FlipGeometryOk(t0, t1, a, b, vb, vd))
 					continue;
 				DoFlip(t0, t1, a, b, vb, vd);
+				added.insert(EdgeId(vb, vd));
 				triDirty[t0] = triDirty[t1] = 1;
 			}
 		}
@@ -1037,6 +1080,8 @@ class HoleFilling
 		for (int i = 0; i < nb; ++i)
 			if (parentVidx[i] != math::NO_ID)
 				pmap.emplace(parentVidx[i], i);
+		for (const auto& [i, copy] : aliases)
+			pmap.emplace(copy, i);
 		const auto ringLocal = [&](VIndex pv) -> int {
 			const auto it = pmap.find(pv);
 			if (it != pmap.end())
@@ -1054,6 +1099,9 @@ class HoleFilling
 		std::set<FIndex> ringFaces;
 		for (int i = 0; i < nb; ++i)
 			for (const FIndex f : hm->VAdjacentFaces(parentVidx[i]))
+				ringFaces.insert(f);
+		for (const auto& [i, copy] : aliases)
+			for (const FIndex f : hm->VAdjacentFaces(copy))
 				ringFaces.insert(f);
 		for (const FIndex f : ringFaces) {
 			const HalfMesh::Face face = hm->F(f);
@@ -1093,6 +1141,7 @@ class HoleFilling
 	std::vector<bool> vlocked;
 	std::vector<VIndex> parentVidx;
 	std::vector<Point> oppNorms;
+	std::vector<std::pair<int, VIndex>> aliases;
 	std::vector<Eigen::Matrix<int, 3, 1>> tris;
 
 	// interior-edge (forbidden-diagonal) table, precomputed in the constructor
@@ -1161,6 +1210,211 @@ static void EnumerateBoundaryLoops(const HalfMesh& hm,
 	}
 }
 
+// A loop passing twice through one point -- the native removal splits a vertex the
+// removed faces pinch into coincident copies, and the holes meeting there merge
+// into one loop through them -- has no fold-free single-disk fill: spanning it
+// bridges the copies with a triangle laid back to back on its mirror image. It is
+// cut at each such point into lobes, every lobe filled through one copy of the
+// point; zero-area needle triangles join consecutive copies, so the patch still
+// spans the whole loop as one disk, and collapsing each zero-length copy-to-copy
+// edge then drops the needles and welds the point back into a single vertex.
+// The fold is a property of the positions, so copies are matched by position:
+// vertices the input left unwelded at such a point need the same weld to close.
+struct PinchedLoop
+{
+	struct Lobe
+	{
+		std::vector<Mesh::VIndex> verts;
+		std::vector<HoleFilling::Point> oppNorms;
+		std::vector<std::pair<int, Mesh::VIndex>> aliases; // the other copies of a lobe vertex
+	};
+	std::vector<Lobe> lobes;
+	std::vector<Mesh::Face> needles;
+	std::vector<std::vector<Mesh::VIndex>> welds; // copies of one point, each joined to the next by a needle edge
+};
+
+class PinchSplitter
+{
+	public:
+	explicit PinchSplitter(const Mesh& mesh) :
+	    mesh(mesh) {}
+
+	// False for a loop through distinct points, and for one whose repeats no lobe
+	// can span or whose copies could not be welded (they already share a neighbour).
+	bool Split(const BoundaryLoop& loop, PinchedLoop& out)
+	{
+		const std::size_t n = loop.verts.size();
+		where.clear();
+		bool repeats = false;
+		for (std::size_t k = 0; k < n && !repeats; ++k)
+			repeats = !where.emplace(Position(loop.verts[k]), 0).second;
+		if (!repeats)
+			return false;
+
+		// Walk the loop keeping a stack of distinct points; meeting a point again
+		// closes the lobe from its first visit, which is then entered through the
+		// new copy. A lobe needs three points: a shorter one is a slit or a
+		// zero-length edge, and the copy stays a point of its own.
+		out = PinchedLoop();
+		where.clear();
+		points.clear();
+		stack.clear();
+		lobePoints.clear();
+		for (std::size_t k = 0; k < n; ++k) {
+			const Mesh::VIndex v = loop.verts[k];
+			const auto it = where.find(Position(v));
+			if (it != where.end() && stack.size() - it->second >= 3) {
+				const std::size_t s = it->second;
+				EmitLobe(s, v, out);
+				for (std::size_t i = s + 1; i < stack.size(); ++i) {
+					const auto popped = where.find(Position(points[stack[i]].copies.back()));
+					if (popped != where.end() && popped->second == i)
+						where.erase(popped);
+				}
+				stack.resize(s + 1);
+				points[stack[s]].copies.emplace_back(v);
+				points[stack[s]].oppNorm = loop.oppNorms[k];
+			} else {
+				where.emplace(Position(v), stack.size());
+				stack.emplace_back(points.size());
+				points.push_back({{v}, loop.oppNorms[k]});
+			}
+		}
+		if (stack.size() < 3)
+			return false;
+		EmitLobe(0, math::NO_ID, out);
+
+		// a collapse is valid only if the copies' one-rings are disjoint (the link
+		// condition), which split copies always satisfy
+		for (const std::vector<Mesh::VIndex>& copies : out.welds) {
+			ring.clear();
+			for (const Mesh::VIndex copy : copies) {
+				ring.emplace_back(copy);
+				for (const Mesh::VIndex neighbour : mesh.halfMesh.VAdjacentVertices(copy))
+					ring.emplace_back(neighbour);
+			}
+			std::sort(ring.begin(), ring.end());
+			if (std::adjacent_find(ring.begin(), ring.end()) != ring.end())
+				return false;
+		}
+		// every lobe vertex learns all copies of its point, the later ones included
+		for (std::size_t l = 0; l < out.lobes.size(); ++l) {
+			PinchedLoop::Lobe& lobe = out.lobes[l];
+			for (std::size_t i = 0; i < lobe.verts.size(); ++i)
+				for (const Mesh::VIndex copy : points[lobePoints[l][i]].copies)
+					if (copy != lobe.verts[i])
+						lobe.aliases.emplace_back(static_cast<int>(i), copy);
+		}
+		return true;
+	}
+
+	private:
+	struct Point
+	{
+		std::vector<Mesh::VIndex> copies; // in loop order
+		HoleFilling::Point oppNorm; // across the edge leaving the last copy
+	};
+	struct PositionHash
+	{
+		std::size_t operator()(const Mesh::Vertex& p) const
+		{
+			std::size_t h = 0;
+			for (int k = 0; k < 3; ++k) {
+				const float c = p[k] + 0.f; // -0 hashes as +0, which it equals
+				uint32_t bits;
+				std::memcpy(&bits, &c, sizeof(bits));
+				h = h * 0x9E3779B97F4A7C15ull + bits;
+			}
+			return h;
+		}
+	};
+	const Mesh::Vertex& Position(Mesh::VIndex v) const { return mesh.vertices[v]; }
+
+	// Emit the lobe stack[s..top], entered through copy `in` of its first point
+	// (NO_ID: the last lobe, closed by the loop itself). Each point is filled
+	// through its last copy; needles fanned from the preceding point join the copy
+	// the lobe enters by to that one.
+	void EmitLobe(std::size_t s, Mesh::VIndex in, PinchedLoop& out)
+	{
+		PinchedLoop::Lobe lobe;
+		std::vector<std::size_t>& ids = lobePoints.emplace_back();
+		for (std::size_t i = s; i < stack.size(); ++i) {
+			const Point& point = points[stack[i]];
+			const Mesh::VIndex previous = points[stack[i == s ? stack.size() - 1 : i - 1]].copies.back();
+			if (i == s && in != math::NO_ID) {
+				out.needles.emplace_back(previous, in, point.copies.back());
+			} else if (point.copies.size() > 1) {
+				for (std::size_t c = 0; c + 1 < point.copies.size(); ++c)
+					out.needles.emplace_back(previous, point.copies[c], point.copies[c + 1]);
+				out.welds.emplace_back(point.copies);
+			}
+			lobe.verts.emplace_back(point.copies.back());
+			lobe.oppNorms.emplace_back(point.oppNorm);
+			ids.emplace_back(stack[i]);
+		}
+		out.lobes.emplace_back(std::move(lobe));
+	}
+
+	const Mesh& mesh;
+	std::unordered_map<Mesh::Vertex, std::size_t, PositionHash> where; // point -> stack slot
+	std::vector<Point> points;
+	std::vector<std::size_t> stack; // into points
+	std::vector<std::vector<std::size_t>> lobePoints; // per emitted lobe, its points
+	std::vector<Mesh::VIndex> ring;
+};
+
+// Welding frees vertex slots while loops are still being attached; the last vertex
+// moves into each, so a loop attached later finds its vertices through here.
+class VertexSlots
+{
+	public:
+	Mesh::VIndex operator()(Mesh::VIndex v) const
+	{
+		const auto it = slotOf.find(v);
+		return it == slotOf.end() ? v : it->second;
+	}
+	// the vertex in slot `last` moves to the freed slot (none if they coincide)
+	void Move(Mesh::VIndex last, Mesh::VIndex freed)
+	{
+		const auto it = originalIn.find(last);
+		const Mesh::VIndex original = it == originalIn.end() ? last : it->second;
+		originalIn[last] = math::NO_ID; // a vertex appended there later is new
+		if (freed == last)
+			return;
+		originalIn[freed] = original;
+		if (original != math::NO_ID)
+			slotOf[original] = freed;
+	}
+
+	private:
+	std::unordered_map<Mesh::VIndex, Mesh::VIndex> slotOf; // loop vertex -> its slot now
+	std::unordered_map<Mesh::VIndex, Mesh::VIndex> originalIn; // moved-into slot -> loop vertex
+};
+
+// Collapse the needle edges joining the copies of one point, leaving one vertex.
+static void WeldCopies(Mesh& mesh, const std::vector<Mesh::VIndex>& copies, VertexSlots& slots)
+{
+	Mesh::VIndex kept = copies.front();
+	for (std::size_t c = 1; c < copies.size(); ++c) {
+		const Mesh::VIndex a = slots(kept);
+		const Mesh::EIndex edge = mesh.halfMesh.EEdge(a, slots(copies[c]));
+		// the link condition holds: the copies' parent one-rings are disjoint
+		// (PinchSplitter), and an edge between two welded points that already
+		// exists through other copies is forbidden to the lobe fill by its aliases
+		ASSERT(edge != math::NO_ID && mesh.halfMesh.EIsCollapseValidTopologically(edge));
+		HalfMesh::RemovedData removed;
+		mesh.halfMesh.ERemove(edge, removed);
+		const Mesh::VIndex freed = removed.verts[0];
+		if (freed == a)
+			kept = copies[c];
+		const Mesh::VIndex last = static_cast<Mesh::VIndex>(mesh.vertices.size() - 1);
+		mesh.vertices[freed] = mesh.vertices.back();
+		mesh.vertices.pop_back();
+		mesh.VertexAttributesSwapPop(freed, {});
+		slots.Move(last, freed);
+	}
+}
+
 static unsigned FillBoundaryLoops(Mesh& mesh,
                                   const std::vector<BoundaryLoop>& loops, const std::vector<unsigned>& candidates,
                                   std::vector<std::vector<Mesh::FIndex>>* holesFaces,
@@ -1182,74 +1436,82 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 
 	// Fill holes in parallel and harvest sequentially (phased launch-then-harvest).
 	// Each HoleFilling only reads immutable parent state, and fixed harvest order
-	// keeps appended vertices/faces deterministic.
+	// keeps appended vertices/faces deterministic. A pinched loop is filled as
+	// several lobes, [firstLobe[c], firstLobe[c + 1]) of candidate c.
 	std::vector<HoleFilling> hfs;
 	hfs.reserve(candidates.size());
-	for (unsigned candidate : candidates) {
-		const BoundaryLoop& loop = loops[candidate];
-		hfs.emplace_back(mesh, loop.verts, loop.oppNorms);
+	std::vector<std::size_t> firstLobe;
+	firstLobe.reserve(candidates.size() + 1);
+	std::vector<PinchedLoop> pinched;
+	std::vector<int> pinchedOf(candidates.size(), -1);
+	PinchSplitter splitter(mesh);
+	PinchedLoop split;
+	for (std::size_t c = 0; c < candidates.size(); ++c) {
+		const BoundaryLoop& loop = loops[candidates[c]];
+		firstLobe.emplace_back(hfs.size());
+		if (!splitter.Split(loop, split)) {
+			hfs.emplace_back(mesh, loop.verts, loop.oppNorms);
+			continue;
+		}
+		for (const PinchedLoop::Lobe& lobe : split.lobes)
+			hfs.emplace_back(mesh, lobe.verts, lobe.oppNorms, lobe.aliases);
+		pinchedOf[c] = static_cast<int>(pinched.size());
+		pinched.emplace_back(std::move(split));
 	}
+	firstLobe.emplace_back(hfs.size());
 	std::vector<char> ok(hfs.size(), 0);
 	BS::light_thread_pool pool;
-	pool.detach_blocks(std::size_t(0), hfs.size(), [&](std::size_t b, std::size_t e) {
-		for (std::size_t j = b; j < e; ++j)
-			ok[j] = hfs[j].Fill(refine, refine);
+	detail::ParallelForPool(pool, hfs.size(), [&](std::size_t j) {
+		ok[j] = hfs[j].Fill(refine, refine);
 	});
-	pool.wait();
 
 	unsigned closed = 0;
-	for (std::size_t j = 0; j < hfs.size(); ++j) {
-		if (!ok[j])
+	VertexSlots slots;
+	std::vector<Mesh::Face> patchFaces;
+	for (std::size_t c = 0; c < candidates.size(); ++c) {
+		if (!std::all_of(ok.begin() + firstLobe[c], ok.begin() + firstLobe[c + 1], [](char filled) { return filled != 0; }))
 			continue;
-		HoleFilling& hf = hfs[j];
-
-		const int nb = hf.NumBoundary();
-
-		// Interior points are new geometry with no source vertex, so give them the
-		// mean colour of the loop they patch -- vertexColors is a per-vertex array
-		// and must stay parallel to `vertices` (see Mesh::vertexColors).
-		Mesh::Pixel interiorColor(0, 0, 0);
-		if (!mesh.vertexColors.empty() && nb > 0) {
-			Eigen::Vector3i sum = Eigen::Vector3i::Zero();
-			for (int k = 0; k < nb; ++k)
-				sum += mesh.vertexColors[hf.ParentVertex(k)].cast<int>();
-			interiorColor = (sum / nb).cast<uint8_t>();
-		}
-
 		const std::size_t vertexStart = mesh.vertices.size();
-		std::vector<Mesh::VIndex> interiorParent(hf.NumInterior());
-		for (int k = 0; k < hf.NumInterior(); ++k) {
-			interiorParent[k] = static_cast<Mesh::VIndex>(mesh.vertices.size());
-			mesh.vertices.emplace_back(hf.InteriorPoint(k));
-			mesh.halfMesh.vHalfedges.emplace_back(math::NO_ID);
-			if (!mesh.vertexColors.empty())
-				mesh.vertexColors.emplace_back(interiorColor);
-		}
+		patchFaces.clear();
+		for (std::size_t j = firstLobe[c]; j < firstLobe[c + 1]; ++j) {
+			const HoleFilling& hf = hfs[j];
+			const int nb = hf.NumBoundary();
 
-		auto LocalToParent = [&](int local) -> Mesh::VIndex {
-			return (local < nb) ? hf.ParentVertex(local) : interiorParent[local - nb];
-		};
+			// Interior points are new geometry with no source vertex, so give them the
+			// mean colour of the loop they patch -- vertexColors is a per-vertex array
+			// and must stay parallel to `vertices` (see Mesh::vertexColors).
+			Mesh::Pixel interiorColor(0, 0, 0);
+			if (!mesh.vertexColors.empty() && nb > 0) {
+				Eigen::Vector3i sum = Eigen::Vector3i::Zero();
+				for (int k = 0; k < nb; ++k)
+					sum += mesh.vertexColors[slots(hf.ParentVertex(k))].cast<int>();
+				interiorColor = (sum / nb).cast<uint8_t>();
+			}
 
-		std::vector<Mesh::Face> patchFaces;
-		patchFaces.reserve(hf.Triangles().size());
-		for (const auto& t : hf.Triangles()) {
-			const Mesh::VIndex a = LocalToParent(t[0]);
-			const Mesh::VIndex b = LocalToParent(t[1]);
-			const Mesh::VIndex c = LocalToParent(t[2]);
-			if (a == b || b == c || c == a)
-				continue;
-			patchFaces.emplace_back(a, b, c);
-		}
+			const Mesh::VIndex interiorStart = static_cast<Mesh::VIndex>(mesh.vertices.size());
+			for (int k = 0; k < hf.NumInterior(); ++k) {
+				mesh.vertices.emplace_back(hf.InteriorPoint(k));
+				mesh.halfMesh.vHalfedges.emplace_back(math::NO_ID);
+				if (!mesh.vertexColors.empty())
+					mesh.vertexColors.emplace_back(interiorColor);
+			}
 
-		if (patchFaces.empty()) {
-			mesh.vertices.resize(vertexStart);
-			mesh.halfMesh.vHalfedges.resize(vertexStart);
-			if (!mesh.vertexColors.empty())
-				mesh.vertexColors.resize(vertexStart);
-			continue;
+			auto LocalToParent = [&](int local) -> Mesh::VIndex {
+				return (local < nb) ? slots(hf.ParentVertex(local)) : interiorStart + static_cast<Mesh::VIndex>(local - nb);
+			};
+			for (const auto& t : hf.Triangles()) {
+				const Mesh::Face face(LocalToParent(t[0]), LocalToParent(t[1]), LocalToParent(t[2]));
+				if (face[0] != face[1] && face[1] != face[2] && face[2] != face[0])
+					patchFaces.emplace_back(face);
+			}
 		}
+		const PinchedLoop* plan = pinchedOf[c] < 0 ? nullptr : &pinched[pinchedOf[c]];
+		if (plan != nullptr)
+			for (const Mesh::Face& needle : plan->needles)
+				patchFaces.emplace_back(slots(needle[0]), slots(needle[1]), slots(needle[2]));
+
 		const Mesh::FIndex faceStart = mesh.halfMesh.FSize();
-		if (!mesh.halfMesh.FAddDisk(patchFaces)) {
+		if (patchFaces.empty() || !mesh.halfMesh.FAddDisk(patchFaces)) {
 			mesh.vertices.resize(vertexStart);
 			mesh.halfMesh.vHalfedges.resize(vertexStart);
 			if (!mesh.vertexColors.empty())
@@ -1263,9 +1525,14 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 			return true;
 		}());
 		ASSERT(mesh.halfMesh.FSize() == faceStart + patchFaces.size());
+		// each collapse drops two of this patch's needles and refills their slots
+		// from the face tail, which is this patch too: it stays one append range
+		if (plan != nullptr)
+			for (const std::vector<Mesh::VIndex>& copies : plan->welds)
+				WeldCopies(mesh, copies, slots);
 
 		if (holesFaces != nullptr) {
-			std::vector<Mesh::FIndex> newFaces(patchFaces.size());
+			std::vector<Mesh::FIndex> newFaces(mesh.halfMesh.FSize() - faceStart);
 			std::iota(newFaces.begin(), newFaces.end(), faceStart);
 			holesFaces->emplace_back(std::move(newFaces));
 		}
@@ -1288,56 +1555,21 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 // side tall).
 constexpr double OUTLINE_AREA_SHARE = 0.75;
 
-// Per loop of 3..maxHoleEdges vertices: does it outline its component (see
-// OUTLINE_AREA_SHARE)? Other loops are never filled and come back false.
-static std::vector<char> OutlineLoops(const HalfMesh& hm,
-                                      const std::vector<Mesh::Vertex>& vertices,
-                                      const std::vector<BoundaryLoop>& loops,
-                                      unsigned maxHoleEdges)
+// Does a loop outline its component (see OUTLINE_AREA_SHARE)? The component's
+// area is accumulated from the loop's face only until it rules the loop out, so a
+// small hole in a large surface costs the few faces around it rather than the
+// component; a flood that exhausts its component caches the area for its other
+// loops. The partial sums grow monotonically, so stopping early gives the verdict
+// the full sum would.
+class OutlineRule
 {
-	std::vector<char> outline(loops.size(), 0);
-	const auto fillable = [maxHoleEdges](const BoundaryLoop& loop) {
-		return loop.verts.size() >= 3 && loop.verts.size() <= maxHoleEdges && loop.oppFace != math::NO_ID;
-	};
-	if (std::none_of(loops.begin(), loops.end(), fillable))
-		return outline;
-	// the area of the component of a loop's face, flood-filled the first time it is
-	// asked for: a component holding no candidate loop is never visited
-	std::vector<Mesh::FIndex> component(hm.FSize(), math::NO_ID);
-	std::vector<double> componentArea;
-	std::vector<Mesh::FIndex> stack;
-	const auto areaOf = [&](Mesh::FIndex seed) {
-		if (component[seed] != math::NO_ID)
-			return componentArea[component[seed]];
-		const Mesh::FIndex id = static_cast<Mesh::FIndex>(componentArea.size());
-		double area = 0.0;
-		component[seed] = id;
-		stack.push_back(seed);
-		while (!stack.empty()) {
-			const Mesh::FIndex f = stack.back();
-			stack.pop_back();
-			const HalfMesh::Face face = hm.F(f);
-			const Eigen::Vector3d a = vertices[face[0]].cast<double>();
-			const Eigen::Vector3d b = vertices[face[1]].cast<double>();
-			const Eigen::Vector3d c = vertices[face[2]].cast<double>();
-			area += 0.5 * (b - a).cross(c - a).norm();
-			const HalfMesh::HIndex start = hm.FHalfedge(f);
-			HalfMesh::HIndex he = start;
-			do {
-				const Mesh::FIndex g = hm.HeFace(hm.HeTwin(he));
-				if (g != math::NO_ID && component[g] == math::NO_ID) {
-					component[g] = id;
-					stack.push_back(g);
-				}
-			} while ((he = hm.HeNext(he)) != start);
-		}
-		componentArea.push_back(area);
-		return area;
-	};
-	for (std::size_t idxLoop = 0; idxLoop < loops.size(); ++idxLoop) {
-		const BoundaryLoop& loop = loops[idxLoop];
-		if (!fillable(loop))
-			continue;
+	public:
+	OutlineRule(const HalfMesh& hm, const std::vector<Mesh::Vertex>& vertices) :
+	    hm(hm), vertices(vertices) {}
+	bool Outlines(const BoundaryLoop& loop)
+	{
+		if (loop.oppFace == math::NO_ID)
+			return false;
 		// measured about the loop centroid so far-from-origin loops keep precision
 		Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
 		for (const Mesh::VIndex vertex : loop.verts)
@@ -1349,11 +1581,55 @@ static std::vector<char> OutlineLoops(const HalfMesh& hm,
 			const Eigen::Vector3d q = vertices[loop.verts[(k + 1) % loop.verts.size()]].cast<double>() - centroid;
 			vectorArea += 0.5 * p.cross(q);
 		}
-		const double area = areaOf(loop.oppFace);
-		outline[idxLoop] = area > 0 && vectorArea.norm() >= OUTLINE_AREA_SHARE * area;
+		const double loopArea = vectorArea.norm();
+		const double area = ComponentAreaUpTo(loop.oppFace, loopArea);
+		return area > 0 && loopArea >= OUTLINE_AREA_SHARE * area;
 	}
-	return outline;
-}
+
+	private:
+	// the area of the seed's component, or any partial sum already too large for
+	// a loop of `loopArea` to outline
+	double ComponentAreaUpTo(Mesh::FIndex seed, double loopArea)
+	{
+		if (stamp.empty())
+			stamp.assign(hm.FSize(), 0);
+		if (componentArea[stamp[seed]] >= 0)
+			return componentArea[stamp[seed]];
+		const unsigned id = static_cast<unsigned>(componentArea.size());
+		componentArea.push_back(-1);
+		double area = 0.0;
+		stamp[seed] = id;
+		stack.assign(1, seed);
+		while (!stack.empty()) {
+			if (OUTLINE_AREA_SHARE * area > loopArea)
+				return area; // not cached: the flood stopped short of the component
+			const Mesh::FIndex f = stack.back();
+			stack.pop_back();
+			const HalfMesh::Face face = hm.F(f);
+			const Eigen::Vector3d a = vertices[face[0]].cast<double>();
+			const Eigen::Vector3d b = vertices[face[1]].cast<double>();
+			const Eigen::Vector3d c = vertices[face[2]].cast<double>();
+			area += 0.5 * (b - a).cross(c - a).norm();
+			const HalfMesh::HIndex start = hm.FHalfedge(f);
+			HalfMesh::HIndex he = start;
+			do {
+				const Mesh::FIndex g = hm.HeFace(hm.HeTwin(he));
+				if (g != math::NO_ID && stamp[g] != id) {
+					stamp[g] = id;
+					stack.push_back(g);
+				}
+			} while ((he = hm.HeNext(he)) != start);
+		}
+		componentArea[id] = area;
+		return area;
+	}
+
+	const HalfMesh& hm;
+	const std::vector<Mesh::Vertex>& vertices;
+	std::vector<unsigned> stamp; // per face: the last flood that reached it
+	std::vector<double> componentArea{-1}; // per flood: its component's area, -1 if cut short
+	std::vector<Mesh::FIndex> stack;
+};
 
 // A boundary loop that visits a vertex twice pinches the surface there and has no
 // triangulation, so every filler has to reject it. Tested with one reusable stamp
@@ -1420,15 +1696,15 @@ unsigned Mesh::CloseHoles(unsigned maxHoleEdges,
 	// and must not repeat a vertex. Components are labelled after the build has
 	// split non-manifold vertices, so a triangle pinched to another rim by one
 	// vertex is an isolated component.
-	const std::vector<char> outline = OutlineLoops(halfMesh, vertices, loops, maxHoleEdges);
 	std::vector<unsigned> candidates;
 	candidates.reserve(loops.size());
 	LoopSimplicity simplicity(vertices.size());
+	OutlineRule outline(halfMesh, vertices);
 	for (unsigned idxLoop = 0; idxLoop < loops.size(); ++idxLoop) {
 		const BoundaryLoop& loop = loops[idxLoop];
-		if (loop.verts.size() < 3 || loop.verts.size() > maxHoleEdges || outline[idxLoop])
+		if (loop.verts.size() < 3 || loop.verts.size() > maxHoleEdges)
 			continue;
-		if (simplicity.IsSimple(loop.verts))
+		if (simplicity.IsSimple(loop.verts) && !outline.Outlines(loop))
 			candidates.push_back(idxLoop);
 	}
 	const unsigned closed = FillBoundaryLoops(*this, loops, candidates, holesFaces);
@@ -1589,6 +1865,7 @@ unsigned Mesh::RemoveVerticesAndFill(std::vector<VIndex> vertexRemoves)
 	EnumerateBoundaryLoops(halfMesh, vertices, loops);
 	std::vector<unsigned> candidates;
 	LoopSimplicity simplicity(halfMesh.VSize());
+	OutlineRule outline(halfMesh, vertices);
 	for (unsigned idxLoop = 0; idxLoop < loops.size(); ++idxLoop) {
 		const BoundaryLoop& loop = loops[idxLoop];
 		if (loop.verts.size() < 3 || !simplicity.IsSimple(loop.verts))
@@ -1602,8 +1879,10 @@ unsigned Mesh::RemoveVerticesAndFill(std::vector<VIndex> vertexRemoves)
 				seen |= flags->second;
 		}
 		// a hole this call opened: at least one newly exposed edge, and nothing
-		// tying the loop back to a boundary that was already open
-		if ((seen & EDGE_EXPOSED) != 0 && (seen & (EDGE_WAS_BOUNDARY | EDGE_EXPOSED_AT_BOUNDARY)) == 0)
+		// tying the loop back to a boundary that was already open; as in
+		// CloseHoles, a loop outlining its component is no hole (tested last, on
+		// the opened loops only, so the cost follows the removal)
+		if ((seen & EDGE_EXPOSED) != 0 && (seen & (EDGE_WAS_BOUNDARY | EDGE_EXPOSED_AT_BOUNDARY)) == 0 && !outline.Outlines(loop))
 			candidates.emplace_back(idxLoop);
 	}
 	// Span the exposed loops without refining: this path decimates, so re-adding

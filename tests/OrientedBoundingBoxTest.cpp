@@ -86,3 +86,10 @@ TEST(OBBTest, ContainsAndTransform)
 	std::srand(42);
 	EXPECT_TRUE(TestOBB(100));
 }
+
+TEST(OBBTest, EmptyGetAABBReturnsEmpty)
+{
+	halfmesh::OBB obb;
+	EXPECT_TRUE(obb.IsEmpty());
+	EXPECT_TRUE(obb.GetAABB().isEmpty());
+}

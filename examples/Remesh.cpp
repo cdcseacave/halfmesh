@@ -66,13 +66,17 @@ int main(int argc, char* argv[])
 		}
 	} else {
 		const auto aabb = mesh.ComputeAABBox();
+		if (aabb.isEmpty()) {
+			std::cerr << "Error: cannot derive auto edge_length from an empty mesh\n";
+			return EXIT_FAILURE;
+		}
 		edgeLength = static_cast<float>(aabb.diagonal().norm()) / 50.f;
 		std::cout << "Auto edge length: " << edgeLength
 		          << " (bbox diagonal / 50)\n";
 	}
 
-	if (!(edgeLength > 0.f)) {
-		std::cerr << "Error: edge_length must be positive\n";
+	if (!(edgeLength > 0.f) || !std::isfinite(edgeLength)) {
+		std::cerr << "Error: edge_length must be finite and positive\n";
 		return EXIT_FAILURE;
 	}
 

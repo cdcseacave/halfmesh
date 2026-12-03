@@ -192,11 +192,13 @@ inline int64_t PaddedExtent(int extent, unsigned padding)
 	return static_cast<int64_t>(extent) + 2 * static_cast<int64_t>(padding);
 }
 
-// Round up to next power-of-two >= v.
+// Round up to next power-of-two >= v (clamped at 2^31 to avoid wrapping unsigned to 0).
 inline unsigned NextPow2(unsigned v)
 {
 	if (v == 0)
 		return 1;
+	if (v > (1u << 31))
+		return 1u << 31;
 	--v;
 	v |= v >> 1;
 	v |= v >> 2;
@@ -204,6 +206,16 @@ inline unsigned NextPow2(unsigned v)
 	v |= v >> 8;
 	v |= v >> 16;
 	return v + 1;
+}
+
+// Signed-int power-of-two helper capped at 2^30 (largest positive 32-bit int power of two).
+inline int NextPow2Int(int v)
+{
+	if (v <= 1)
+		return 1;
+	if (v >= (1 << 30))
+		return 1 << 30;
+	return static_cast<int>(NextPow2(static_cast<unsigned>(v)));
 }
 
 inline double Cross2(const Eigen::Vector2d& o, const Eigen::Vector2d& a, const Eigen::Vector2d& b)
@@ -549,8 +561,13 @@ void ChartFootprints(BS::light_thread_pool& pool, const Mesh& mesh, const std::v
 			masks[c] = mask;
 			return;
 		}
+		// Mask texel (x, y) becomes the page texel spanning [x, x+1] x [y, y+1] of the
+		// mask's frame, rotated or not (see the UV rewrite): the raster samples at
+		// integers, so shift by half a texel to test texel centres, and the
+		// conservative raster marks exactly the texels the chart overlaps.
+		const float origin = static_cast<float>(g) - 0.5f;
 		const auto local = [&](const TexCoord& uv) {
-			return Eigen::Vector2f((uv.x() - cr.uvMinX) * scale + static_cast<float>(g), (uv.y() - cr.uvMinY) * scale + static_cast<float>(g));
+			return Eigen::Vector2f((uv.x() - cr.uvMinX) * scale + origin, (uv.y() - cr.uvMinY) * scale + origin);
 		};
 		for (const FIndex fi : chartFaceList[c]) {
 			const TexCoord* uv = &mesh.faceTexcoords[static_cast<size_t>(fi) * 3];
@@ -628,8 +645,8 @@ RectPackResult PackRectangles(const std::vector<cv::Rect>& rects,
 		}
 		const auto NormalizePageSize = [&](int& width, int& height) {
 			if (params.powerOfTwo) {
-				width = static_cast<int>(NextPow2(static_cast<unsigned>(width)));
-				height = static_cast<int>(NextPow2(static_cast<unsigned>(height)));
+				width = NextPow2Int(width);
+				height = NextPow2Int(height);
 			}
 			if (params.square)
 				width = height = std::max(width, height);
@@ -641,10 +658,10 @@ RectPackResult PackRectangles(const std::vector<cv::Rect>& rects,
 		NormalizePageSize(pageW, pageH);
 		const int64_t maxPageW = params.maxPageSize.width > 0
 		                             ? params.maxPageSize.width
-		                             : std::numeric_limits<int>::max();
+		                             : (params.powerOfTwo ? (1 << 30) : std::numeric_limits<int>::max());
 		const int64_t maxPageH = params.maxPageSize.height > 0
 		                             ? params.maxPageSize.height
-		                             : std::numeric_limits<int>::max();
+		                             : (params.powerOfTwo ? (1 << 30) : std::numeric_limits<int>::max());
 		const bool impossible = std::any_of(rects.begin(), rects.end(), [&](const cv::Rect& rect) {
 			if (rect.width <= 0 || rect.height <= 0)
 				return false;
@@ -673,11 +690,11 @@ RectPackResult PackRectangles(const std::vector<cv::Rect>& rects,
 	}
 
 	// Fixed-size core, also used by every GrowSinglePage probe above.
-	unsigned pageW = static_cast<unsigned>(std::max(params.pageSize.width, 1));
-	unsigned pageH = static_cast<unsigned>(std::max(params.pageSize.height, 1));
+	int pageW = std::max(params.pageSize.width, 1);
+	int pageH = std::max(params.pageSize.height, 1);
 	if (params.powerOfTwo) {
-		pageW = NextPow2(pageW);
-		pageH = NextPow2(pageH);
+		pageW = NextPow2Int(pageW);
+		pageH = NextPow2Int(pageH);
 	}
 	if (params.square)
 		pageW = pageH = std::max(pageW, pageH);
@@ -732,12 +749,14 @@ int EstimateSquareTextureSize(const std::vector<cv::Rect>& rects,
 		area += static_cast<uint64_t>(rect.width) * rect.height;
 		maxSide = std::max(maxSide, std::max(rect.width, rect.height));
 	}
-	const int side = std::max(
-	    static_cast<int>(std::ceil(std::sqrt(static_cast<double>(area) / targetOccupancy))),
+	const int64_t side = std::max<int64_t>(
+	    static_cast<int64_t>(std::ceil(std::sqrt(static_cast<double>(area) / targetOccupancy))),
 	    maxSide);
-	if (multiple > 0)
-		return ((side + multiple - 1) / multiple) * multiple;
-	return static_cast<int>(NextPow2(static_cast<unsigned>(side)));
+	if (multiple > 0) {
+		const int64_t rounded = ((side + multiple - 1) / multiple) * multiple;
+		return static_cast<int>(std::min<int64_t>(rounded, std::numeric_limits<int>::max()));
+	}
+	return side > (1 << 30) ? (1 << 30) : NextPow2Int(static_cast<int>(side));
 }
 
 // ---------------------------------------------------------------------------
@@ -902,7 +921,10 @@ AtlasResult PackAtlas(Mesh& mesh,
 	//      several pages, then scale UVs + chart rects by the solved k.
 	// ------------------------------------------------------------------
 	if (params.fitToResolution && numCharts > 0) {
-		const double R = static_cast<double>(params.resolution);
+		const unsigned targetRes = (params.powerOfTwo && params.resolution > 0)
+		                               ? NextPow2(params.resolution)
+		                               : params.resolution;
+		const double R = static_cast<double>(targetRes);
 		const double targetFill = 0.82; // leave slack for packing gaps → ~1 page
 
 		// Solve Σ (k·w + 2·pad_c)(k·h + 2·pad_c) = targetFill·R² for k, pricing each
@@ -1008,14 +1030,14 @@ AtlasResult PackAtlas(Mesh& mesh,
 					// the footprints at this scale, in one page of the resolution
 					uint64_t area = 0;
 					ChartFootprints(pool, mesh, chartFaceList, crects, kk, params, pad, chartFaces, masks, gutters);
-					const bool fit = detail::FootprintsFitOnePage(masks, ChartFootprintParams(static_cast<int>(params.resolution), params.allowRotation), area);
+					const bool fit = detail::FootprintsFitOnePage(masks, ChartFootprintParams(static_cast<int>(std::min(targetRes, 1u << 30)), params.allowRotation), area);
 					probeArea = static_cast<float>(area);
 					return fit;
 				}
 				PackRects(trial, numCharts, params, pad, chartFaces, probe, probePages, probePw, probePh, probeArea);
 				// Page COUNT is not enough: PackRects grows a page to swallow an
 				// oversized rect, so the dimensions have to be checked too.
-				return probePages <= 1 && probePw <= params.resolution && probePh <= params.resolution;
+				return probePages <= 1 && probePw <= targetRes && probePh <= targetRes;
 			};
 			double kFit = 0.0, kOver = 0.0; // kFit packs, kOver does not
 			if (fits(kf)) {
@@ -1099,11 +1121,11 @@ AtlasResult PackAtlas(Mesh& mesh,
 	if (params.packFootprints) {
 		// square pages of the resolution, grown to the largest footprint
 		ChartFootprints(pool, mesh, chartFaceList, crects, 1.f, params, pad, chartFaces, masks, gutters);
-		int page = static_cast<int>(params.resolution);
+		int page = static_cast<int>(std::min(params.resolution, 1u << 30));
 		for (const cv::Mat& mask : masks)
 			page = std::max({page, mask.cols, mask.rows});
 		if (params.powerOfTwo)
-			page = static_cast<int>(NextPow2(static_cast<unsigned>(page)));
+			page = NextPow2Int(page);
 		uint64_t area = 0;
 		numPages = PackChartFootprints(masks, page, params.allowRotation, footprintPlacements, area);
 		ASSERT(numPages > 0); // every footprint fits a page alone
@@ -1182,8 +1204,9 @@ AtlasResult PackAtlas(Mesh& mesh,
 			// Clamped below with the general case: accumulated float rounding
 			// (placement offset + invPw/invPh multiply) can still push this a
 			// sub-ULP amount outside [0,1] at extreme page-edge placements.
-			const float ax = (pl.x + 0.5f * cr.w) * invPw;
-			const float ay = (pl.y + 0.5f * cr.h) * invPh;
+			// A rotated slot spans h x w texels.
+			const float ax = (pl.x + 0.5f * (pl.rotated ? cr.h : cr.w)) * invPw;
+			const float ay = (pl.y + 0.5f * (pl.rotated ? cr.w : cr.h)) * invPh;
 			const float cx = std::clamp(ax, 0.f, 1.f);
 			const float cy = std::clamp(ay, 0.f, 1.f);
 			for (int k = 0; k < 3; ++k) {

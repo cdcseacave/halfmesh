@@ -534,5 +534,87 @@ TEST(HalfMeshTest, Build_AcceptsSharedEdgeOppositeOrientation)
 	EXPECT_FALSE(hm.EIsBoundary(hm.EEdge(0, 2))) << "the shared edge is interior";
 }
 
+TEST(HalfMeshTest, Empty_EEdgesIsEmpty)
+{
+	HalfMesh hm;
+	size_t count = 0;
+	for ([[maybe_unused]] HalfMesh::EIndex e : hm.EEdges())
+		++count;
+	EXPECT_EQ(count, 0u);
+}
+
+TEST(HalfMeshTest, FAdd_RejectsOutOfBoundsVertex)
+{
+	Mesh m = BuildMesh(3, {{0, 1, 2}});
+	HalfMesh hm;
+	ASSERT_TRUE(hm.Build(m));
+	EXPECT_EQ(hm.FAdd(HalfMesh::Face{0, 1, 99}), math::NO_ID);
+	EXPECT_EQ(hm.FSize(), 1u);
+}
+
+TEST(HalfMeshTest, ERemove_CornerFaceSwapPopReturnsValidVertex)
+{
+	// Edge 3-0 borders corner face (0,2,3) whose only interior edge is 2-3.
+	// Removing edge 3-0 removes v0 and swap-pops last vertex v3 into slot 0, so
+	// the surviving endpoint index must be < VSize().
+	Mesh m = BuildMesh(4, {{0, 2, 3}, {2, 1, 3}});
+	HalfMesh hm;
+	ASSERT_TRUE(hm.Build(m));
+	HalfMesh::RemovedData rd;
+	const HalfMesh::VIndex kept = hm.ERemove(hm.EEdge(0, 3), rd);
+	EXPECT_LT(kept, hm.VSize());
+	EXPECT_EQ(hm.VSize(), 3u);
+	EXPECT_EQ(hm.FSize(), 1u);
+}
+
+TEST(HalfMeshTest, FRemove_And_FRemoveCorner_MaintainLinks)
+{
+	{
+		Mesh m = BuildMesh(3, {{0, 1, 2}});
+		HalfMesh hm;
+		ASSERT_TRUE(hm.Build(m));
+		HalfMesh::RemovedData rd;
+		EXPECT_FALSE(hm.FRemoveCorner(0, rd));
+		EXPECT_EQ(rd.numFaces, 1u);
+		EXPECT_EQ(rd.faces[0], 0u);
+		EXPECT_EQ(hm.FSize(), 0u);
+	}
+	{
+		// Face 0 has <= 1 boundary edge (edge 2-0), meeting FRemove's contract,
+		// and removing it leaves a manifold 3-face fan around vertex 1.
+		Mesh m = BuildMesh(5, {{0, 1, 2}, {1, 0, 3}, {1, 3, 4}, {2, 1, 4}});
+		ASSERT_TRUE(m.halfMesh.Build(m));
+		m.halfMesh.FRemove(0);
+		m.halfMesh.ConnectBorders();
+		EXPECT_EQ(m.halfMesh.FSize(), 3u);
+		EXPECT_EQ(m.halfMesh.ESize(), 7u);
+		m.faces.clear();
+		m.halfMesh.FFaces(m.faces);
+		EXPECT_TRUE(m.ValidateInvariants());
+	}
+	{
+		// Single-face FRemove resets cleanly to Empty().
+		Mesh m = BuildMesh(3, {{0, 1, 2}});
+		ASSERT_TRUE(m.halfMesh.Build(m));
+		m.halfMesh.FRemove(0);
+		EXPECT_TRUE(m.halfMesh.Empty());
+	}
+}
+
+TEST(HalfMeshTest, TriangulateHole_DegenerateCollinearNgonDoesNotHang)
+{
+	// Outer triangle shares boundary with a 4-vertex collinear rim so hole-fill
+	// terminates cleanly without looping forever or leaving invalid links.
+	Mesh m;
+	m.vertices = {
+	    {0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {2.f, 0.f, 0.f}, {3.f, 0.f, 0.f}, {1.5f, 1.f, 0.f}};
+	m.faces = {{0, 4, 1}, {1, 4, 2}, {2, 4, 3}};
+	ASSERT_TRUE(m.halfMesh.Build(m));
+	m.halfMesh.TriangulateHole(m.halfMesh.HeTwin(m.halfMesh.VHalfedge(3)), m.vertices);
+	m.faces.clear();
+	m.halfMesh.FFaces(m.faces);
+	EXPECT_TRUE(m.ValidateInvariants());
+}
+
 } // namespace
 } // namespace halfmesh

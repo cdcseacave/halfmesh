@@ -72,7 +72,7 @@ Scalar TriangleQualityRadii(const TPoint3<Scalar>& p0,
 	// area^2 from the cross product, not the naive Heron form s(s-a)(s-b)(s-c):
 	// for a needle triangle (c ~ a+b) the Heron factors subtract nearly-equal
 	// values and lose most significant bits in float, making the degeneracy
-	// threshold (TagCreaseEdges, 1e-4) noisy. |(p1-p0)x(p2-p0)|^2/4 == area^2 with
+	// threshold (RemeshData::ShapeOf, 1e-4) noisy. |(p1-p0)x(p2-p0)|^2/4 == area^2 with
 	// no cancellation (~1e-5 vs ~0.5% relative error at the threshold), matching
 	// the sibling TriangleQuality. Well-shaped triangles are far from the threshold,
 	// so their crease classification is unchanged.
@@ -108,20 +108,26 @@ inline bool FlipImprovesValence(int va, int vb, int vc, int vd,
 // ---------------------------------------------------------------------------
 // FairMesh
 // Fair `points` in place by minimising a k-harmonic energy with a Laplacian L:
-// k=1 is the membrane energy ||L x|| (area minimising, the classic umbrella
-// relaxation), k=2 is the thin-plate energy ||L^2 x|| (curvature minimising —
-// PMP's minimize_curvature).  Vertices flagged in `locked` are held fixed
-// (Dirichlet), the rest solved via Eigen SimplicialLDLT.  Deterministic
-// (vertex-index ordering, fixed sparsity).  Returns false (positions left
-// unchanged) if there are no free vertices or the SPD solve fails, so callers can
-// fall back gracefully.
+// k=1 is the membrane (Dirichlet) energy x^T L x, i.e. L x = 0 at the free
+// vertices (area minimising, the classic umbrella relaxation); k=2 is the
+// thin-plate energy ||D^-1 L x||^2 (curvature minimising — PMP's
+// minimize_curvature, using the row-normalised Laplacian L_tilde = D^-1 L so
+// mixed/extreme triangle weights cannot swamp the solve). Vertices flagged in
+// `locked` are held fixed (Dirichlet), the rest solved via Eigen SimplicialLDLT
+// in coordinates centred on the locked centroid, for every k, so the solve's
+// rounding scales with the patch size rather than the distance from the
+// origin. Deterministic (vertex-index ordering, fixed sparsity). Returns false
+// (positions left unchanged) if there are no free vertices or the SPD solve
+// fails, so callers can fall back gracefully.
 //
 // `cotangent` selects the edge weights of L: false = the uniform (unit) graph
 // Laplacian (used by the k=1 tangential relaxation, which relies on uniform
 // weights to place free vertices at neighbour barycentres and equalise density);
 // true = per-edge cotangent weights (PMP/Liepa minimize_curvature), which remove
-// tessellation-density bias in the thin-plate solve. Negative cotangent weights
-// (obtuse triangles) are clamped to a small epsilon to preserve SPD.
+// tessellation-density bias in the thin-plate solve. Each angle's cotangent is
+// clamped at cot(3 deg) and zero-area triangles contribute 0 so needle/zero-area
+// faces cannot dominate; negative edge weights (obtuse triangles) are clamped to
+// a small epsilon to preserve SPD.
 //
 // `tris` are triangles as local vertex-index triples; `points`/`locked` are
 // indexed by the same local vertex id.

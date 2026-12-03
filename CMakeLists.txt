@@ -68,11 +68,18 @@ if(HALFMESH_BUILD_PYTHON)
 	# Note: the triplet is CACHEd, so toggling HALFMESH_BUILD_PYTHON back OFF in
 	# a reused build directory keeps building deps as x64-linux-pic (harmless —
 	# only adds -fPIC — but use a fresh build dir to return to plain x64-linux).
+	# CMAKE_HOST_SYSTEM_PROCESSOR is empty before project(); query the platform directly.
+	cmake_host_system_information(RESULT _hm_host_arch QUERY OS_PLATFORM)
 	if(NOT DEFINED VCPKG_TARGET_TRIPLET AND NOT DEFINED ENV{VCPKG_DEFAULT_TRIPLET}
-	   AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
-		set(VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/triplets" CACHE STRING "")
+	   AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND _hm_host_arch STREQUAL "x86_64")
+		# appended to the CMake list only: vcpkg itself adds the directories of the
+		# VCPKG_OVERLAY_TRIPLETS environment variable (a path list in the platform's
+		# own separator, not a CMake list) to the ones passed here
+		list(APPEND VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/triplets")
+		set(VCPKG_OVERLAY_TRIPLETS "${VCPKG_OVERLAY_TRIPLETS}" CACHE STRING "" FORCE)
 		set(VCPKG_TARGET_TRIPLET "x64-linux-pic" CACHE STRING "")
 	endif()
+	unset(_hm_host_arch)
 endif()
 if(HALFMESH_BUILD_CROSSCHECKS)
 	list(APPEND VCPKG_MANIFEST_FEATURES "crosschecks")
@@ -94,7 +101,7 @@ endif()
 # so an absolute path works on all CMake versions >= 3.21.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Utils.cmake")
 
-project(halfmesh VERSION 0.5.1 LANGUAGES CXX)
+project(halfmesh VERSION 0.5.2 LANGUAGES CXX)
 
 # Sources and headers contain UTF-8 text (directory-scoped, not exported to consumers).
 add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
@@ -200,7 +207,7 @@ set(INSTALL_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/halfmesh")
 # Find dependencies
 # -----------------------------------------------------------------------
 find_package(Eigen3 CONFIG REQUIRED)
-find_package(OpenCV REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 find_package(tinyply CONFIG REQUIRED)
 # tinygltf is header-only; vcpkg installs tiny_gltf.h directly into the
 # include path — no CMake config/target is shipped by the port.
@@ -247,7 +254,8 @@ add_library(halfmesh::halfmesh ALIAS halfmesh)
 # No-op for the default static build.
 set_target_properties(halfmesh PROPERTIES
 	VERSION ${PROJECT_VERSION}
-	SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+	SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+	WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 # consumers build with at least the standard the library was built with
 target_compile_features(halfmesh PUBLIC cxx_std_${CMAKE_CXX_STANDARD})
@@ -267,7 +275,10 @@ target_include_directories(halfmesh
 target_link_libraries(halfmesh
 	PUBLIC
 		Eigen3::Eigen
-		${OpenCV_LIBS}
+		opencv_core
+	PRIVATE
+		opencv_imgproc
+		opencv_imgcodecs
 		tinyply        # tinyply exports the 'tinyply' target (confirmed from tinyplyTargets.cmake)
 )
 

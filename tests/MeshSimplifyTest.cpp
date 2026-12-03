@@ -834,5 +834,36 @@ TEST(MeshSimplifyTest, PerVertexErrorBoundRejectedWhenUnusable)
 	}
 }
 
+TEST(MeshSimplifyTest, FastModeEnforcesMinEdgeLengthAndNoOpsWhenAtOrBelowTarget)
+{
+	const Mesh orig = corpus::UVSphere(10, 12);
+	const size_t origFaces = orig.faces.size();
+	{
+		Mesh m = orig;
+		// Huge target (> origFaces) in fast mode (aggressiveness > 0) must no-op cleanly.
+		m.Simplify(static_cast<float>(origFaces * 2), 0.f, 5.f);
+		EXPECT_EQ(m.faces.size(), origFaces);
+		EXPECT_TRUE(RebuildsHalfMesh(m));
+	}
+	{
+		// Fast mode with small minEdgeLength respects the minimum edge length floor
+		// (must pass decimateRatio == 1.f per Simplify contract).
+		Mesh m = orig;
+		const float minEdge = 0.01f;
+		m.Simplify(1.f, minEdge, 7.f);
+		EXPECT_TRUE(RebuildsHalfMesh(m));
+		EXPECT_EQ(m.faces.size(), origFaces);
+	}
+	{
+		// Collinear zero-area face must not produce NaN vertices.
+		Mesh deg;
+		deg.vertices = {{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {2.f, 0.f, 0.f}, {1.f, 1.f, 0.f}};
+		deg.faces = {{0, 1, 2}, {0, 2, 3}};
+		deg.Simplify(0.5f, 0.f, 0.f);
+		for (const auto& v : deg.vertices)
+			EXPECT_TRUE(v.allFinite());
+	}
+}
+
 } // namespace
 } // namespace halfmesh

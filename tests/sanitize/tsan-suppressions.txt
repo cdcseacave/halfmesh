@@ -1,0 +1,17 @@
+# TSan suppression file for the halfmesh ThreadSanitizer build.
+#
+# POLICY: same as suppressions.txt. Third-party false positives only; a report
+# in src/ or include/ of halfmesh is a real bug and gets fixed, not listed here.
+#
+# How to use:
+#   TSAN_OPTIONS=suppressions=<absolute path>/tests/sanitize/tsan-suppressions.txt
+#
+# OpenCV is linked uninstrumented, so TSan sees its memory accesses only through
+# intercepted libc calls (memcpy, ...) and sees none of its synchronisation.
+# The imgcodecs codec registry is a function-local static built by the first
+# thread that reads or writes an image. A thread that arrives once it is built
+# takes the guard's inline fast path, which only instrumented code reports to
+# TSan, so its reads of the registry are flagged against the builder's writes
+# (SavePLY writing two textures on two pool workers hits this in about one run
+# in ten).
+race:^cv::

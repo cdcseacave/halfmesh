@@ -13,7 +13,7 @@ re-exports it.
 [GitHub Release](https://github.com/cdcseacave/halfmesh/releases):
 
 ```sh
-pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.5.1/halfmesh-0.5.1-cp312-cp312-manylinux_2_28_x86_64.whl
+pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.5.2/halfmesh-0.5.2-cp312-cp312-manylinux_2_28_x86_64.whl
 ```
 
 Pick the `cpXY-cpXY` tag matching your interpreter (`cp310`, `cp311`, `cp312`,
@@ -69,7 +69,7 @@ any C++ work happens. The GIL is released around all native computation (see
 
 ### `version() -> str`
 
-The halfmesh library version string (`"0.5.1"`), single-sourced from
+The halfmesh library version string (`"0.5.2"`), single-sourced from
 `project(halfmesh VERSION …)` in `CMakeLists.txt`. Also exposed as
 `halfmesh.__version__`.
 
@@ -168,7 +168,9 @@ boundary of a scanned surface stays open while its small gaps are patched.
 `closed` (an `int`) is the number of holes filled. Pass a large cap to fill
 every hole. A loop that outlines its own connected component (an isolated
 triangle, a small flat fragment) is not a hole and stays open; see
-`Mesh::CloseHoles` in `FEATURES.md`.
+`Mesh::CloseHoles` in `FEATURES.md`. A loop that passes twice through one point
+is filled lobe by lobe and the coincident vertices there are welded into one,
+so the input vertices are not always a prefix of `v`.
 
 ### `remove_vertices_and_fill(vertices, faces, vertex_indices) -> (v, f, filled)`
 
@@ -176,8 +178,9 @@ Remove the selected vertices together with every face touching them, then close
 only the holes that removal created, by Liepa triangulation. Unlike
 `close_holes`, the patch is **not** refined, so no vertex is added and the
 vertex count always shrinks. That makes it a targeted decimation. Holes that
-were already there stay open, and so does a removed region that reaches an
-existing boundary. `filled` is the number of new holes closed.
+were already there stay open, as do a removed region that reaches an existing
+boundary and a created loop that outlines its own connected component (as in
+`close_holes`). `filled` is the number of new holes closed.
 
 `vertex_indices` is a 1-D **integer** array of indices into `vertices`;
 duplicates are harmless. Anything else raises `ValueError`:
@@ -201,7 +204,7 @@ components dropped.
 Drop every connected component whose bounding-box diagonal is shorter than
 `percentile55(edge length) * factor`. The cutoff is relative to the mesh's own
 sampling, so the same `factor` works at any scale, where `remove_small_components`
-counts faces. `factor <= 0` disables. `removed` is the number of **faces** dropped;
+counts faces. `factor <= 0` disables; a non-finite `factor` raises `ValueError`. `removed` is the number of **faces** dropped;
 unreferenced vertices go with them.
 
 Debris is often still attached to the surface by a few long edges, so run
@@ -221,7 +224,7 @@ dropped. Works on non-manifold input as is: nothing is manifoldized.
 
 Drop every face with an edge longer than `percentile95(edge length) * factor`,
 one global threshold over the mesh's own edge-length distribution; `factor <= 0`
-disables. `removed` is the number of faces dropped; unreferenced vertices go
+disables, a non-finite `factor` raises `ValueError`. `removed` is the number of faces dropped; unreferenced vertices go
 with them. Follow it with `remove_spurious_components` to drop the debris it
 cuts loose.
 
@@ -232,13 +235,14 @@ vertex's scale is the median length of the edges inside its k-ring (every edge
 with an endpoint at BFS depth `< rings`), a face's scale the largest of its three
 vertex scales. A surface that merely gets sparser keeps its own scale and
 survives; a face spanning between denser regions does not. `factor <= 0`
-disables; the per-vertex cost grows with the k-ring, so keep `rings` small.
+disables, a non-finite `factor` raises `ValueError`; the per-vertex cost grows with the k-ring, so keep `rings` small.
 
 ### `remove_long_edge_faces_capped(vertices, faces, factor=2.0, reach=4.0, cone=0.35) -> (v, f, removed)`
 
 Drop long-edged faces (longest edge > `factor` × the median longest edge over all
 faces) that cap a cavity: probes on both sides of the centroid along the normal,
-at 0.5, 1, 2, …, `reach` × the longest edge, hit when the nearest mesh surface
+at 0.5, 1, 2, …, `reach` × the longest edge (past a 4-edge probe radius, every
+half radius), hit when the nearest mesh surface
 lies within `cone` × the probe distance. A lid across an open box or a sheet
 under a chassis has surface behind it and goes; a coarsely sampled real surface
 has nothing behind it and stays, which no edge-length statistic can tell apart.
@@ -301,17 +305,21 @@ with triangles.
 multiple of the base length. **They matter**: the underlying struct defaults
 both to `1.0`, which pins the field flat and makes `adapt` a no-op, so the
 binding defaults them to the usable `0.25` / `4.0` range instead. Setting
-`min_adaptive_mult=1.0` reproduces the uniform result exactly.
+`min_adaptive_mult=1.0, max_adaptive_mult=1.0` reproduces the uniform result
+exactly.
 
 ```python
 # stay within 1 mm of the input surface, at whatever density that costs
 v, f = hm.remesh(v, f, edge_length=0.01, adapt=True, approx_error=1e-3)
 ```
 
-Passing `approx_error` **without** `adapt=True` raises `ValueError` rather than
-silently remeshing uniform — a tolerance that was quietly ignored is not
-something you could spot in the result. `adapt=True` also requires
-`approx_error >= 0` and `0 < min_adaptive_mult <= max_adaptive_mult`.
+`approx_error` also acts without `adapt`: crease vertices crowded closer than
+the target length merge when that moves the surface by no more than it (see
+`RemeshIsotropic` in `FEATURES.md`). The default leaves real features alone; a
+larger value thins a rough scan further and takes relief of that size with it.
+It must be finite and `>= 0` in either
+mode, and `adapt=True` requires finite `0 < min_adaptive_mult <= max_adaptive_mult`
+(`ValueError` otherwise, including NaN or infinity).
 
 Given both, `adapt` and `vertex_sizing` **intersect** per vertex — the finer
 target wins — so you can ask for no face coarser than your own field allows and
@@ -336,7 +344,8 @@ array ops above.
   container follows the extension (`.glb` binary, `.gltf` JSON) and OBJ is
   always text. Raises `RuntimeError` on failure.
 - `join(other)` — append a copy of `other`: its vertices and faces after this
-  mesh's, indices shifted, nothing welded. An attribute (colors, normals,
+  mesh's, indices shifted, nothing welded. When this mesh is empty, all of
+  `other`'s attributes are preserved; otherwise an attribute (colors, normals,
   texture) survives only when both meshes carry it; textures are concatenated
   and `other`'s blob ids shifted.
 - `n_vertices: int`, `n_faces: int` — read-only counts.
@@ -350,7 +359,7 @@ array ops above.
 Area-uniform random points on the surface (Turk, Graphics Gems 1990): each face
 gets `floor(area * density)` points plus one more with the probability of the
 fraction left, each uniform in its triangle. Deterministic for a given `seed`.
-Returns `[N,3] float32` points. Raises `ValueError` for a negative density.
+Returns `[N,3] float32` points. Raises `ValueError` unless `density` is finite and `>= 0`.
 
 ### `is_watertight(vertices, faces) -> bool`
 
@@ -385,7 +394,7 @@ Split every face flagged in `selected` (a boolean array, one entry per face)
 or 3 (red-green closure), so the mesh stays conforming. Returns the new arrays
 and the number of vertices added. Raises `ValueError` if `selected` is not a
 boolean array with one flag per face, or if the input needs topology repair
-(the flags are indexed by input face).
+(the flags are indexed by input face; call `repair()` first).
 
 ### `unwrap(input_path, output_path, resolution=4096, padding=2, allow_rotation=True, max_cone_error=0.05, cut_to_disk=False, max_uv_distortion=0.0, repair_carve_rings=0, fold_rescue_slits=0, tiny_chart_side=0.0, debris_chart_faces=0, pack_footprints=True) -> dict`
 
@@ -452,7 +461,7 @@ re-deriving it at the Python boundary.
   Packing-only — never changes the chart partition.
 
 Raises `ValueError` for a knob no run could honour, rather than working from it:
-`resolution == 0`, or a `padding` leaving no page (`2*padding >= resolution`); a
+`resolution == 0`, or a `padding` leaving no page (`2*padding >= resolution`, evaluated without overflow for any `padding`); a
 `max_cone_error` that is not finite and positive; a `max_uv_distortion` in
 `(0, 4]`, which is at or below the isometry floor and so splits every chart in
 the mesh; a `fold_rescue_slits` or `repair_carve_rings` above 16, each unit of
@@ -606,7 +615,7 @@ returns new arrays — the mesh may have been re-indexed under the hood.
 
 ## Threading and the GIL
 
-Every array op and `Mesh.load`/`Mesh.save`/`unwrap` release the GIL for the
+Every array op and `Mesh.load`/`Mesh.save`/`Mesh.join`/`unwrap` release the GIL for the
 duration of the native call (`py::gil_scoped_release`), so a single
 long-running halfmesh call does not block other Python threads. That said,
 **halfmesh already parallelizes its own heavy phases internally** — remeshing,
@@ -654,7 +663,8 @@ oversights:
   belongs with the representation API below (`repair()` fixes what it flags).
 - **Low-level editing and the representation API** — index-level editing
   (`RemoveFaces`, `RemoveVertices`, `ECollapse`, `RemoveFacesOutside`),
-  `HalfMesh`, adjacency queries, spatial indices, and the half-edge pipeline
+  `HalfMesh`, adjacency queries, spatial indices, the texture-layout helpers
+  (`ClassifyTexLayout`, `VertexAttributesSwapPop`), and the half-edge pipeline
   scope. Every array op builds a fresh mesh, so there is no persistent
   structure to address or keep in sync. `repair()` bundles the individual
   repair passes (duplicate vertices/faces, degenerate faces, non-manifold).

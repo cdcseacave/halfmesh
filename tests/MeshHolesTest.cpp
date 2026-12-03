@@ -37,6 +37,7 @@
 #include <string>
 #include <cmath>
 #include <map>
+#include <numeric>
 #include <random>
 #include <set>
 #include <utility>
@@ -962,6 +963,49 @@ TEST(MeshHolesTest, CloseHolesOutlineThreshold)
 	}
 }
 
+// RemoveVerticesAndFill judges the loops its removal opens by the same rule:
+// taking a tetrahedron's apex leaves the base triangle outlined by its own loop,
+// and a pole of a squat octahedron a near-flat pyramid (share 0.99), while a
+// regular octahedron's pole opens a hole (share 0.58). Loops opened in one call
+// are judged each against its own component.
+TEST(MeshHolesTest, RemoveVerticesAndFillLeavesOutlinesOpen)
+{
+	const auto octahedron = [](float bottom) {
+		Mesh m;
+		m.vertices = {{0.f, 0.f, 1.f}, {0.f, 0.f, -bottom}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {-1.f, 0.f, 0.f}, {0.f, -1.f, 0.f}};
+		m.faces = {{0, 2, 3}, {0, 3, 4}, {0, 4, 5}, {0, 5, 2}, {1, 3, 2}, {1, 4, 3}, {1, 5, 4}, {1, 2, 5}};
+		return m;
+	};
+	Mesh tetrahedron;
+	tetrahedron.vertices = {{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}};
+	tetrahedron.faces = {{0, 2, 1}, {0, 1, 3}, {0, 3, 2}, {1, 2, 3}};
+	Mesh both = octahedron(1.f);
+	AppendFragment(both, tetrahedron.vertices, tetrahedron.faces);
+
+	struct Case
+	{
+		const char* name;
+		Mesh mesh;
+		std::vector<Mesh::VIndex> removes;
+		unsigned filled;
+		size_t faces;
+	};
+	const Case cases[] = {
+	    {"tetrahedron apex", tetrahedron, {3}, 0u, 1u},
+	    {"octahedron pole", octahedron(1.f), {0}, 1u, 6u},
+	    {"squat octahedron pole", octahedron(0.1f), {0}, 0u, 4u},
+	    {"both apexes in one call", both, {0, 9}, 1u, 7u},
+	};
+	for (const Case& c : cases) {
+		SCOPED_TRACE(c.name);
+		Mesh m = c.mesh;
+		EXPECT_EQ(m.RemoveVerticesAndFill(c.removes), c.filled);
+		EXPECT_EQ(m.faces.size(), c.faces);
+		EXPECT_EQ(CountCoincidentFaces(m), 0u);
+		EXPECT_TRUE(m.ValidateHalfMesh());
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 4b. Parallel fill determinism: closing many holes in one call runs the fills
 // on a thread pool and harvests them in a fixed order, so two runs of the same
@@ -1421,6 +1465,429 @@ TEST(MeshHolesTest, DropsVertexNormalsOnlyWhenFilling)
 	ASSERT_EQ(capped.vertices.size(), numVertices);
 	EXPECT_EQ(capped.vertexNormals.size(), numVertices);
 	EXPECT_TRUE(capped.ValidateInvariants());
+}
+
+// Reproduces CloseHoles catapulting fill vertices when a hole's rim carries
+// needle and zero-area triangles (e.g. raw marching-tetrahedra extractions).
+TEST(MeshHolesTest, CloseHolesBoundedOnNeedleAndZeroAreaRim)
+{
+	Mesh needle;
+	const int W = 10, H = 10, nx = W + 1;
+	auto vid = [nx](int x, int y) { return y * nx + x; };
+	for (int y = 0; y <= H; ++y)
+		for (int x = 0; x <= W; ++x)
+			needle.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y),
+			                             0.2f * static_cast<float>(x * x));
+	for (int y = 0; y < H; ++y) {
+		for (int x = 0; x < W; ++x) {
+			const int v00 = vid(x, y), v10 = vid(x + 1, y);
+			const int v01 = vid(x, y + 1), v11 = vid(x + 1, y + 1);
+			needle.faces.emplace_back(v00, v10, v11);
+			needle.faces.emplace_back(v00, v11, v01);
+		}
+	}
+	// Carve a 3x3-vertex hole in the center so Refine inserts interior vertices
+	// and Fairing() runs.
+	auto inHole = [&](int v) {
+		const int x = v % nx, y = v / nx;
+		return x >= 4 && x <= 6 && y >= 4 && y <= 6;
+	};
+	std::vector<Mesh::FIndex> rm;
+	for (Mesh::FIndex f = 0; f < needle.faces.size(); ++f) {
+		const auto& fc = needle.faces[f];
+		if (inHole(fc[0]) || inHole(fc[1]) || inHole(fc[2]))
+			rm.push_back(f);
+	}
+	// Perturb (5, 2) (adjacent to mid-rim vertex (5, 3)) almost onto the segment
+	// (4, 2)-(5, 3) so a rim-adjacent triangle in ringFaces is an extreme needle.
+	needle.vertices[vid(5, 2)] =
+	    0.5f * (needle.vertices[vid(4, 2)] + needle.vertices[vid(5, 3)]) + Mesh::Vertex(0.f, 1e-5f, 0.f);
+	needle.RemoveFaces(rm);
+	needle.RemoveUnreferencedVertices();
+
+	const size_t vertsBefore = needle.vertices.size();
+	const Eigen::AlignedBox<float, 3> boxBefore = needle.ComputeAABBox();
+	std::vector<std::vector<Mesh::FIndex>> holesFaces;
+	const unsigned closed = needle.CloseHoles(SmallestHoleEdges(needle), &holesFaces);
+	ASSERT_EQ(closed, 1u);
+	ASSERT_EQ(holesFaces.size(), 1u);
+	ASSERT_GT(needle.vertices.size(), vertsBefore) << "Refine must add interior vertices so Fairing runs";
+
+	const Eigen::AlignedBox<float, 3> expanded(
+	    boxBefore.min() - Mesh::Vertex::Constant(0.5f),
+	    boxBefore.max() + Mesh::Vertex::Constant(0.5f));
+	for (Mesh::FIndex f : holesFaces[0]) {
+		for (int k = 0; k < 3; ++k) {
+			const Mesh::Vertex& v = needle.vertices[needle.faces[f][k]];
+			EXPECT_TRUE(v.allFinite());
+			EXPECT_TRUE(expanded.contains(v))
+			    << "fill vertex escaped mesh bounds: " << v.transpose();
+		}
+	}
+}
+
+// Smoke: a 2x2-cell hole in a bumpy grid fills to a valid half-edge mesh while
+// the grid's own outline stays open.
+TEST(MeshHolesTest, CloseHolesSmallGridHoleStaysManifold)
+{
+	Mesh grid;
+	const int N = 5;
+	for (int y = 0; y < N; ++y)
+		for (int x = 0; x < N; ++x)
+			grid.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.1f * ((x + y) % 2));
+	for (int y = 0; y < N - 1; ++y)
+		for (int x = 0; x < N - 1; ++x) {
+			if (x >= 1 && x <= 2 && y >= 1 && y <= 2)
+				continue;
+			const int v00 = y * N + x, v10 = v00 + 1, v01 = v00 + N, v11 = v01 + 1;
+			grid.faces.emplace_back(v00, v10, v11);
+			grid.faces.emplace_back(v00, v11, v01);
+		}
+	grid.RemoveUnreferencedVertices();
+	EXPECT_EQ(grid.CloseHoles(20), 1u);
+	EXPECT_TRUE(grid.ValidateHalfMesh());
+}
+
+// RemoveVerticesAndFill leaves a loop that outlines its own component open, as
+// CloseHoles does: removing the top interior of a closed two-sided sheet leaves
+// the bottom sheet, whose border spans its whole area. Filling it would just
+// re-cap the sheet with a flat copy of itself.
+TEST(MeshHolesTest, RemoveVerticesAndFillLeavesSheetOutlineOpen)
+{
+	const int N = 5; // N x N vertices per side; the sides share the border ring
+	Mesh sheet;
+	for (int y = 0; y < N; ++y)
+		for (int x = 0; x < N; ++x)
+			sheet.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.f);
+	std::vector<int> top(N * N);
+	std::vector<Mesh::VIndex> topInterior;
+	for (int y = 0; y < N; ++y)
+		for (int x = 0; x < N; ++x) {
+			if (x == 0 || y == 0 || x == N - 1 || y == N - 1) {
+				top[y * N + x] = y * N + x;
+				continue;
+			}
+			top[y * N + x] = static_cast<int>(sheet.vertices.size());
+			topInterior.push_back(static_cast<Mesh::VIndex>(sheet.vertices.size()));
+			sheet.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.5f);
+		}
+	for (int y = 0; y + 1 < N; ++y)
+		for (int x = 0; x + 1 < N; ++x) {
+			const int a = y * N + x, b = a + 1, c = a + N, d = c + 1;
+			sheet.faces.emplace_back(a, d, b); // bottom, facing -z
+			sheet.faces.emplace_back(a, c, d);
+			sheet.faces.emplace_back(top[a], top[b], top[c]); // top, facing +z; the other
+			sheet.faces.emplace_back(top[b], top[d], top[c]); // diagonal, so no face repeats
+		}
+	ASSERT_TRUE(sheet.IsWatertight());
+	EXPECT_EQ(sheet.RemoveVerticesAndFill(topInterior), 0u);
+	EXPECT_FALSE(sheet.IsWatertight());
+	EXPECT_TRUE(sheet.ValidateHalfMesh());
+}
+
+// Each refine flip sweep tests the edge a flip adds against its start-of-sweep
+// edge table, which cannot see the edges earlier flips of the sweep added: two
+// triangle-disjoint flips sharing both opposite corners both added the same
+// edge, leaving it on four patch triangles, and the patch was rejected (the hole
+// stayed open). Fixture: the faces around the rim of a 35-edge hole in a real
+// scan (every one is needed to reproduce); the band's other border is 14 edges.
+TEST(MeshHolesTest, HolePatchFlipsNeverAddAnEdgeTwice)
+{
+	// clang-format off: fixture tables, three vertices / eight faces per line
+	static constexpr float P[][3] = {
+	    {-95.2089767f, -17.7637081f, -42.0586853f}, {-95.2414246f, -17.7059803f, -42.1078491f}, {-94.9588928f, -17.7576809f, -41.9422226f},
+	    {-95.8582764f, -17.264122f, -42.208313f}, {-95.8052826f, -17.4785805f, -42.2423973f}, {-96.2833862f, -17.3138695f, -42.5843964f},
+	    {-97.644165f, -16.7008858f, -42.4971504f}, {-97.5613556f, -16.8190556f, -42.7766418f}, {-97.6506577f, -16.8105812f, -42.916687f},
+	    {-97.3491135f, -17.2267189f, -43.5500908f}, {-97.3888092f, -17.2176971f, -43.5612869f}, {-97.3815079f, -17.1425438f, -43.5308304f},
+	    {-97.5191269f, -16.8844604f, -43.0585175f}, {-95.2217102f, -17.6491508f, -42.105732f}, {-97.5171204f, -16.6631489f, -40.3585129f},
+	    {-97.6869659f, -16.6644974f, -42.0967102f}, {-97.8083267f, -16.6195698f, -40.4496841f}, {-96.9903412f, -16.7822227f, -40.5183792f},
+	    {-97.0183411f, -16.6958199f, -39.648716f}, {-95.7013931f, -17.3787537f, -42.0977173f}, {-95.4978867f, -17.4279137f, -42.0679321f},
+	    {-95.712616f, -17.3991566f, -42.1088104f}, {-97.4274445f, -16.731451f, -40.701355f}, {-97.0567551f, -16.7761116f, -40.8067551f},
+	    {-97.1515503f, -17.2162247f, -43.3546371f}, {-96.4431763f, -17.1766109f, -42.3091812f}, {-95.7739716f, -17.2353668f, -42.0833855f},
+	    {-97.7759705f, -16.5466423f, -42.4946899f}, {-97.484024f, -17.0782661f, -43.4590759f}, {-97.4956894f, -17.1800156f, -43.6237793f},
+	    {-97.6593246f, -17.1444607f, -43.7043152f}, {-96.602356f, -17.1854401f, -42.3738937f}, {-96.5857544f, -17.1632385f, -42.3597565f},
+	    {-97.6534576f, -17.1173019f, -43.6359863f}, {-97.5875168f, -16.7008972f, -42.3964806f}, {-96.9952927f, -16.8695126f, -42.2123413f},
+	    {-97.4760132f, -17.748148f, -44.4852486f}, {-97.6890106f, -16.5114899f, -42.2429848f}, {-95.3572083f, -17.531868f, -42.1459351f},
+	    {-96.5861511f, -17.1582241f, -42.3429642f}, {-96.3395996f, -17.1280251f, -42.0880547f}, {-96.4664917f, -17.0337467f, -42.1248016f},
+	    {-94.9688187f, -17.4938812f, -41.9871101f}, {-97.7476807f, -16.4243507f, -40.6087494f}, {-97.6863022f, -16.5110493f, -42.235878f},
+	    {-96.1142426f, -16.3026047f, -41.397789f}, {-97.4954071f, -16.4865265f, -42.0349884f}, {-96.7534943f, -17.0691338f, -42.3462677f},
+	    {-96.6577759f, -17.1881332f, -42.3977242f}, {-96.3247299f, -17.3000565f, -42.6397896f}, {-96.6510849f, -17.4349442f, -42.612606f},
+	    {-96.9313354f, -17.4490471f, -42.9800034f}, {-95.6045227f, -17.2825451f, -42.0368156f},
+	};
+	static constexpr Mesh::VIndex F[][3] = {
+	    {0, 1, 2}, {3, 4, 5}, {6, 7, 8}, {9, 10, 11}, {8, 7, 12}, {13, 2, 1}, {14, 15, 16}, {17, 14, 18},
+	    {19, 20, 21}, {15, 14, 22}, {3, 21, 4}, {14, 23, 22}, {24, 9, 11}, {25, 26, 3}, {8, 27, 6}, {28, 29, 30},
+	    {23, 15, 22}, {17, 23, 14}, {31, 32, 25}, {28, 8, 12}, {28, 33, 8}, {21, 26, 19}, {21, 3, 26}, {34, 23, 35},
+	    {34, 15, 23}, {36, 10, 9}, {15, 34, 37}, {20, 1, 38}, {20, 13, 1}, {29, 11, 10}, {29, 28, 11}, {27, 34, 6},
+	    {27, 37, 34}, {39, 40, 32}, {39, 41, 40}, {42, 13, 20}, {42, 2, 13}, {35, 43, 44}, {35, 23, 43}, {40, 25, 32},
+	    {45, 43, 23}, {46, 35, 44}, {46, 41, 35}, {47, 35, 41}, {39, 47, 41}, {38, 21, 20}, {30, 33, 28}, {5, 48, 31},
+	    {5, 49, 48}, {50, 49, 5}, {50, 51, 49}, {49, 9, 24}, {49, 51, 9}, {25, 5, 31}, {25, 3, 5}, {19, 52, 20},
+	    {19, 26, 52},
+	};
+	// clang-format on
+	Mesh m;
+	for (const auto& p : P)
+		m.vertices.emplace_back(p[0], p[1], p[2]);
+	for (const auto& f : F)
+		m.faces.emplace_back(f[0], f[1], f[2]);
+	ASSERT_EQ(CountBoundaryLoops(m), 2u);
+
+	EXPECT_EQ(m.CloseHoles(35), 2u);
+	EXPECT_TRUE(m.ValidateHalfMesh());
+	EXPECT_TRUE(m.IsWatertight());
+}
+
+// A refine collapse must not join two rim vertices that the parent mesh already
+// joins through its interior: that edge would sit on three faces and the patch
+// would be rejected. Six holes of the challenge fixture (64 to 96 edges) stay
+// open without that guard; every loop left open within the size cap outlines an
+// isolated fragment of at most three faces.
+TEST(MeshHolesTest, RealMeshHolesUpToCapAllClose)
+{
+	Mesh m;
+	ASSERT_TRUE(m.Load(TestMeshPath())) << "could not load " << TestMeshPath();
+	const unsigned maxEdges = 100;
+	m.CloseHoles(maxEdges);
+	EXPECT_TRUE(m.ValidateHalfMesh());
+
+	std::vector<std::vector<Mesh::VIndex>> holes;
+	m.halfMesh.EnumerateHoles(holes);
+	std::vector<Mesh::FIndex> component;
+	m.halfMesh.ConnectedComponents(component);
+	std::map<Mesh::FIndex, unsigned> componentFaces;
+	for (const Mesh::FIndex c : component)
+		++componentFaces[c];
+	for (const auto& hole : holes) {
+		if (hole.size() > maxEdges)
+			continue;
+		Mesh::FIndex face = math::NO_ID;
+		for (const Mesh::FIndex f : m.halfMesh.VAdjacentFaces(hole[0]))
+			face = f;
+		ASSERT_NE(face, math::NO_ID);
+		EXPECT_LE(componentFaces[component[face]], 3u) << "a " << hole.size() << "-edge hole stayed open";
+	}
+}
+
+// A flat W x H grid of unit cells (two +z triangles each) without the listed cells.
+static Mesh MakeGridWithoutCells(int W, int H, const std::vector<std::pair<int, int>>& removed)
+{
+	Mesh m;
+	for (int y = 0; y <= H; ++y)
+		for (int x = 0; x <= W; ++x)
+			m.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.f);
+	for (int y = 0; y < H; ++y)
+		for (int x = 0; x < W; ++x) {
+			if (std::find(removed.begin(), removed.end(), std::make_pair(x, y)) != removed.end())
+				continue;
+			const Mesh::VIndex v00 = y * (W + 1) + x, v10 = v00 + 1, v01 = v00 + W + 1, v11 = v01 + 1;
+			m.faces.emplace_back(v00, v10, v11);
+			m.faces.emplace_back(v00, v11, v01);
+		}
+	return m;
+}
+
+// Two sheets, each a ring of eight triangles around a quad hole u-a-v-b, that
+// share only u and v: the second is the first turned a quarter about the u-v
+// axis. Lifting a and b makes u-v the cheaper diagonal of both holes, so on the
+// shared indices both patches would add the edge u-v.
+static Mesh MakeSheetsSharingTwoRimVertices()
+{
+	const std::array<Mesh::Vertex, 4> inner{Mesh::Vertex(-0.5f, 0, 0), Mesh::Vertex(0, -1, 0.3f), Mesh::Vertex(0.5f, 0, 0), Mesh::Vertex(0, 1, 0.3f)};
+	Mesh m;
+	m.vertices = {inner[0], inner[2]}; // u, v: shared by both sheets
+	for (int sheet = 0; sheet < 2; ++sheet) {
+		const auto place = [sheet](const Mesh::Vertex& p) { return sheet == 0 ? p : Mesh::Vertex(p.x(), -p.z(), p.y()); };
+		std::array<Mesh::VIndex, 4> in, out;
+		for (int k = 0; k < 4; ++k) {
+			if (k % 2 == 0)
+				in[k] = static_cast<Mesh::VIndex>(k / 2);
+			else {
+				in[k] = static_cast<Mesh::VIndex>(m.vertices.size());
+				m.vertices.emplace_back(place(inner[k]));
+			}
+			out[k] = static_cast<Mesh::VIndex>(m.vertices.size());
+			m.vertices.emplace_back(place((sheet == 0 ? 3.f : 2.5f) * inner[k]));
+		}
+		for (int k = 0; k < 4; ++k) {
+			const int n = (k + 1) % 4;
+			m.faces.emplace_back(in[k], out[k], out[n]);
+			m.faces.emplace_back(in[k], out[n], in[n]);
+		}
+	}
+	return m;
+}
+
+// Holes are filled in parallel, each patch checked only against its own loop and
+// the parent mesh, then stitched one after another; that is complete only if no
+// two patches can add the same edge. They cannot: the half-edge mesh is
+// vertex-manifold (the build splits a vertex where boundary loops touch, and the
+// native mutators keep it so), so every boundary vertex lies on exactly one loop
+// and patches of distinct loops share no vertex. Loops touching on one surface
+// thereby merge into a single loop through the split copies; loops on two sheets
+// that share rim vertices part, and each patch then spans its own copy of u-v.
+TEST(MeshHolesTest, HolePatchesOfTouchingLoopsShareNoEdge)
+{
+	struct Case
+	{
+		const char* name;
+		Mesh mesh;
+		std::vector<std::pair<int, int>> cut; // 5x5-grid cells removed through the live half-edge mesh
+		unsigned holes;
+		bool spanUV; // every patch joins (copies of) u and v
+	};
+	std::vector<Case> cases;
+	cases.push_back({"cells touching at a corner", MakeGridWithoutCells(5, 5, {{1, 1}, {2, 2}}), {}, 1, false});
+	cases.push_back({"chain of cells touching at corners", MakeGridWithoutCells(5, 5, {{1, 1}, {2, 2}, {3, 3}}), {}, 1, false});
+	cases.push_back({"corner-touching cells cut natively", MakeGridWithoutCells(5, 5, {}), {{1, 1}, {2, 2}}, 1, false});
+	cases.push_back({"sheets sharing two rim vertices", MakeSheetsSharingTwoRimVertices(), {}, 2, true});
+	for (Case& c : cases) {
+		SCOPED_TRACE(c.name);
+		Mesh& m = c.mesh;
+		if (!c.cut.empty()) {
+			m.ListHalfEdges();
+			std::vector<Mesh::FIndex> cut;
+			for (const auto& [x, y] : c.cut) {
+				const Mesh::FIndex f = 2 * static_cast<Mesh::FIndex>(y * 5 + x);
+				cut.insert(cut.end(), {f, f + 1});
+			}
+			m.RemoveFacesHalfEdge(cut);
+			ASSERT_FALSE(m.halfMesh.Empty());
+		}
+		std::vector<std::vector<Mesh::FIndex>> patches;
+		EXPECT_EQ(m.CloseHoles(12, &patches), c.holes);
+		EXPECT_TRUE(m.ValidateHalfMesh());
+
+		std::map<std::pair<Mesh::VIndex, Mesh::VIndex>, int> edgeFaces;
+		for (const Mesh::Face& f : m.faces)
+			for (int k = 0; k < 3; ++k)
+				++edgeFaces[std::minmax(f[k], f[(k + 1) % 3])];
+		for (const auto& [edge, count] : edgeFaces)
+			EXPECT_LE(count, 2) << "edge " << edge.first << "-" << edge.second;
+
+		const auto near = [](const Mesh::Vertex& p, const Mesh::Vertex& q) { return (p - q).norm() < 0.01f; };
+		std::map<std::pair<Mesh::VIndex, Mesh::VIndex>, std::size_t> patchOf;
+		for (std::size_t p = 0; p < patches.size(); ++p) {
+			bool spansUV = false;
+			for (const Mesh::FIndex f : patches[p])
+				for (int k = 0; k < 3; ++k) {
+					const Mesh::VIndex a = m.faces[f][k], b = m.faces[f][(k + 1) % 3];
+					const auto [it, fresh] = patchOf.emplace(std::minmax(a, b), p);
+					EXPECT_TRUE(fresh || it->second == p) << "patches " << it->second << " and " << p << " both add edge " << a << "-" << b;
+					spansUV |= near(m.vertices[a], Mesh::Vertex(-0.5f, 0, 0)) && near(m.vertices[b], Mesh::Vertex(0.5f, 0, 0));
+				}
+			EXPECT_EQ(spansUV, c.spanUV) << "patch " << p;
+		}
+		EXPECT_EQ(CountCoincidentFaces(m), 0u);
+		EXPECT_EQ(CountDegenerateFaces(m), 0u);
+	}
+}
+
+// Number of vertices sharing their exact position with another one.
+static unsigned CountCoincidentVertices(const Mesh& m)
+{
+	std::map<std::array<float, 3>, int> seen;
+	for (const Mesh::Vertex& p : m.vertices)
+		++seen[{p.x(), p.y(), p.z()}];
+	unsigned dup = 0;
+	for (const auto& kv : seen)
+		dup += static_cast<unsigned>(kv.second - 1);
+	return dup;
+}
+
+// The native removal splits a pinched vertex into coincident copies, so the holes
+// meeting there merge into one loop passing twice through the same point. Bridging
+// the copies would lay a triangle back to back on its mirror image; instead each
+// lobe is filled on its own and the copies are welded back into one vertex.
+TEST(MeshHolesTest, FilledPinchWeldsItsCopies)
+{
+	constexpr int W = 6;
+	const auto cell = [](int x, int y) { return std::vector<Mesh::FIndex>{Mesh::FIndex(2 * (y * W + x)), Mesh::FIndex(2 * (y * W + x) + 1)}; };
+	const auto cells = [&](std::initializer_list<std::pair<int, int>> xys) {
+		std::vector<Mesh::FIndex> faces;
+		for (const auto& [x, y] : xys)
+			for (const Mesh::FIndex f : cell(x, y))
+				faces.emplace_back(f);
+		return faces;
+	};
+	const auto vertex = [](int x, int y) { return Mesh::VIndex(y * (W + 1) + x); };
+	struct Case
+	{
+		const char* name;
+		std::vector<Mesh::FIndex> cutFaces; // removed natively, then CloseHoles
+		std::vector<Mesh::VIndex> removeVertices; // RemoveVerticesAndFill instead
+	};
+	const std::vector<Case> cases{
+	    {"two cells touching at a corner", cells({{1, 1}, {2, 2}}), {}},
+	    {"chain of three cells", cells({{1, 1}, {2, 2}, {3, 3}}), {}},
+	    // every other face around (3,3): three wedges survive, three copies
+	    {"three faces around one vertex", {cell(2, 2)[0], cell(3, 3)[0], cell(2, 3)[0]}, {}},
+	    // the stars of (2,2) and (4,4) meet only at (3,3)
+	    {"removed vertices with touching stars", {}, {vertex(2, 2), vertex(4, 4)}},
+	};
+	for (const Case& c : cases) {
+		SCOPED_TRACE(c.name);
+		Mesh m = MakeGridWithoutCells(W, W, {});
+		const std::size_t numVertices = m.vertices.size();
+		m.ListHalfEdges();
+		if (c.removeVertices.empty()) {
+			std::vector<Mesh::FIndex> cut = c.cutFaces;
+			m.RemoveFacesHalfEdge(cut);
+			ASSERT_GT(CountCoincidentVertices(m), 0u); // the cut pinches
+			const Mesh::FIndex facesBefore = static_cast<Mesh::FIndex>(m.faces.size());
+			std::vector<std::vector<Mesh::FIndex>> patches;
+			EXPECT_EQ(m.CloseHoles(30, &patches), 1u);
+			// the welds drop needles from the patch's own append range, which stays whole
+			std::vector<Mesh::FIndex> appended(m.faces.size() - facesBefore);
+			std::iota(appended.begin(), appended.end(), facesBefore);
+			ASSERT_EQ(patches.size(), 1u);
+			EXPECT_EQ(patches[0], appended);
+		} else {
+			EXPECT_EQ(m.RemoveVerticesAndFill(c.removeVertices), 1u);
+			EXPECT_EQ(m.vertices.size(), numVertices - c.removeVertices.size());
+		}
+		EXPECT_TRUE(m.ValidateHalfMesh());
+		EXPECT_EQ(CountBoundaryLoops(m), 1u); // the outer rim only
+		EXPECT_EQ(CountCoincidentVertices(m), 0u);
+		EXPECT_EQ(CountCoincidentFaces(m), 0u);
+		EXPECT_EQ(CountDegenerateFaces(m), 0u);
+		for (const Mesh::Face& f : m.faces) {
+			const Mesh::Normal n = (m.vertices[f[1]] - m.vertices[f[0]]).cross(m.vertices[f[2]] - m.vertices[f[0]]);
+			EXPECT_GT(n.z(), 0.f) << "face " << f.transpose();
+		}
+	}
+}
+
+// Two pinch points on one loop, P0 -> Q0 -> a -> b -> Q1 -> c -> f -> P1 -> d -> e,
+// with an ear fan (Q1, c, f, P1) whose edge P1-Q1 mirrors the boundary edge P0-Q0:
+// each weld alone keeps disjoint one-rings, but welding Q makes it a third common
+// neighbour of P0 and P1. The lobe holding P0 -> Q0 sees P1-Q1 through its aliases
+// as an existing interior edge, so it cannot be triangulated and the loop stays
+// open before any weld runs.
+TEST(MeshHolesTest, PinchWithMirroredEdgeStaysOpen)
+{
+	Mesh m;
+	m.vertices = {{0, 0, 0}, {2, 0, 0}, {3, 1, 0}, {3, -1, 0}, {2, 0, 0}, {1.5f, -1, 0}, {0.5f, -1, 0}, {0, 0, 0}, {-1, -1, 0}, {-1, 1, 0}, // hole loop
+	              {-3, -3, 0},
+	              {5, -3, 0},
+	              {5, 3, 0},
+	              {-3, 3, 0}}; // rim
+	const std::vector<Mesh::VIndex> inner{0, 1, 2, 3, 4, 7, 8, 9}; // the loop without the ear's c, f
+	for (std::size_t k = 0, j = 0; k < inner.size(); ++k) {
+		const Mesh::VIndex o = Mesh::VIndex(10 + j % 4);
+		m.faces.emplace_back(inner[(k + 1) % inner.size()], inner[k], o);
+		if (k % 2 == 1) {
+			++j;
+			m.faces.emplace_back(inner[(k + 1) % inner.size()], o, Mesh::VIndex(10 + j % 4));
+		}
+	}
+	m.faces.emplace_back(4, 7, 6); // the ear
+	m.faces.emplace_back(4, 6, 5);
+	m.ListHalfEdges();
+	ASSERT_TRUE(m.ValidateHalfMesh());
+	ASSERT_EQ(CountBoundaryLoops(m), 2u);
+	EXPECT_EQ(m.CloseHoles(30), 0u); // the rim outlines the component
+	EXPECT_TRUE(m.ValidateHalfMesh());
+	EXPECT_EQ(CountBoundaryLoops(m), 2u);
 }
 
 } // namespace

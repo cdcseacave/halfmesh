@@ -245,7 +245,7 @@ struct ParametrizeParams
 //   - `numCharts`: number of charts.
 //   - `params`: honors `method` and `flattenIterations`.
 //
-// Side effects: ensures mesh.halfMesh is populated; fills mesh.faceTexcoords
+// Side effects: syncs mesh.faces if deferred; fills mesh.faceTexcoords
 // (resized to faces*3). All produced UVs are finite. A flat (planar) chart is
 // flattened near-isometrically (≈0 distortion); SLIM charts are flip-free.
 void ParametrizeCharts(Mesh& mesh, const std::vector<unsigned>& faceChart,

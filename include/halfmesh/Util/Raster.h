@@ -80,21 +80,28 @@ void RasterizeTriangleBary(const Eigen::Matrix<T, 2, 1>& v1,
                            bool conservative = false)
 {
 	const T area = EdgeFunction(v1, v2, v3);
-	if (area == T(0))
-		return; // degenerate (collinear) triangle
+	if (!std::isfinite(area) || area == T(0))
+		return; // degenerate (collinear) or non-finite triangle
 	if (cull && area <= T(0))
 		return;
 	const T invArea = T(1) / area;
 
 	// Bounding box of the triangle, clipped to the image and the row band.
+	const int rowLo = std::max(0, yLo);
+	const int rowHi = std::min(height, yHi) - 1;
+	if (width <= 0 || rowLo > rowHi)
+		return;
 	const T minx = std::min({v1.x(), v2.x(), v3.x()});
 	const T maxx = std::max({v1.x(), v2.x(), v3.x()});
 	const T miny = std::min({v1.y(), v2.y(), v3.y()});
 	const T maxy = std::max({v1.y(), v2.y(), v3.y()});
-	const int x0 = std::max(0, static_cast<int>(std::floor(minx)));
-	const int x1 = std::min(width - 1, static_cast<int>(std::ceil(maxx)));
-	const int y0 = std::max({0, yLo, static_cast<int>(std::floor(miny))});
-	const int y1 = std::min({height - 1, yHi - 1, static_cast<int>(std::ceil(maxy))});
+	const T pad = conservative ? T(1) : T(0);
+	if (!(maxx >= -pad && minx <= static_cast<T>(width - 1) + pad && maxy >= static_cast<T>(rowLo) - pad && miny <= static_cast<T>(rowHi) + pad))
+		return;
+	const int x0 = std::max(0, static_cast<int>(std::floor(std::clamp(minx, T(-1), static_cast<T>(width)))));
+	const int x1 = std::min(width - 1, static_cast<int>(std::ceil(std::clamp(maxx, T(-1), static_cast<T>(width)))));
+	const int y0 = std::max(rowLo, static_cast<int>(std::floor(std::clamp(miny, static_cast<T>(rowLo - 1), static_cast<T>(rowHi + 1)))));
+	const int y1 = std::min(rowHi, static_cast<int>(std::ceil(std::clamp(maxy, static_cast<T>(rowLo - 1), static_cast<T>(rowHi + 1)))));
 
 	// Per-pixel weight b_i = E_i * invArea, where E_i is the UNNORMALIZED edge
 	// function (affine in x, y). Evaluate E1,E2,E3 fresh at each row's x0, then

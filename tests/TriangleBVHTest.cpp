@@ -333,3 +333,13 @@ TEST(TriangleBVHTest, NearestPointMatchesBruteForceMeshPly)
 		EXPECT_NEAR(r.dist, b.dist, 1e-3f) << "q=" << q;
 	}
 }
+
+TEST(TriangleBVHTest, NaNVertexCoordsBuildWithoutUB)
+{
+	Mesh mesh = BuildGridMesh(6);
+	mesh.vertices[0].x() = std::numeric_limits<float>::quiet_NaN();
+	mesh.vertices[mesh.vertices.size() / 2].y() = std::numeric_limits<float>::quiet_NaN();
+	const TriangleBVH bvh(mesh);
+	const auto nn = bvh.NearestPoint(Mesh::Vertex(3.f, 1.f, 3.f));
+	EXPECT_TRUE(nn.IsValid());
+}

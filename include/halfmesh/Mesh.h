@@ -106,8 +106,29 @@ class Mesh
 	// whole set parallel to `vertices` instead of naming one array at a time.
 	// Positions stay with the caller: the removers need the vacated slot for their
 	// own bookkeeping, and the order they do it in differs.
-	// Mirror the vertices' swap-pop: move the last entry into `idx` and shrink.
-	void VertexAttributesSwapPop(VIndex idx);
+	// Layout of faceTexcoords / faceTexblobs, keyed by face or by vertex
+	// (ToTexCoordPerVertex). A remover classifies it once, before shrinking
+	// anything, and carries it through: sizes probed mid-loop misread an array
+	// once a shrinking count happens to match the other layout. A tie at entry
+	// goes to the primary per-face layout (V == 3F for UVs; V == F for blobs,
+	// unless the UVs are per vertex, which the blobs then follow).
+	enum class TexKeying : uint8_t {
+		None,
+		Face, // per corner for the UVs, per face for the blobs
+		Vertex,
+	};
+	struct TexLayout
+	{
+		// no member initializers: `{}` value-initializes both to None, and an
+		// initializer would bar `TexLayout{}` as a default argument in this class
+		TexKeying uvs;
+		TexKeying blobs;
+	};
+	TexLayout ClassifyTexLayout() const;
+	// Mirror the vertices' swap-pop: move the last entry into `idx` and shrink
+	// (the texture arrays too, where `tex` says they are per vertex). A half-edge
+	// native op passes `{}`: it drops the texture arrays in InvalidateFaces().
+	void VertexAttributesSwapPop(VIndex idx, TexLayout tex);
 	// Append a copy of `source`'s entries, for a vertex split.
 	void VertexAttributesAppendFrom(VIndex source);
 	// Drop the attributes that moving a vertex invalidates; call this from any
@@ -443,8 +464,11 @@ class Mesh
 	// closed boundary loops created by that removal using Liepa triangulation.
 	// The patch is not refined, so no vertex is added: this path decimates, and
 	// the vertex count is guaranteed to shrink. Pre-existing holes are never
-	// filled; a removed region touching an existing boundary remains open.
-	// Returns the number of newly created holes filled.
+	// filled; a removed region touching an existing boundary remains open, and
+	// so does a created loop that outlines its own connected component (the
+	// CloseHoles rule: removing a tetrahedron's apex leaves its base triangle).
+	// Regions meeting at a single vertex are filled as in CloseHoles, with the
+	// split vertex welded back. Returns the number of newly created holes filled.
 	unsigned RemoveVerticesAndFill(std::vector<VIndex>);
 	// remove duplicate faces (referencing the same vertices)
 	//  - removeBothFaces: it is recommended that the input mesh to be manifold
@@ -474,6 +498,8 @@ class Mesh
 
 	private:
 	bool RemoveFacesHalfEdgeImpl(std::vector<FIndex>&, std::vector<VIndex>& removedVerts, std::vector<VIndex>& splitSrcVerts);
+	// RemoveFaces with the texture layout its caller classified before shrinking
+	void RemoveFacesImpl(std::vector<FIndex>&, bool updateLists, TexLayout tex);
 
 	public:
 	// removes all faces outside the given oriented bounding-box
@@ -487,6 +513,8 @@ class Mesh
 	//      the average vector from the non manifold vertex to the barycenter
 	//      of the incident faces (0 - duplicate only)
 	//  - duplicatedVertices: return the indices of the duplicated vertices
+	// split copies inherit the source's per-vertex attributes; moving vertices
+	// (thMoveDuplicate > 0) clears faceNormals and vertexNormals
 	// return number of fixes performed
 	unsigned FixNonManifold(float thMoveDuplicate = 0.01f, std::vector<VIndex>* duplicatedVertices = NULL);
 
@@ -514,7 +542,8 @@ class Mesh
 	// of it along its normal spans occluded space (a lid across an open box, a sheet
 	// under a chassis), whereas a real surface that is merely sampled coarsely has
 	// nothing behind it. Probe points are placed on both sides of the centroid at
-	// 0.5, 1, 2, ..., reach x the longest edge; the face is capped when the surface
+	// 0.5, 1, 2, ..., reach x the longest edge (farther out, once a probe's radius
+	// passes 4 edges, every half radius); the face is capped when the surface
 	// nearest to some probe lies within cone x that probe's distance (a cone around
 	// the normal, so a hole in the surface behind does not hide it). Edge length alone
 	// cannot tell the two apart; this test does (factor, reach or cone <= 0 disables;
@@ -605,7 +634,12 @@ class Mesh
 	// (vector area >= 3/4 of the component's area: an isolated triangle, a flat
 	// fragment), whose fill would lay a copy of the component back to back on it;
 	// by the same rule a large hole in a thin washer and the missing side of a
-	// shallow shell stay open, whatever maxHoleEdges. Filling invalidates the texture attributes (the new faces have no authored
+	// shallow shell stay open, whatever maxHoleEdges. A loop that passes twice
+	// through one point (holes meeting at a vertex that a native removal split
+	// into coincident copies) is filled lobe by lobe and the copies are welded
+	// back into one vertex; each weld moves the last vertex into the freed slot.
+	// Copies are matched by position, so vertices left unwelded there weld too.
+	// Filling invalidates the texture attributes (the new faces have no authored
 	// UVs), so they are cleared.
 	//  - maxHoleEdges: largest hole to fill, in boundary edges (0 is a no-op)
 	//  - holesFaces: optionally receives the new face indices, per successfully
@@ -686,7 +720,10 @@ class Mesh
 		float minAdaptiveMult{1};
 		float maxAdaptiveMult{1};
 
-		float thCreaseCosAngle{std::cos(D2R(20.f))}; // min angle to be considered crease: two faces with normals diverging more than th share a crease edge
+		// min angle to be considered crease: two INPUT faces with normals diverging more
+		// than th share a crease edge (tested on the input, never on the coarser mesh
+		// being built, whose dihedrals grow on any curved surface)
+		float thCreaseCosAngle{std::cos(D2R(20.f))};
 
 		bool checkSurfDist{false};
 		float maxSurfDist{0.f};
@@ -697,11 +734,15 @@ class Mesh
 		// target edge length is used everywhere. When adapt=true, a per-vertex
 		// target is derived from local curvature: high-curvature regions get
 		// shorter edges, flat regions longer ones, so the same surface fidelity is
-		// reached with fewer triangles. approxError is the target geometric
-		// deviation (0 => derived from edgeMinLength); min/maxAdaptiveMult
-		// clamp the per-vertex target to [mult*L] of the base length L (both 1 =>
-		// uniform).
+		// reached with fewer triangles. min/maxAdaptiveMult clamp the per-vertex
+		// target to [mult*L] of the base length L (both 1 => uniform).
 		bool adapt{false};
+		// The geometric deviation the remesh may introduce (0 => a tenth of
+		// edgeMinLength). It sets the adaptive sizing, and in every mode two crease
+		// vertices closer than the collapse threshold, neither free to move, merge
+		// when the kept one lies within it of every face around the other: relief
+		// below it is noise, above it a feature. Raising it thins a rough scan, whose
+		// crowded creases hold the input resolution, and costs relief of that size.
 		float approxError{0.f};
 
 		// Caller-supplied sizing field: a per-vertex target edge length over any
@@ -787,6 +828,9 @@ class Mesh
 		unsigned splitCount{0};
 		unsigned collapseCount{0};
 		unsigned flipCount{0};
+		// non-boundary vertices smoothing does not move freely after the last pass: on
+		// a crease (sliding or locked) or a locked cone point
+		unsigned featureVertices{0};
 		double splitSeconds{0};
 		double collapseSeconds{0};
 		double tagSeconds{0};
