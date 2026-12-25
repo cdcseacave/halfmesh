@@ -27,9 +27,27 @@ The `Mesh` class is split across several TUs by concern:
   RemoveLongEdgeFacesCapped (probes on a TriangleBVH), RemoveSpuriousComponents,
   RemoveSpikes. Repair entry points that work on both representations dispatch
   to an `*Arrays` / `*HalfEdge` arm.
-- `MeshSimplify.cpp` — `Mesh::Simplify`: QEM edge-collapse decimation (priority/exact mode
-  and the fast threshold-sweep mode; setup is parallelized); the file has explanatory comments
-  on the QEM math, the boundary discontinuity quadric, and the swap-with-last compaction.
+- `Repair.cpp` — `RepairArrays` / `Mesh::Repair`: order-stable weld, degenerate and
+  duplicate face drop, non-manifold vertex split and unreferenced vertex drop.
+- `FanSplit.h` — internal `FanSplitter`: groups the face corners at a vertex into fans
+  (used by `Repair.cpp`).
+- `RepairShared.h` — internal `ComputeWeldRepresentatives`, shared by `Repair.cpp` and
+  `MeshRepair.cpp`.
+- `MeshSimplify.cpp` — `Mesh::Simplify`: the unbounded QEM edge-collapse decimation on the
+  half-edge structure (priority/exact mode and the fast threshold-sweep mode; setup is
+  parallelized), and the dispatch of bounded / locked runs to `SimplifyArrays`; the file has
+  explanatory comments on the QEM math.
+- `Decimator.h` / `.cpp` — internal bounded QEM kernel on one manifold part
+  (`detail::Decimate`): quadric and distance bounds, locks, open-boundary rule, shape
+  guards. The distance bound (`DistanceBound`) samples the input against the new fan,
+  certifies each new edge against the reference BVH, and tests a turned face at an open
+  edge whole. Single-threaded.
+- `MeshSimplifyDriver.cpp` — `SimplifyArrays`: repair, locks and tolerances, one kernel on
+  the whole mesh or spatial parts in parallel plus a second round across their borders
+  (`DecimateRegion`: chunks of the border strip in parallel, then the rings around the
+  vertices the chunks shared).
+- `MeshPiece.cpp` — `Mesh::DecimatePiece`: repair, hole closing, component removal and
+  bounded `Simplify` as one call, carrying the per-vertex arguments through the stages.
 - `MeshRemesh.cpp` — `RemeshIsotropic` (flip/collapse/relocate/refine + fairing); parallel
   tangential smoothing, surface queries run on the BVH. Shared helpers in `MeshRemeshShared.{h,cpp}`.
 - `MeshHoles.cpp` — `CloseHoles` via Liepa min-weight triangulation (O(n^3) DP) + refine +
@@ -56,7 +74,8 @@ The `Mesh` class is split across several TUs by concern:
 - `TriangleBVH.cpp` — binned-SAH BVH build with a bounded traversal stack; nearest-point/ray
   queries take an optional `max_dist` bound and `NearestPoint` a `hint_face` warm start.
 - `ParallelFor.h` — internal shared parallel-for pool helper (`ParallelForPool`) used by the
-  parallel phases above.
+  parallel phases above, and `ParallelForEach` for items of uneven cost (one index at a
+  time, so a long item does not hold back the rest of a block).
 - `ChartFlattenCache.h` — internal flip-repair→`ParametrizeCharts` flatten-artifact
   bridge (cache keyed by chart face-identity); consumed inside `GenerateAtlas` /
   `Parametrize` only.

@@ -19,8 +19,8 @@ Quick index:
 | [Mesh container](#mesh-container) | `Mesh` | `Mesh.h` | all |
 | [Volume, watertightness, join, extraction](#volume-watertightness-join-and-extraction) | `Mesh::ComputeVolume`, `IsWatertight`, `Join`, `SubMesh` | `Mesh.h` | — |
 | [PLY / glTF / OBJ I/O](#ply--gltf--obj-io) | `Mesh::Load` / `Mesh::Save` | `Mesh.h` | all |
-| [Repair & cleaning](#repair--cleaning) | `Mesh::RemoveDuplicateVertices`, `FixNonManifold`, … | `Mesh.h` | `Decimate.cpp` preamble |
-| [QEM decimation](#qem-decimation) | `Mesh::Simplify` | `Mesh.h` | `Decimate.cpp` |
+| [Repair & cleaning](#repair--cleaning) | `Mesh::Repair`, `RepairArrays`, `RemoveDuplicateVertices`, … | `Mesh.h`, `Arrays.h` | `Decimate.cpp` preamble |
+| [QEM decimation](#qem-decimation) | `Mesh::Simplify`, `SimplifyArrays`, `Mesh::DecimatePiece` | `Mesh.h`, `Arrays.h` | `Decimate.cpp` |
 | [Isotropic remeshing](#isotropic-remeshing) | `Mesh::RemeshIsotropic` | `Mesh.h` | `Remesh.cpp` |
 | [Smoothing](#smoothing) | `Mesh::Smooth`, `SmoothTaubin`, `SmoothHCLaplacian` | `Mesh.h` | `Smooth.cpp` |
 | [Hole filling](#hole-filling) | `Mesh::CloseHoles`, `Mesh::RemoveVerticesAndFill` | `Mesh.h` | — |
@@ -297,6 +297,24 @@ Implementation: `src/MeshIO.cpp` (PLY, glTF), `src/MeshIOOBJ.cpp` (OBJ).
 Everything needed to turn scanner/photogrammetry output into a mesh the
 half-edge core accepts:
 
+- `Mesh::Repair(const RepairParams& = {}, RepairStats* = nullptr)` — the whole
+  repair in one order-stable pass; returns the number of copies appended.
+  `RepairParams` switches each step, run in this order: `weldVertices` (with
+  `weldEpsilon`; 0 = bit-equal, -0 == +0), `dropDegenerateFaces` (repeated
+  index), `dropDuplicateFaces` (any winding, the first stays),
+  `splitNonManifold` (one copy per further fan, at the same position) and
+  `dropUnreferencedVertices`. `displace` (default 0) moves split vertices and
+  their copies toward the mean of their neighbours, so a later weld by position
+  does not merge them again. `threads` (0 = all) does not change the result.
+  `RepairStats` counts what each step did. Survivors keep their relative order,
+  copies are appended, and attributes and origin maps follow.
+- `RepairArrays(vertices, faces, params)` (`Arrays.h`) — the same over spans,
+  for data held outside a `Mesh`. `RepairResult` holds the new `vertices` and
+  `faces`, `vertexOrigins`, `faceOrigins` and `stats`; when `unchanged` is set
+  the arrays are empty and the input is its own repair. Every face index must
+  address a vertex.
+- `BuildHalfEdges()` — build connectivity only if no repair is needed; returns
+  false and leaves the mesh untouched otherwise.
 - `RemoveDuplicateVertices(epsilon)` — weld coincident vertices; `0` = exact
   bit match, `>0` = grid snap.
 - `RemoveDegenerateFaces(thArea)` (+ iterated overload) — drop faces with
@@ -308,6 +326,10 @@ half-edge core accepts:
   displaced toward the incident-face barycenter). A no-op once `halfMesh`
   exists: the structure cannot represent what it fixes.
 - `RemoveSmallComponents(minComponentSize)` — floater removal by face count.
+  `RemoveSmallComponents(const ComponentParams&)` takes `minFaces`, `minArea`
+  and a per-vertex `keep` mask: a component is removed when it is below every
+  limit that is set (0 is not set) and touches no `keep` vertex. A mesh of a
+  single component is left as it is.
 - `RemoveLongEdgeFaces(factor)` — drop faces with an edge longer than
   `percentile95(edgeLength) * factor`, a global threshold over the mesh's own
   edge-length distribution.
@@ -337,8 +359,8 @@ half-edge core accepts:
 - `RemoveSpikes(maxIterations)` — drop vertices incident to at most one face
   (an isolated vertex or a dangling triangle's tip) together with that face,
   repeating until stable.
-- `ListHalfEdgesSafe()` — the whole ingest pipeline in one call, followed by the
-  half-edge build.
+- `ListHalfEdgesSafe()` — `Repair` without the weld, followed by the half-edge
+  build.
 
 `RemoveUnreferencedVertices`, `RemoveDegenerateFaces` and `RemoveSpikes`
 **dispatch by representation** and never force a transition in either
@@ -352,9 +374,40 @@ half-edge arm applies only validity-preserving collapses and cap flips.
 Note that every half-edge consumer (`Simplify`, `RemeshIsotropic`,
 `CloseHoles`, `SegmentCharts`, the smoothers) builds connectivity via
 `ListHalfEdges()`, which detects non-manifold input and auto-repairs it with a
-logged warning — a geometry-preserving *mutation* (weld, split bow-ties, drop
-self-edge faces, prune unreferenced vertices). Callers holding external
-per-vertex/per-face arrays must re-map them afterwards.
+logged warning — a *mutation* that moves no vertex and does not weld: it drops
+self-edge and duplicate faces, splits non-manifold vertices into copies at the
+same position and prunes unreferenced vertices, keeping the order of what stays.
+Call `BuildHalfEdges()` first to refuse such input, or `TrackOrigins()` to
+follow it.
+
+**Origin maps.** `TrackOrigins()` starts `vertexOrigins` and `faceOrigins` as
+the identity; from then on entry `i` names the element, as it was at that call,
+that element `i` is. Elements created later are `math::NO_ID`, the copy of a
+split vertex carries its source's origin, and the pieces of a split face carry
+that face's origin. `TracksOrigins()` tests for tracking, `ClearOrigins()` stops
+it.
+
+What each operation does to its input (half-edge operations on non-manifold
+input run the implicit repair first):
+
+| Operation | Moves existing vertices | Renumbers | Keeps relative order | Origin maps |
+|---|---|---|---|---|
+| `Repair` | only with `displace > 0` | closes gaps, appends copies | yes | kept |
+| implicit repair (`ListHalfEdges`, `ListHalfEdgesSafe`) | no | closes gaps, appends copies | yes | kept |
+| `BuildHalfEdges` | no | no | yes | unchanged |
+| `RemoveDuplicateVertices` | no | closes gaps | yes | kept |
+| `RemoveFaces`, `RemoveFacesOutside`, `RemoveDuplicateFaces`, `RemoveDegenerateFacesArrays` | no | faces, swap-with-last | vertices yes, faces no | kept |
+| `RemoveVertices`, `RemoveUnreferencedVertices`, `RemoveSpikes` | no | swap-with-last | no | kept |
+| `RemoveDegenerateFacesHalfEdge` | with `thArea > 0` | swap-with-last | no | kept, a moved survivor `NO_ID` |
+| `FixNonManifold` | only with `thMoveDuplicate > 0` (default 0.01) | appends copies | yes | kept |
+| `RemoveFacesHalfEdge`, `RemoveSmallComponents`, `RemoveSpuriousComponents`, `RemoveLongEdgeFaces*` | no | swap-with-last, appends pinch copies | no | kept |
+| `CloseHoles`, `RemoveVerticesAndFill` | no | appends fill elements, swap-with-last on removal or weld | no | kept, new elements `NO_ID` |
+| `SubdivideFaces` | no | appends, replaces split faces | vertices yes, faces no | kept, pieces inherit |
+| `Simplify` | yes | yes (closes gaps, reorders) | no | kept, a vertex at a new position is `NO_ID` |
+| `DecimatePiece` | yes | yes | no | kept, a fill vertex or a vertex at a new position is `NO_ID` |
+| `Smooth`, `SmoothHCLaplacian`, `SmoothTaubin` | yes | no | yes | kept |
+| `RemeshIsotropic` | rebuilds the surface | yes | no | cleared |
+| `Join` | no | appends | yes | appended elements `NO_ID`; cleared when joining onto an empty mesh |
 
 Implementation: `src/MeshRepair.cpp`.
 
@@ -367,13 +420,14 @@ after an `untextured-only` operation.
 
 | Public processing method | Policy |
 |---|---|
+| `Repair` | attribute-preserving (bonus; `displace > 0` clears normals) |
 | `RemoveDuplicateVertices`, `RemoveDuplicateFaces`, `RemoveFaces`, `RemoveVertices`, `RemoveFacesOutside` | attribute-preserving (bonus; vertex colors and face-keyed arrays remap in lockstep) |
 | `RemoveUnreferencedVerticesArrays`, `RemoveDegenerateFacesArrays`, `RemoveSpikesArrays` | attribute-preserving (bonus) |
 | `RemoveUnreferencedVertices`, `RemoveDegenerateFaces`, `RemoveSpikes` | representation-dependent: array arm preserves as a bonus; native arm is untextured-only |
 | `ECollapse`, `RemoveFacesHalfEdge`, `RemoveUnreferencedVerticesHalfEdge`, `RemoveDegenerateFacesHalfEdge`, `RemoveSpikesHalfEdge` | untextured-only |
 | `RemoveSmallComponents`, `RemoveLongEdgeFaces`, `RemoveLongEdgeFacesLocal`, `RemoveLongEdgeFacesCapped`, `RemoveSpuriousComponents`, `RemoveVerticesAndFill`, `CloseHoles` | untextured-only |
 | `FixNonManifold`, `ListHalfEdgesSafe` | untextured-only ingest repair |
-| `Simplify`, `RemeshIsotropic` | untextured-only |
+| `Simplify`, `DecimatePiece`, `RemeshIsotropic` | untextured-only |
 | `Smooth`, `SmoothHCLaplacian`, `SmoothTaubin` | attribute-preserving (bonus; positions move, topology/UVs/colors stay, cached face normals clear) |
 
 ## QEM decimation
@@ -381,6 +435,7 @@ after an `untextured-only` operation.
 ```cpp
 void Mesh::Simplify(float decimateRatio, float minEdgeLength = 0.f, float aggressiveness = 0.f);
 void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressiveness, std::span<float> vertexMaxError);
+void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result = nullptr);
 ```
 
 Garland–Heckbert quadric-error-metric edge collapse with boundary/silhouette
@@ -396,26 +451,121 @@ preservation (discontinuity quadrics at ×3 weight).
   sweep**, multiplying the error threshold by this factor per pass — the right
   choice for very large reductions.
 - `vertexMaxError` (exact mode only): a per-vertex squared-distance bound on
-  the collapse error, in/out over any contiguous `float` buffer: no copy, and
-  on return its first `vertices.size()` entries are the surviving vertices'
-  bounds. An edge collapses only while the mean squared distance of its optimal
-  point to the planes of its merged quadric stays within the smaller bound of
-  its endpoints; zero, a negative value or NaN locks a vertex; with a face
-  target the decimation stops at whichever comes first. A wrong-sized buffer,
-  or one passed with `minEdgeLength`/`aggressiveness`, is refused with a
-  warning and the decimation runs unbounded. This is what makes a tolerance
-  stated in image pixels expressible: `(tolerance * footprint_v)^2`.
+  the collapse error, in/out over any contiguous `float` buffer: on return its
+  first `vertices.size()` entries are the surviving vertices' bounds. It runs as
+  `Simplify(const SimplifyParams&)` below; with a face target the decimation
+  stops at whichever comes first. A wrong-sized buffer, or one passed with
+  `minEdgeLength`/`aggressiveness`, is refused with a warning and the
+  decimation runs unbounded.
 - Topology is preserved: collapses that would break manifoldness are skipped,
-  so adversarial input has a reachable floor above the target (a warning is
-  logged). The header documents the repair pre-pass that dissolves the
-  phantom triangles causing this.
-- Destroys optional attributes (`ReleaseOptional()`): decimation is
-  geometry-only; regenerate UVs afterwards with the atlas pipeline.
+  so adversarial input has a reachable floor above the target (the unbounded
+  path logs a warning). The header documents the repair pre-pass that dissolves
+  the phantom triangles causing this.
+- Destroys optional attributes: decimation is geometry-only; regenerate UVs
+  afterwards with the atlas pipeline.
+
+### Bounded and locked decimation
+
+`Mesh::Simplify(params, result)` with a bound or a lock harvests the faces, runs
+`SimplifyArrays` (`Arrays.h`) over the arrays and leaves the half-edge structure
+empty; vertex colors and normals and the face attributes are dropped, the origin
+maps follow. With neither it is `Simplify(params.target)`. `SimplifyArrays`
+takes the caller's spans directly, returns new arrays with `vertexOrigins` and
+`faceOrigins`, and reads the input in place unless it has to repair it (no weld,
+no vertex moved; `repair = false` refuses such input instead).
+
+`SimplifyParams`:
+
+- `target`: as `decimateRatio`; the default 1 leaves the bound as the only
+  stopping rule.
+- `vertexMaxError`: one squared distance per vertex, read-only. A collapse is
+  held to the smaller bound of its endpoints; zero, a negative value or NaN
+  locks a vertex. A tolerance stated in image pixels is
+  `(tolerance * footprint_v)^2`.
+- `bound`: `ErrorBound::Quadric` (default, fast) holds the mean squared distance
+  of the new point to the planes of the input faces merged at it within the
+  bound. The planes that hold an open edge in place order and place the
+  collapses and are not part of that mean. It is not a distance guarantee: a
+  thin fold can vanish within it.
+  `ErrorBound::Distance` measures input and output against each other: every
+  input vertex and the quarter points of every input edge against the faces that
+  replace them, and every new edge, along its whole length, against the input.
+  A new face that touches an open edge and is turned more than 15 degrees
+  against the input under one of its corners is tested whole: there the input
+  may end below the face while other sheets still cover its edges. The inside
+  of any other new face, the inside of an input face, and the rest of an input
+  edge between its quarter points, is not measured. Each vertex is held to the
+  smallest bound among its own and its neighbours'. It keeps more faces and
+  takes several times longer.
+- `vertexError`: the error an earlier pass spent at each vertex (squared), so
+  that the passes together stay within the bound. `SimplifyResult::vertexError`
+  returns it and `maxError` the largest ratio of a measured distance to its
+  tolerance (distance bound only, never above 1). The distance bound and
+  `vertexError` need `vertexMaxError`.
+- `locked`: nonzero locks. The vertex stays at its exact position and an edge
+  between two locked vertices is never removed. An unlocked neighbour may
+  collapse onto it unless that would join two locked vertices by a new edge.
+- `lockBoundary` (every vertex on an open edge) and `lockBoundaryMask` (only the
+  selected open-edge vertices, such as a cut shared with another piece). With
+  locks alone the target is the stopping rule, and `target == 1` is the
+  identity.
+- Guards, 0 disables each: `maxNormalChange` (75 degrees) rejects a collapse
+  that turns a surviving face by more; `minAngle` (5 degrees) rejects one whose
+  smallest new angle is below the limit and below the smallest angle of the
+  faces it replaces. `regularize` (1e-3) places a merged vertex near its edge
+  where the planes leave it free; the bound is tested without it.
+- `partFaces`, `threads`: see below.
+
+A vertex on an open edge never moves. It leaves only by a collapse along the
+boundary, while the input vertices its new open edge replaces stay within their
+bound of it. A closed tetrahedron is left as it is.
+
+Each per-vertex argument is empty or has one entry per vertex of the mesh as
+passed in; on non-manifold input the copies take their sources' entries.
+`Mesh::Simplify` refuses a wrong size with a warning and leaves the mesh
+untouched. `SimplifyResult::vertexMaxError` returns each surviving vertex's
+bound, the smallest among its own and those of the vertices that merged onto it
+(also for a vertex a mask locked, which a later pass may free), empty without a
+bound.
+
+A run without a face target on a mesh of at least three parts of `partFaces`
+faces (0 = the default) is cut into spatial parts. They are decimated in
+parallel with their borders frozen, and a second round continues across the
+borders. That round is cut in turn: the pieces of the strip around the borders
+run in parallel with the vertices they share frozen, and a last pass goes around
+those vertices. The cuts depend on the input and `partFaces` alone, so `threads`
+(0 = all) changes the time, never the result.
+
+### Pieces of a larger mesh
+
+`Mesh::DecimatePiece(params, result)` is the post-process of one piece (a tile,
+or the strip around a cut): `Repair`, `CloseHoles`, `RemoveSmallComponents` and
+the bounded `Simplify`, in that order, with one half-edge build for the two
+middle stages. `PieceParams` holds `repair`, `closeHoles`, `holes`,
+`components` and `simplify`. Every per-vertex argument of every stage is indexed
+by the mesh as passed in and follows the vertices through the stages; a vertex a
+hole fill adds takes the smallest positive bound of its hole's rim (locked when
+the rim has none) and no mask selects it. `PieceResult` adds `holesClosed` and
+`componentsRemoved` to `SimplifyResult`. A wrong-sized argument, or a distance bound or spent error
+without a bound, is refused with a warning and the mesh is left untouched.
+
+To decimate pieces that share a cut, lock the cut in each piece's own pass
+(`lockBoundaryMask`), weld the pieces, and run `DecimatePiece` on the strip of
+faces around the cut with `holes.only` = the vertices the rest of the mesh does
+not hang on, `simplify.locked` = the ones it does, and `simplify.vertexError` =
+what the pieces' passes spent. The weld, the choice of the strip and the bound
+of each strip vertex are the caller's; the finish never needs more than the
+strip, and its origin maps (`TrackOrigins()`) say which elements survived. Under
+the distance bound the pieces usually leave little of the budget at the cut, so
+the seam pass removes few vertices there unless the pieces were given only part
+of the bound.
 
 Supporting machinery: `TQuadric` ([`Quadric.h`](../include/halfmesh/Quadric.h))
 and the indexed mutable heap `TPriorityQueue`
 ([`PriorityQueue.h`](../include/halfmesh/PriorityQueue.h)).
-Implementation: `src/MeshSimplify.cpp` · example: `examples/Decimate.cpp`.
+Implementation: `src/MeshSimplify.cpp` (unbounded), `src/MeshSimplifyDriver.cpp`
+and `src/Decimator.cpp` (bounded and locked), `src/MeshPiece.cpp` · example:
+`examples/Decimate.cpp`.
 
 ## Isotropic remeshing
 
@@ -510,6 +660,8 @@ at a glance).
 ```cpp
 unsigned Mesh::CloseHoles(unsigned maxHoleEdges = 30,
                           std::vector<std::vector<FIndex>>* holesFaces = NULL);
+unsigned Mesh::CloseHoles(const CloseHolesParams& params,
+                          CloseHolesResult* result = nullptr);
 unsigned Mesh::RemoveVerticesAndFill(std::vector<VIndex> vertexRemoves);
 ```
 
@@ -522,7 +674,17 @@ The Liepa 2003 pipeline (structure follows the pmp-library implementation):
 3. **Fair** — bi-Laplacian (k=2) cotangent fairing solved with Eigen
    `SimplicialLDLT`, falling back to a k=1 graph Laplacian.
 
-`maxHoleEdges` is a **size** threshold, not a count: every boundary loop
+`CloseHolesParams` sets the limits in world units as well: `maxHoleEdges`,
+`maxPerimeter` (rim length) and `maxDiameter` (the distance of the two rim
+vertices furthest apart, whichever way the hole is turned). A hole stays open when any limit that is set is exceeded; 0 is not set, so
+the default fills every hole. `exclude` (a loop with any rim vertex set stays
+open) and `only` (every rim vertex must be set) are per-vertex masks over the
+mesh as passed in. `fill` stops after step 1 (`Triangulate`) or step 2
+(`Refine`), or runs all three (`RefineAndFair`, the default). `CloseHolesResult`
+lists, per closed hole, the added faces and the rim. The physical limits keep
+meaning the same before and after decimation, which an edge count does not.
+
+In the positional overload `maxHoleEdges` is a **size** threshold, not a count: every boundary loop
 spanned by at most that many edges is filled, so a scan's large open outer
 boundary stays open while its small gaps are patched (`0` is a no-op; pass a
 large cap to fill everything). Loops that repeat a vertex are not triangulable
@@ -811,8 +973,9 @@ caches and octree are derived data and are not copied.
 
 ## Threading & determinism
 
-Parallel phases (remeshing, simplification setup, smoothing, per-chart
-flattening, hole filling, texture decode/encode, bake row bands) run on
+Parallel phases (remeshing, simplification setup, the parts of a large bounded
+decimation, smoothing, per-chart flattening, hole filling, texture
+decode/encode, bake row bands) run on
 locally-created `BS::light_thread_pool` pools; the bake additionally accepts
 `BakeParams::numThreads`. **Determinism is a hard invariant**: every parallel
 region is a pure map into disjoint slots, floating-point scatter/accumulation

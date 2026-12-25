@@ -232,6 +232,21 @@ target_link_libraries(mesh_repair_test PRIVATE
 )
 halfmesh_discover_tests(mesh_repair_test)
 
+# repair_test: RepairArrays / Mesh::Repair, the implicit repair, origin maps
+add_executable(repair_test RepairTest.cpp)
+target_include_directories(repair_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/corpus
+    ${CMAKE_CURRENT_SOURCE_DIR}/metrics
+)
+target_link_libraries(repair_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    halfmesh_corpus
+    halfmesh_metrics
+    halfmesh::halfmesh
+)
+halfmesh_discover_tests(repair_test)
+
 # mesh_simplify_test: QEM decimation + RoundCast parity
 add_executable(mesh_simplify_test MeshSimplifyTest.cpp)
 target_include_directories(mesh_simplify_test PRIVATE

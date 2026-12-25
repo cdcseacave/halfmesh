@@ -96,6 +96,25 @@ class HalfMesh
 	std::vector<VIndex> heVertices; // map half-edges to vertex indices (all valid)
 	std::vector<FIndex> heFaces; // map half-edges to face indices (invalid only for border edges)
 
+	// Optional caller-owned array kept parallel to the faces: every operation that
+	// removes a face mirrors its swap-with-last, an added face appends NO_ID, the
+	// faces an edge split creates append the value of the face they are cut from,
+	// and a rolled-back addition truncates. Build and Clear leave it alone. A copy
+	// of the structure does not take the pointer along (the array it names belongs
+	// to the source's owner), so the owner arms it again before mutating a copy.
+	struct FaceMirror
+	{
+		std::vector<FIndex>* values{nullptr};
+		FaceMirror() = default;
+		FaceMirror(const FaceMirror&) noexcept {}
+		FaceMirror& operator=(const FaceMirror&) noexcept
+		{
+			values = nullptr;
+			return *this;
+		}
+	};
+	FaceMirror faceMirror;
+
 	HalfMesh() {}
 	explicit HalfMesh(const Mesh& mesh)
 	{

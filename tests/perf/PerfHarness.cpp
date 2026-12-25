@@ -405,6 +405,34 @@ TEST(PerfHarness, Simplify_800k)
 	EXPECT_LT(dt, MAX_WALL_SECONDS) << "Simplify_800k blew wall-clock bound";
 }
 
+// Bounded decimation cuts a large mesh into parts that fit the cache and run in
+// parallel. Whatever the machine, that must not be slower than one pass over
+// the whole mesh, and at the reduction a bound usually asks for (about ten to
+// one here) it must not cost faces: the borders of the parts cost a fixed
+// number, which only a much looser bound makes a large share of the result.
+TEST(PerfHarness, SimplifyBounded_800k_PartsBeatTheWholeMesh)
+{
+	unsigned actual = 0;
+	const halfmesh::Mesh m = hmtest::corpus::LargeMesh(LARGE_TARGET, &actual);
+	const auto box = m.ComputeAABBox();
+	const std::vector<float> bound(m.vertices.size(), 1e-10f * (box.max() - box.min()).squaredNorm());
+	halfmesh::SimplifyParams params;
+	params.vertexMaxError = bound;
+	auto t0 = Clock::now();
+	const size_t facesParts = halfmesh::SimplifyArrays(m.vertices, m.faces, params).faces.size();
+	const double dtParts = elapsedS(t0);
+	params.partFaces = 1u << 30;
+	t0 = Clock::now();
+	const size_t facesWhole = halfmesh::SimplifyArrays(m.vertices, m.faces, params).faces.size();
+	const double dtWhole = elapsedS(t0);
+	record("SimplifyBounded_800k", dtParts, actual);
+	record("SimplifyBoundedWhole_800k", dtWhole, actual);
+	std::cout << "  SimplifyBounded_800k: parts " << dtParts << " s (" << facesParts << " faces), whole " << dtWhole << " s (" << facesWhole << " faces)\n";
+	EXPECT_LT(facesParts, actual / 2);
+	EXPECT_LT(dtParts, dtWhole);
+	EXPECT_NEAR(static_cast<double>(facesParts), static_cast<double>(facesWhole), 0.03 * facesWhole);
+}
+
 TEST(PerfHarness, ScalingAssertion_Simplify)
 {
 	double t50 = -1, t200 = -1;

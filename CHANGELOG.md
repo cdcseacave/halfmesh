@@ -5,6 +5,146 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3]
+
+### Added
+
+- **Hole closing with a physical limit and masks:**
+  `Mesh::CloseHoles(const CloseHolesParams&, CloseHolesResult*)`. Limits by
+  boundary edges, rim perimeter and rim diameter, the distance of the two rim
+  vertices furthest apart (a hole stays open when any limit that is set is
+  exceeded), `exclude` / `only` vertex masks, `fill` (triangulate, refine,
+  refine and fair), `threads`, and per closed hole the added faces and the rim.
+  `CloseHoles(maxHoleEdges, holesFaces)` behaves as before.
+  **Python:** `close_holes()` gained keyword-only `max_perimeter`,
+  `max_diameter`, `exclude`, `only`, `fill` and `return_info`, and
+  `max_hole_edges` accepts `None` (no edge limit); `threads` is set by
+  `decimate_piece()` and `finish_seam()` and not exposed on `close_holes()`.
+- **Component removal by area, with a keep mask:**
+  `Mesh::RemoveSmallComponents(const ComponentParams&)` with `minFaces`,
+  `minArea` and `keep`. **Python:** `remove_small_components()` gained
+  keyword-only `min_area` and `keep`, and `min_faces` now defaults to 0.
+- **Array-level repair: `RepairArrays` and `Mesh::Repair(RepairParams,
+  RepairStats*)`** (`Arrays.h`). Weld coincident vertices (bit-equal, or within
+  `weldEpsilon`), drop degenerate faces, drop duplicate faces (the first copy
+  stays), give every fan of a non-manifold vertex its own copy at the same
+  position, and drop unreferenced vertices; each step has a switch. Survivors
+  keep their relative order, copies are appended at the end, and the parallel
+  result does not depend on the thread count. `displace` (default 0) moves
+  split vertices and their copies toward the mean of their neighbours.
+- **`Mesh::BuildHalfEdges()`** builds the half-edge structure only for input
+  that needs no repair: it returns false and leaves the mesh untouched
+  otherwise.
+- **Origin maps.** `Mesh::vertexOrigins` and `Mesh::faceOrigins`, started by
+  `TrackOrigins()` (`TracksOrigins()`, `ClearOrigins()`), name the source
+  element of every output element. Every mutator keeps them: new elements are
+  `NO_ID` and the pieces of a split face carry its origin. `RemeshIsotropic`
+  and `Load` clear them and stop the tracking.
+- **`Mesh::Simplify(const SimplifyParams&, SimplifyResult*)` and
+  `SimplifyArrays`** (`Arrays.h`) with `target`, `vertexMaxError`, `locked`,
+  `lockBoundary`, `lockBoundaryMask`, the shape guards `maxNormalChange`,
+  `minAngle` and `regularize`, `repair`, `partFaces` and `threads`. It accepts
+  non-manifold input and carries the per-vertex arguments onto split copies. A
+  large mesh decimated by its bound alone is cut into spatial parts that are
+  decimated in parallel with their borders frozen and then finished across the
+  borders by a second round, which is cut in turn: the pieces of the strip
+  around the borders run in parallel with the vertices they share frozen, and a
+  last pass goes around those vertices. `threads` changes the time, never the
+  result. A surviving vertex returns the smallest bound among its own and those
+  merged onto it, also when a mask locked it. **Python:** `simplify()`
+  gained keyword-only `min_angle`, `max_normal_change`, `regularize` and
+  `threads`, which need a bound or a lock: without one the call raises
+  `ValueError` for a value other than the default, where the C++ warns and
+  ignores it; `partFaces` is not exposed.
+- **Distance bound:** `SimplifyParams::bound = ErrorBound::Distance` measures
+  input and output against each other: input vertices and the quarter points of
+  input edges against the new faces, and new edges along their whole length
+  against the input. A new edge is certified piece by piece down to the
+  tolerance, so a bound far below the length of the input's edges still
+  flattens flat ground. A new face that touches an open edge and is turned more
+  than 15 degrees against the input under one of its corners is tested whole:
+  where the input is torn, such a face can leave its own sheet across the gap
+  while other sheets still cover its edges. An edge the bound refused is tried
+  again after a collapse next to it. It keeps more faces and takes several
+  times longer than the default `Quadric` bound. **Python:**
+  `simplify(bound="distance")`.
+- **Spent error carried across passes:** `SimplifyParams::vertexError` in,
+  `SimplifyResult::vertexError` and `maxError` out, so several passes together
+  stay within one bound. Under the distance bound the error returned at a
+  vertex covers every edge at it. **Python:** `simplify(vertex_error=...)`;
+  `info["vertex_error"]` and `info["max_error"]`.
+- **`Mesh::DecimatePiece(const PieceParams&, PieceResult*)`:** `Repair`,
+  `CloseHoles`, `RemoveSmallComponents` and the bounded `Simplify` in one call,
+  with every per-vertex argument indexed by the input. A fill vertex takes the
+  smallest positive bound of its hole's rim, and the repair stage does not weld.
+  `threads` bounds every stage. **Python:** `decimate_piece()`.
+- **Seam finish** of pieces decimated with their shared cut locked:
+  `DecimatePiece` on the strip around the welded cut. **Python:**
+  `finish_seam()`.
+- **Python:** `repair()` gained a keyword switch per step, `displace` and
+  `return_maps`; it reads float32/uint32 C-contiguous input in place and
+  returns arrays that own the result, both without a copy. `simplify()` gained
+  keyword-only `locked`, `lock_boundary`, `lock_boundary_mask`,
+  `on_non_manifold` and `return_info`, and `target` now defaults to 1; with a
+  bound or a lock it too reads float32/uint32 C-contiguous input in place.
+  `close_holes`, `remove_small_components`, `remove_spurious_components`,
+  `remove_long_edge_faces`, `remove_long_edge_faces_local` and
+  `remove_long_edge_faces_capped` gained keyword-only `on_non_manifold` and
+  `return_maps`; `remove_spikes`, `subdivide_faces` and
+  `remove_vertices_and_fill` gained keyword-only `return_maps`. `remesh` with
+  `vertex_sizing`, `subdivide_faces` and `remove_vertices_and_fill` still
+  reject input that needs repair.
+
+### Changed
+
+- **Bounded `Simplify` runs on arrays and follows new collapse rules**, so its
+  face counts and positions differ from 0.5.2. This covers the `vertexMaxError`
+  overload and every `SimplifyParams` run with a bound or a lock. A vertex on an
+  open edge never moves and leaves only along the boundary, while the input
+  vertices its new open edge replaces stay within their bound of it (0.5.2 could
+  move boundary vertices). An unlocked vertex may collapse onto a locked one
+  unless that would create a new edge between two locked vertices. The guards
+  are on by default (`maxNormalChange` 75 degrees, `minAngle` 5 degrees,
+  `regularize` 1e-3), and a closed tetrahedron is left as it is. The half-edge
+  structure is left empty and the output order differs. **Python:**
+  `simplify(vertex_max_error=...)` changes the same way.
+- **The implicit repair moves no vertex and does not weld.** Every half-edge
+  operation on non-manifold input (`ListHalfEdgesSafe`) now runs `Repair`
+  without welding and with `displace` 0, where 0.5.2 welded coincident vertices
+  and moved split vertices by 1 % toward their neighbours. It still drops
+  degenerate and duplicate faces and unreferenced vertices, preserving the
+  order of what stays.
+- **`repair()` in Python no longer displaces split vertices by default.** Pass
+  `displace=0.01` for the previous displacement. The output order also differs
+  from 0.5.2, since survivors now keep their relative order.
+- **`CloseHoles` leaves zero-area slits open.** A hole loop that is a slit
+  between coincident copies of a split vertex has no area to fill; 0.5.2's
+  shift made it a thin quad filled by two sliver faces.
+- **Bounded `simplify` accepts non-manifold input.** The binding no longer
+  raises "requires topology repair" for `vertex_max_error`: the input is
+  repaired in place and the bound follows onto the copies.
+  `on_non_manifold="raise"` refuses such input instead.
+
+### Known limits
+
+- **The `Quadric` bound is not a distance guarantee.** It is the mean squared
+  distance to the planes of the input faces merged at a vertex (the planes that
+  hold an open edge in place steer the collapses and are not part of it). A
+  thin fold can vanish within it; `ErrorBound::Distance` is the measured bound.
+- **The `Distance` bound is measured at samples and edges, not at every
+  point.** The inside of an input face and an input edge between its quarter
+  points are not measured, and the inside of a new face is tested only at an
+  open edge, for a face turned more than 15 degrees against the input. The
+  inside of every other new face rests on its certified edges and on the input
+  samples under it.
+- **The `Distance` bound costs time and memory.** It takes several times as
+  long as the `Quadric` bound and needs more memory, since each part keeps the
+  input it started from, with a BVH, as its reference.
+- **Cutting into parts costs faces along the borders**, a few percent at high
+  reductions. A large `partFaces` gives one pass.
+- **Several passes on one bound keep more faces than one pass**, since each
+  pass can only spend what the passes before it left.
+
 ## [0.5.2]
 
 ### Fixed
@@ -1074,6 +1214,7 @@ Initial release.
   UV-atlas and remeshing benchmarks (`HALFMESH_BUILD_BENCH`), ASan+UBSan
   (`HALFMESH_SANITIZE`), and verbose atlas diagnostics (`HALFMESH_ATLAS_DEBUG`).
 
+[0.5.3]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.3
 [0.5.2]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.2
 [0.5.1]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.1
 [0.5.0]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.0

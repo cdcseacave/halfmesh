@@ -583,6 +583,76 @@ TEST(MeshRepairTest, RemoveSmallComponentsNativeMatchesArrayReference)
 	EXPECT_TRUE(native.ValidateHalfMesh());
 }
 
+// Four components told apart by the two limits, behind an unreferenced vertex
+// that makes the half-edge build renumber the others:
+//   sheet   32 faces, area 16      (vertices 1..25)
+//   large    1 face,  area 50      (26..28)
+//   dense   18 faces, area 0.0009  (29..44)
+//   speck    1 face,  area 0.00005 (45..47)
+static Mesh MakeFourComponents()
+{
+	Mesh m;
+	m.vertices.emplace_back(-5.f, -5.f, 0.f);
+	AppendGrid(m, 4, 4, 1.f, 0.f, 0.f);
+	const auto triangle = [&m](float x, float size) {
+		const Mesh::VIndex base = static_cast<Mesh::VIndex>(m.vertices.size());
+		m.vertices.emplace_back(x, 0.f, 0.f);
+		m.vertices.emplace_back(x + size, 0.f, 0.f);
+		m.vertices.emplace_back(x, size, 0.f);
+		m.faces.emplace_back(base, base + 1, base + 2);
+	};
+	triangle(20.f, 10.f);
+	AppendGrid(m, 3, 3, 0.01f, 40.f, 0.f);
+	triangle(60.f, 0.01f);
+	return m;
+}
+
+// faces left after removal under `params`
+static std::size_t FacesLeft(const Mesh::ComponentParams& params, unsigned expectedRemoved)
+{
+	Mesh m = MakeFourComponents();
+	EXPECT_EQ(m.RemoveSmallComponents(params), expectedRemoved);
+	EXPECT_TRUE(m.ValidateHalfMesh());
+	return m.faces.size();
+}
+
+TEST(MeshRepairTest, RemoveSmallComponentsByFacesAreaAndBoth)
+{
+	ASSERT_EQ(MakeFourComponents().faces.size(), 52u);
+	EXPECT_EQ(FacesLeft({}, 0), 52u); // no limit set
+	EXPECT_EQ(FacesLeft({.minFaces = 2}, 2), 50u); // large and speck
+	EXPECT_EQ(FacesLeft({.minArea = 1.f}, 2), 33u); // dense and speck
+	EXPECT_EQ(FacesLeft({.minFaces = 2, .minArea = 1.f}, 1), 51u); // below both: the speck
+	EXPECT_EQ(FacesLeft({.minFaces = 100, .minArea = 100.f}, 4), 0u);
+}
+
+TEST(MeshRepairTest, RemoveSmallComponentsKeepsTheMasked)
+{
+	std::vector<uint8_t> keep(MakeFourComponents().vertices.size(), 0);
+	keep[45] = 1; // one vertex of the speck, as numbered before the repair
+	EXPECT_EQ(FacesLeft({.minFaces = 2, .keep = keep}, 1), 51u);
+	EXPECT_EQ(FacesLeft({.minFaces = 100, .keep = keep}, 3), 1u);
+	keep.assign(keep.size(), 0);
+	keep[28] = 1; // the large triangle
+	EXPECT_EQ(FacesLeft({.minFaces = 100, .keep = keep}, 3), 1u);
+}
+
+TEST(MeshRepairTest, RemoveSmallComponentsRefusesAWrongSizedMask)
+{
+	Mesh m = MakeFourComponents();
+	const std::vector<uint8_t> keep(3, 1);
+	EXPECT_EQ(m.RemoveSmallComponents({.minFaces = 100, .keep = keep}), 0u);
+	EXPECT_EQ(m.faces.size(), 52u);
+}
+
+TEST(MeshRepairTest, RemoveSmallComponentsCountOverloadMatchesTheParams)
+{
+	Mesh counted = MakeFourComponents(), params = counted;
+	EXPECT_EQ(counted.RemoveSmallComponents(2u), params.RemoveSmallComponents({.minFaces = 2}));
+	EXPECT_EQ(counted.vertices, params.vertices);
+	EXPECT_EQ(counted.faces, params.faces);
+}
+
 // ---------------------------------------------------------------------------
 // RemoveLongEdgeFaces
 // ---------------------------------------------------------------------------

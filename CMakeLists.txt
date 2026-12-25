@@ -101,7 +101,7 @@ endif()
 # so an absolute path works on all CMake versions >= 3.21.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Utils.cmake")
 
-project(halfmesh VERSION 0.5.2 LANGUAGES CXX)
+project(halfmesh VERSION 0.5.3 LANGUAGES CXX)
 
 # Sources and headers contain UTF-8 text (directory-scoped, not exported to consumers).
 add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
@@ -233,7 +233,11 @@ add_library(halfmesh
 	src/MeshIO.cpp
 	src/MeshIOOBJ.cpp
 	src/MeshRepair.cpp
+	src/Repair.cpp
+	src/Decimator.cpp
+	src/MeshSimplifyDriver.cpp
 	src/MeshSimplify.cpp
+	src/MeshPiece.cpp
 	src/MeshRemesh.cpp
 	src/MeshRemeshShared.cpp
 	src/MeshHoles.cpp

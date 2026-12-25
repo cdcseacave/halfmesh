@@ -49,6 +49,7 @@ void Mesh::ReleaseOptional()
 	faceTexblobs = std::vector<TexIndex>();
 	texturesDiffuse = std::vector<Image3u>();
 	vertexFaces = std::vector<VertexFaces>();
+	ClearOrigins();
 }
 
 Mesh::TexLayout Mesh::ClassifyTexLayout() const
@@ -67,12 +68,36 @@ Mesh::TexLayout Mesh::ClassifyTexLayout() const
 	return tex;
 }
 
+void Mesh::TrackOrigins()
+{
+	SyncFaces();
+	vertexOrigins.resize(vertices.size());
+	std::iota(vertexOrigins.begin(), vertexOrigins.end(), VIndex(0));
+	faceOrigins.resize(faces.size());
+	std::iota(faceOrigins.begin(), faceOrigins.end(), FIndex(0));
+	ArmFaceMirror();
+}
+
+void Mesh::ClearOrigins()
+{
+	vertexOrigins = std::vector<VIndex>();
+	faceOrigins = std::vector<FIndex>();
+	ArmFaceMirror();
+}
+
+void Mesh::ArmFaceMirror()
+{
+	halfMesh.faceMirror.values = TracksOrigins() ? &faceOrigins : nullptr;
+}
+
 void Mesh::VertexAttributesSwapPop(VIndex idx, TexLayout tex)
 {
 	const auto swapPop = [idx](auto& values) {
 		values[idx] = values.back();
 		values.pop_back();
 	};
+	if (!vertexOrigins.empty())
+		swapPop(vertexOrigins);
 	if (!vertexColors.empty())
 		swapPop(vertexColors);
 	if (!vertexNormals.empty())
@@ -89,6 +114,14 @@ void Mesh::VertexAttributesAppendFrom(VIndex source)
 		vertexColors.emplace_back(vertexColors[source]);
 	if (!vertexNormals.empty())
 		vertexNormals.emplace_back(vertexNormals[source]);
+	if (!vertexOrigins.empty())
+		vertexOrigins.emplace_back(vertexOrigins[source]);
+}
+
+void Mesh::VertexAttributesAppendNew()
+{
+	if (!vertexOrigins.empty())
+		vertexOrigins.emplace_back(math::NO_ID);
 }
 
 void Mesh::InvalidateFaces()
@@ -149,7 +182,9 @@ bool Mesh::ValidateInvariants() const
 {
 	return (faces.empty() || halfMesh.Empty() || faces.size() == halfMesh.FSize()) && (halfMesh.Empty() || vertices.size() == halfMesh.VSize())
 	       && (vertexColors.empty() || vertexColors.size() == vertices.size())
-	       && (vertexNormals.empty() || vertexNormals.size() == vertices.size());
+	       && (vertexNormals.empty() || vertexNormals.size() == vertices.size())
+	       && (vertexOrigins.empty() || vertexOrigins.size() == vertices.size())
+	       && (!TracksOrigins() || faceOrigins.size() == (halfMesh.Empty() ? faces.size() : halfMesh.FSize()));
 }
 
 #ifdef HALFMESH_TEST_HOOKS
@@ -598,11 +633,18 @@ void Mesh::Join(const Mesh& other)
 		*this = other;
 		deferFaceSync = savedDefer;
 		vertexFaces.clear();
+		// `other`'s maps name elements of another mesh
+		ClearOrigins();
 		return;
 	}
 	const VIndex offsetV = static_cast<VIndex>(vertices.size());
 	const FIndex offsetF = static_cast<FIndex>(faces.size());
 	ASSERT(size_t(offsetV) + other.vertices.size() < math::NO_ID && size_t(offsetF) + other.faces.size() < math::NO_ID);
+	// the appended elements have no source in this mesh
+	if (TracksOrigins()) {
+		vertexOrigins.resize(vertices.size() + other.vertices.size(), math::NO_ID);
+		faceOrigins.resize(faces.size() + other.faces.size(), math::NO_ID);
+	}
 	// an attribute only one side carries would leave the array partial
 	const auto joinAttribute = [](auto& array, const auto& otherArray) {
 		if (array.empty() || otherArray.empty())
@@ -856,8 +898,20 @@ bool Mesh::ValidateVertexFaces()
 }
 #endif
 
+bool Mesh::BuildHalfEdges()
+{
+	ArmFaceMirror();
+	if (!halfMesh.Empty())
+		return true;
+	ASSERT(!(faces.empty() && !vertices.empty()));
+	return halfMesh.Build(*this);
+}
+
 void Mesh::ListHalfEdges()
 {
+	// a copy of a mesh does not inherit the mirror (HalfMesh::FaceMirror), and
+	// every half-edge mutator starts here
+	ArmFaceMirror();
 	if (!halfMesh.Empty())
 		return;
 	ASSERT(!(faces.empty() && !vertices.empty()));
@@ -871,6 +925,20 @@ void Mesh::ListHalfEdges()
 		ListHalfEdgesSafe();
 	}
 	ASSERT(ValidateInvariants());
+}
+
+void Mesh::ListHalfEdges(std::vector<VIndex>& vertexSources)
+{
+	vertexSources.clear();
+	// repair first, so ListHalfEdges finds manifold arrays and repairs nothing
+	if (!BuildHalfEdges()) {
+		REPORT_WARNING("non-manifold mesh; repairing to manifold before half-edge build");
+		halfMesh.Clear();
+		RepairParams params;
+		params.weldVertices = false; // as ListHalfEdgesSafe
+		RepairImpl(params, nullptr, &vertexSources);
+	}
+	ListHalfEdges();
 }
 
 // NOTE: ListHalfEdgesSafe() and FixNonManifold() are implemented in
@@ -950,6 +1018,7 @@ void Mesh::ECollapse(EIndex iE)
 {
 	ASSERT(ValidateInvariants());
 	ASSERT(!halfMesh.Empty());
+	ArmFaceMirror(); // an entry that skips ListHalfEdges
 	HalfMesh::RemovedData removedData;
 	halfMesh.ERemove(iE, removedData);
 	ASSERT(removedData.numVerts == 1);
@@ -1003,6 +1072,7 @@ Mesh::VIndex Mesh::RemoveUnreferencedVerticesArrays()
 Mesh::VIndex Mesh::RemoveUnreferencedVerticesHalfEdge()
 {
 	ASSERT(!halfMesh.Empty());
+	ArmFaceMirror(); // an entry that skips ListHalfEdges
 	ASSERT(halfMesh.VSize() == vertices.size());
 	std::vector<VIndex> removedVerts;
 	halfMesh.VRemoveUnreferenced(removedVerts);
@@ -1114,6 +1184,10 @@ void Mesh::RemoveFacesImpl(std::vector<FIndex>& faceRemoves, bool updateLists, T
 			faceNormals[idxFace] = faceNormals.back();
 			faceNormals.pop_back();
 		}
+		if (!faceOrigins.empty()) {
+			faceOrigins[idxFace] = faceOrigins.back();
+			faceOrigins.pop_back();
+		}
 		faces[idxFace] = faces.back();
 		faces.pop_back();
 	};
@@ -1193,6 +1267,7 @@ void Mesh::RemoveFacesImpl(std::vector<FIndex>& faceRemoves, bool updateLists, T
 bool Mesh::RemoveFacesHalfEdgeImpl(std::vector<FIndex>& faceRemoves, std::vector<VIndex>& removedVerts, std::vector<VIndex>& splitSrcVerts)
 {
 	ASSERT(!halfMesh.Empty());
+	ArmFaceMirror(); // an entry that skips ListHalfEdges
 	ASSERT(ValidateInvariants());
 	const FIndex initialFaces = halfMesh.FSize();
 	halfMesh.FRemoveBulk(faceRemoves, removedVerts, splitSrcVerts);

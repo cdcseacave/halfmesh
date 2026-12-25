@@ -8,11 +8,16 @@ no origin references).
 ## Header map
 - `Mesh.h` — the main user-facing class `halfmesh::Mesh`: vertex/face/texcoord/texture
   containers + a `HalfMesh halfMesh` member; Load/Save (PLY/glTF/OBJ), IsWatertight,
-  ComputeVolume (closed / against a plane), Join, SubMesh, Simplify, RemeshIsotropic,
+  ComputeVolume (closed / against a plane), Join, SubMesh, Simplify, DecimatePiece,
+  Repair, RemeshIsotropic,
   SmoothHCLaplacian, SmoothTaubin, Smooth (unified dispatcher), CloseHoles,
   RemoveVerticesAndFill, FixNonManifold, Remove*/repair, normals/area/AABB, adjacency
   helpers. Also the representation contract: `InvalidateFaces` / `SyncFaces` /
   `InvalidateHalfMesh` / `Begin`-`EndHalfEdgePipeline` (see the root AGENTS.md).
+- `Arrays.h` — operations over plain vertex / face spans, without a `Mesh`:
+  `RepairArrays` with `RepairParams` / `RepairStats` / `RepairResult` (also used by
+  `Mesh::Repair`), and `SimplifyArrays` with `SimplifyParams` / `SimplifyArraysResult` /
+  `ErrorBound` (the engine of the bounded `Mesh::Simplify`).
 - `HalfMesh.h` — `halfmesh::HalfMesh`, the compact half-edge structure: 5 parallel index
   arrays (`vHalfedges/fHalfedges/heNexts/heVertices/heFaces`), twin = `h^1`,
   edge = `h/2`; O(1) adjacency iterators (V/F/E AdjacentX); edge ops `EFlip`, `ERemove`,

@@ -1391,8 +1391,9 @@ class VertexSlots
 	std::unordered_map<Mesh::VIndex, Mesh::VIndex> originalIn; // moved-into slot -> loop vertex
 };
 
-// Collapse the needle edges joining the copies of one point, leaving one vertex.
-static void WeldCopies(Mesh& mesh, const std::vector<Mesh::VIndex>& copies, VertexSlots& slots)
+// Collapse the needle edges joining the copies of one point, leaving one vertex:
+// return the copy that stands for them (read its slot through `slots`).
+static Mesh::VIndex WeldCopies(Mesh& mesh, const std::vector<Mesh::VIndex>& copies, VertexSlots& slots)
 {
 	Mesh::VIndex kept = copies.front();
 	for (std::size_t c = 1; c < copies.size(); ++c) {
@@ -1413,12 +1414,15 @@ static void WeldCopies(Mesh& mesh, const std::vector<Mesh::VIndex>& copies, Vert
 		mesh.VertexAttributesSwapPop(freed, {});
 		slots.Move(last, freed);
 	}
+	return kept;
 }
 
 static unsigned FillBoundaryLoops(Mesh& mesh,
                                   const std::vector<BoundaryLoop>& loops, const std::vector<unsigned>& candidates,
                                   std::vector<std::vector<Mesh::FIndex>>* holesFaces,
-                                  bool refine = true)
+                                  bool refine = true, bool fair = true,
+                                  std::vector<std::vector<Mesh::VIndex>>* rims = nullptr,
+                                  unsigned threads = 0)
 {
 	// Stage 2/3 (refine + fairing) remesh the patch to the surrounding density and
 	// smooth its interior, adding vertices; callers that only want the hole spanned
@@ -1460,13 +1464,16 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 	}
 	firstLobe.emplace_back(hfs.size());
 	std::vector<char> ok(hfs.size(), 0);
-	BS::light_thread_pool pool;
+	BS::light_thread_pool pool(threads);
 	detail::ParallelForPool(pool, hfs.size(), [&](std::size_t j) {
-		ok[j] = hfs[j].Fill(refine, refine);
+		ok[j] = hfs[j].Fill(refine, refine && fair);
 	});
 
 	unsigned closed = 0;
 	VertexSlots slots;
+	std::vector<unsigned> filled; // the loops closed, for their rims
+	// a welded-away copy of a pinched loop -> the vertex that stands for its point
+	std::unordered_map<Mesh::VIndex, Mesh::VIndex> weldedInto;
 	std::vector<Mesh::Face> patchFaces;
 	for (std::size_t c = 0; c < candidates.size(); ++c) {
 		if (!std::all_of(ok.begin() + firstLobe[c], ok.begin() + firstLobe[c + 1], [](char filled) { return filled != 0; }))
@@ -1494,6 +1501,7 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 				mesh.halfMesh.vHalfedges.emplace_back(math::NO_ID);
 				if (!mesh.vertexColors.empty())
 					mesh.vertexColors.emplace_back(interiorColor);
+				mesh.VertexAttributesAppendNew();
 			}
 
 			auto LocalToParent = [&](int local) -> Mesh::VIndex {
@@ -1516,6 +1524,8 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 			mesh.halfMesh.vHalfedges.resize(vertexStart);
 			if (!mesh.vertexColors.empty())
 				mesh.vertexColors.resize(vertexStart);
+			if (!mesh.vertexOrigins.empty())
+				mesh.vertexOrigins.resize(vertexStart);
 			continue;
 		}
 		ASSERT([&]() {
@@ -1528,16 +1538,32 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 		// each collapse drops two of this patch's needles and refills their slots
 		// from the face tail, which is this patch too: it stays one append range
 		if (plan != nullptr)
-			for (const std::vector<Mesh::VIndex>& copies : plan->welds)
-				WeldCopies(mesh, copies, slots);
+			for (const std::vector<Mesh::VIndex>& copies : plan->welds) {
+				const Mesh::VIndex kept = WeldCopies(mesh, copies, slots);
+				for (const Mesh::VIndex copy : copies)
+					if (copy != kept)
+						weldedInto.emplace(copy, kept);
+			}
 
 		if (holesFaces != nullptr) {
 			std::vector<Mesh::FIndex> newFaces(mesh.halfMesh.FSize() - faceStart);
 			std::iota(newFaces.begin(), newFaces.end(), faceStart);
 			holesFaces->emplace_back(std::move(newFaces));
 		}
+		filled.emplace_back(candidates[c]);
 		++closed;
 	}
+
+	// read the rims last: a weld moves vertices, those of earlier rims included
+	if (rims != nullptr)
+		for (const unsigned idxLoop : filled) {
+			std::vector<Mesh::VIndex>& rim = rims->emplace_back();
+			rim.reserve(loops[idxLoop].verts.size());
+			for (const Mesh::VIndex vertex : loops[idxLoop].verts) {
+				const auto it = weldedInto.find(vertex);
+				rim.emplace_back(slots(it == weldedInto.end() ? vertex : it->second));
+			}
+		}
 
 	if (closed > 0)
 		mesh.InvalidateFaces();
@@ -1660,25 +1686,49 @@ class LoopSimplicity
 // ---------------------------------------------------------------------------
 // Mesh::CloseHoles
 //
-// Enumerate the mesh's boundary loops (holes) and fill every one spanned by at
-// most `maxHoleEdges` boundary edges that does not outline its own connected
-// component (OUTLINE_AREA_SHARE), by Liepa minimum-weight triangulation
-// followed by refining and fairing the patch (PMP pipeline). New patch triangles
-// are appended to `faces` and the interior vertices added by refine/fairing are
-// appended to `vertices`. If `holesFaces` is non-null it receives, per filled
-// hole, the indices of the new faces. Returns the number of holes closed.
+// Enumerate the mesh's boundary loops (holes) and fill every one within the
+// limits and masks of CloseHolesParams that does not outline its own connected
+// component (OUTLINE_AREA_SHARE), by Liepa minimum-weight triangulation,
+// optionally followed by refining and fairing the patch (PMP pipeline). New
+// patch triangles are appended to `faces` and the interior vertices added by
+// refine/fairing are appended to `vertices`. Returns the number of holes closed.
 // ---------------------------------------------------------------------------
 unsigned Mesh::CloseHoles(unsigned maxHoleEdges,
                           std::vector<std::vector<FIndex>>* holesFaces)
 {
 	if (vertices.empty() || (faces.empty() && halfMesh.Empty()))
 		return 0;
+	// 0 is a no-op here, and "no edge limit" in CloseHolesParams
 	if (maxHoleEdges == 0) {
 		SyncFacesOnPublicExit();
 		return 0;
 	}
+	CloseHolesParams params;
+	params.maxHoleEdges = maxHoleEdges;
+	return CloseHolesImpl(params, holesFaces, nullptr);
+}
 
-	ListHalfEdges();
+unsigned Mesh::CloseHoles(const CloseHolesParams& params, CloseHolesResult* result)
+{
+	if (result)
+		*result = CloseHolesResult();
+	if (vertices.empty() || (faces.empty() && halfMesh.Empty()))
+		return 0;
+	const auto wrongSize = [this](std::size_t size) { return size != 0 && size != vertices.size(); };
+	if (wrongSize(params.exclude.size()) || wrongSize(params.only.size())) {
+		REPORT_WARNING("CloseHoles: a mask does not have one entry for each of the {} vertices "
+		               "(exclude {}, only {}); nothing done",
+		               vertices.size(), params.exclude.size(), params.only.size());
+		return 0;
+	}
+	return CloseHolesImpl(params, result ? &result->faces : nullptr, result ? &result->rims : nullptr);
+}
+
+unsigned Mesh::CloseHolesImpl(const CloseHolesParams& params, std::vector<std::vector<FIndex>>* holesFaces,
+                              std::vector<std::vector<VIndex>>* rims)
+{
+	std::vector<VIndex> vertexSources;
+	ListHalfEdges(vertexSources);
 	if (halfMesh.Empty()) {
 		SyncFacesOnPublicExit();
 		return 0;
@@ -1691,23 +1741,63 @@ unsigned Mesh::CloseHoles(unsigned maxHoleEdges,
 		return 0;
 	}
 
-	// Collect the simple, triangulable loops small enough to fill: a closed loop
-	// spans as many edges as it has vertices, needs at least 3 to be triangulable,
-	// and must not repeat a vertex. Components are labelled after the build has
-	// split non-manifold vertices, so a triangle pinched to another rim by one
-	// vertex is an isolated component.
+	// the masks speak of the vertices as passed in, which the repair may have
+	// renumbered
+	const auto Masked = [&vertexSources](std::span<const uint8_t> mask, VIndex v) {
+		return mask[vertexSources.empty() ? v : vertexSources[v]] != 0;
+	};
+	// is the loop within every limit and mask that is set?
+	const auto Wanted = [&](const std::vector<VIndex>& verts) {
+		if (params.maxHoleEdges != 0 && verts.size() > params.maxHoleEdges)
+			return false;
+		for (const VIndex v : verts)
+			if ((!params.exclude.empty() && Masked(params.exclude, v)) || (!params.only.empty() && !Masked(params.only, v)))
+				return false;
+		if (params.maxPerimeter > 0) {
+			double perimeter = 0;
+			for (std::size_t k = 0; k < verts.size(); ++k)
+				perimeter += (vertices[verts[(k + 1) % verts.size()]].cast<double>() - vertices[verts[k]].cast<double>()).norm();
+			if (perimeter > params.maxPerimeter)
+				return false;
+		}
+		if (params.maxDiameter > 0) {
+			// the two rim vertices furthest apart are no closer than the longest
+			// side of the rim's box and no further than its diagonal: only a rim
+			// between the two is measured pair by pair
+			Eigen::AlignedBox<double, 3> box;
+			for (const VIndex v : verts)
+				box.extend(vertices[v].cast<double>());
+			const double limit = params.maxDiameter;
+			if (box.sizes().maxCoeff() > limit)
+				return false;
+			if (box.diagonal().norm() > limit)
+				for (std::size_t i = 0; i < verts.size(); ++i)
+					for (std::size_t j = i + 1; j < verts.size(); ++j)
+						if ((vertices[verts[i]].cast<double>() - vertices[verts[j]].cast<double>()).squaredNorm() > limit * limit)
+							return false;
+		}
+		return true;
+	};
+
+	// Collect the simple, triangulable loops asked for: a closed loop spans as
+	// many edges as it has vertices, needs at least 3 to be triangulable, and
+	// must not repeat a vertex. Components are labelled after the build has split
+	// non-manifold vertices, so a triangle pinched to another rim by one vertex is
+	// an isolated component.
 	std::vector<unsigned> candidates;
 	candidates.reserve(loops.size());
 	LoopSimplicity simplicity(vertices.size());
 	OutlineRule outline(halfMesh, vertices);
 	for (unsigned idxLoop = 0; idxLoop < loops.size(); ++idxLoop) {
 		const BoundaryLoop& loop = loops[idxLoop];
-		if (loop.verts.size() < 3 || loop.verts.size() > maxHoleEdges)
+		if (loop.verts.size() < 3 || !Wanted(loop.verts))
 			continue;
 		if (simplicity.IsSimple(loop.verts) && !outline.Outlines(loop))
 			candidates.push_back(idxLoop);
 	}
-	const unsigned closed = FillBoundaryLoops(*this, loops, candidates, holesFaces);
+	const bool refine = params.fill != CloseHolesParams::Fill::Triangulate;
+	const bool fair = params.fill == CloseHolesParams::Fill::RefineAndFair;
+	const unsigned closed = FillBoundaryLoops(*this, loops, candidates, holesFaces, refine, fair, rims, params.threads);
 	SyncFacesOnPublicExit();
 	// cheap contract check only; the O(F log F) ValidateHalfMesh() rebuild-and-compare
 	// is run by the test suite after every native mutator (see tests/AGENTS.md)

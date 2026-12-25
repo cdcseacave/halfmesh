@@ -2,15 +2,19 @@
 
 Python bindings over the C++20 halfmesh library. All array-taking functions
 accept float32 [N,3] vertices and uint32 [M,3] faces (numpy) and return NEW
-arrays: halfmesh's half-edge construction auto-repairs non-manifold input, so
-vertex/face indices are never guaranteed stable across a call.
+arrays. Non-manifold input is repaired before half-edge operations without
+moving or welding a vertex, keeping order and appending split copies; the
+operations may still renumber elements, so use return_maps (return_info in
+simplify, decimate_piece and finish_seam) to follow indices.
 """
 
 from ._halfmesh import (
     Mesh,
     close_holes,
     compute_volume,
+    decimate_piece,
     estimate_square_texture_size,
+    finish_seam,
     is_watertight,
     pack_footprints,
     pack_rectangles,
@@ -37,7 +41,9 @@ __all__ = [
     "Mesh",
     "close_holes",
     "compute_volume",
+    "decimate_piece",
     "estimate_square_texture_size",
+    "finish_seam",
     "is_watertight",
     "pack_footprints",
     "pack_rectangles",

@@ -20,6 +20,7 @@
 
 #include <halfmesh/Mesh.h>
 #include <halfmesh/HalfMesh.h>
+#include <halfmesh/TriangleBVH.h>
 #include <halfmesh/TriangleKDTree.h>
 #include <halfmesh/Util/Maths.h>
 
@@ -31,9 +32,15 @@
 #include <algorithm>
 #include <filesystem>
 #include <functional>
+#include <cstring>
 #include <limits>
+#include <map>
+#include <tuple>
+#include <random>
+#include <set>
 #include <string>
 #include <cmath>
+#include <numbers>
 #include <vector>
 
 using halfmesh::RoundCast;
@@ -862,6 +869,1374 @@ TEST(MeshSimplifyTest, FastModeEnforcesMinEdgeLengthAndNoOpsWhenAtOrBelowTarget)
 		deg.Simplify(0.5f, 0.f, 0.f);
 		for (const auto& v : deg.vertices)
 			EXPECT_TRUE(v.allFinite());
+	}
+}
+
+// ---------------------------------------------------------------------------
+// SimplifyParams: locked vertices, boundary locks, non-manifold input
+// ---------------------------------------------------------------------------
+
+// positions as exact keys
+struct PositionLess
+{
+	bool operator()(const Mesh::Vertex& a, const Mesh::Vertex& b) const
+	{
+		return std::memcmp(a.data(), b.data(), sizeof(float) * 3) < 0;
+	}
+};
+
+// Every locked input vertex is in the output at its exact position with its
+// origin, and every input edge between two locked vertices is still an edge.
+static void ExpectLockedContract(const Mesh& input, const Mesh& output, const std::vector<uint8_t>& locked)
+{
+	ASSERT_EQ(output.vertexOrigins.size(), output.vertices.size());
+	std::vector<Mesh::VIndex> outputOf(input.vertices.size(), math::NO_ID);
+	for (size_t v = 0; v < output.vertices.size(); ++v) {
+		const Mesh::VIndex origin = output.vertexOrigins[v];
+		if (origin == math::NO_ID)
+			continue;
+		ASSERT_LT(origin, input.vertices.size());
+		EXPECT_EQ(std::memcmp(output.vertices[v].data(), input.vertices[origin].data(), sizeof(float) * 3), 0);
+		outputOf[origin] = static_cast<Mesh::VIndex>(v);
+	}
+	std::set<std::pair<Mesh::VIndex, Mesh::VIndex>> edges;
+	for (const Mesh::Face& face : output.faces)
+		for (int k = 0; k < 3; ++k)
+			edges.emplace(std::min(face[k], face[(k + 1) % 3]), std::max(face[k], face[(k + 1) % 3]));
+	size_t numLocked = 0, numLockedEdges = 0;
+	for (size_t v = 0; v < input.vertices.size(); ++v)
+		if (locked[v]) {
+			++numLocked;
+			EXPECT_NE(outputOf[v], math::NO_ID) << "locked vertex " << v << " is gone";
+		}
+	for (const Mesh::Face& face : input.faces)
+		for (int k = 0; k < 3; ++k) {
+			const Mesh::VIndex a = face[k], b = face[(k + 1) % 3];
+			if (!locked[a] || !locked[b] || outputOf[a] == math::NO_ID || outputOf[b] == math::NO_ID)
+				continue;
+			++numLockedEdges;
+			EXPECT_TRUE(edges.count({std::min(outputOf[a], outputOf[b]), std::max(outputOf[a], outputOf[b])})) << "locked edge " << a << "-" << b << " is gone";
+		}
+	EXPECT_GT(numLocked, 0u);
+	EXPECT_GT(numLockedEdges, 0u);
+}
+
+TEST(SimplifyParams, LockedVerticesAndTheirEdgesSurvive)
+{
+	for (const uint32_t seed : {1u, 2u, 3u}) {
+		Mesh mesh = corpus::UVSphere(32, 48);
+		const Mesh input = mesh;
+		std::mt19937 rng(seed);
+		std::vector<uint8_t> locked(mesh.vertices.size());
+		for (uint8_t& lock : locked)
+			lock = rng() % 4 == 0;
+		const std::vector<float> bound(mesh.vertices.size(), 1e-3f);
+		Mesh::SimplifyParams params;
+		params.vertexMaxError = bound;
+		params.locked = locked;
+		Mesh::SimplifyResult result;
+		mesh.TrackOrigins();
+		mesh.Simplify(params, &result);
+		EXPECT_TRUE(mesh.halfMesh.Empty()); // array-native: no structure left behind
+		EXPECT_TRUE(mesh.BuildHalfEdges());
+		EXPECT_TRUE(mesh.ValidateHalfMesh());
+		EXPECT_LT(mesh.faces.size(), input.faces.size());
+		ExpectLockedContract(input, mesh, locked);
+		ASSERT_EQ(result.vertexMaxError.size(), mesh.vertices.size());
+		for (size_t v = 0; v < mesh.vertices.size(); ++v)
+			if (mesh.vertexOrigins[v] != math::NO_ID && locked[mesh.vertexOrigins[v]])
+				EXPECT_EQ(result.vertexMaxError[v], 1e-3f); // a mask-locked vertex keeps the bound it was given
+	}
+}
+
+TEST(SimplifyParams, LockBoundaryKeepsEveryOpenEdge)
+{
+	Mesh mesh = corpus::GridPlane(24);
+	const Mesh input = mesh;
+	Mesh probe = input;
+	probe.ListHalfEdges();
+	std::vector<uint8_t> boundary(input.vertices.size());
+	for (size_t v = 0; v < boundary.size(); ++v)
+		boundary[v] = probe.halfMesh.VIsBoundary(static_cast<Mesh::VIndex>(v));
+	const std::vector<float> bound(mesh.vertices.size(), 1e-2f);
+	Mesh::SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.lockBoundary = true;
+	mesh.TrackOrigins();
+	mesh.Simplify(params);
+	EXPECT_TRUE(mesh.halfMesh.Empty()); // array-native: no structure left behind
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+	EXPECT_LT(mesh.faces.size(), input.faces.size() / 2);
+	ExpectLockedContract(input, mesh, boundary);
+}
+
+TEST(SimplifyParams, LockBoundaryMaskLocksOnlyTheMaskedOpenEdges)
+{
+	Mesh mesh = corpus::GridPlane(24);
+	const Mesh input = mesh;
+	Mesh probe = input;
+	probe.ListHalfEdges();
+	// the mask covers the half x < 0.5, interior vertices included: only its
+	// boundary vertices are locked
+	const Eigen::AlignedBox<float, 3> box = input.ComputeAABBox();
+	const float middle = (box.min().x() + box.max().x()) / 2;
+	std::vector<uint8_t> mask(input.vertices.size()), expected(input.vertices.size());
+	size_t numMaskedInterior = 0;
+	for (size_t v = 0; v < mask.size(); ++v) {
+		mask[v] = input.vertices[v].x() < middle;
+		expected[v] = mask[v] && probe.halfMesh.VIsBoundary(static_cast<Mesh::VIndex>(v));
+		numMaskedInterior += mask[v] && !expected[v];
+	}
+	const std::vector<float> bound(mesh.vertices.size(), 1e-2f);
+	Mesh::SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.lockBoundaryMask = mask;
+	mesh.TrackOrigins();
+	mesh.Simplify(params);
+	EXPECT_TRUE(mesh.halfMesh.Empty()); // array-native: no structure left behind
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+	ExpectLockedContract(input, mesh, expected);
+	// the masked interior was decimated
+	size_t numMaskedInteriorLeft = 0;
+	for (const Mesh::VIndex origin : mesh.vertexOrigins)
+		numMaskedInteriorLeft += origin != math::NO_ID && mask[origin] && !expected[origin];
+	EXPECT_LT(numMaskedInteriorLeft, numMaskedInterior / 2);
+}
+
+TEST(SimplifyParams, NonManifoldInputCarriesTheArgumentsOntoTheCopies)
+{
+	// two spheres pinched together at one vertex index
+	Mesh mesh = corpus::UVSphere(16, 24);
+	{
+		Mesh other = corpus::UVSphere(16, 24);
+		for (Mesh::Vertex& v : other.vertices)
+			v += Mesh::Vertex(3, 0, 0);
+		const Mesh::VIndex offset = static_cast<Mesh::VIndex>(mesh.vertices.size());
+		mesh.Join(other);
+		mesh.InvalidateHalfMesh();
+		for (Mesh::Face& face : mesh.faces)
+			for (int k = 0; k < 3; ++k)
+				if (face[k] == offset + 100)
+					face[k] = 100;
+	}
+	const Mesh input = mesh;
+	ASSERT_FALSE(Mesh(input).BuildHalfEdges());
+	std::vector<uint8_t> locked(mesh.vertices.size(), 0);
+	locked[100] = 1;
+	const std::vector<float> bound(mesh.vertices.size(), 1e-2f);
+	Mesh::SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.locked = locked;
+	mesh.TrackOrigins();
+	mesh.Simplify(params);
+	EXPECT_TRUE(mesh.halfMesh.Empty()); // array-native: no structure left behind
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+	EXPECT_LT(mesh.faces.size(), input.faces.size() / 2);
+	// the pinched vertex and its copy are both there, at the same position
+	size_t numAtPinch = 0;
+	for (size_t v = 0; v < mesh.vertices.size(); ++v)
+		if (mesh.vertexOrigins[v] == 100) {
+			++numAtPinch;
+			EXPECT_EQ(std::memcmp(mesh.vertices[v].data(), input.vertices[100].data(), sizeof(float) * 3), 0);
+		}
+	EXPECT_EQ(numAtPinch, 2u);
+}
+
+TEST(SimplifyParams, WrongSizedArgumentIsRefused)
+{
+	Mesh mesh = corpus::UVSphere(16, 24);
+	const Mesh input = mesh;
+	const std::vector<float> bound(mesh.vertices.size() - 1, 1e-2f);
+	Mesh::SimplifyParams params;
+	params.vertexMaxError = bound;
+	mesh.Simplify(params);
+	EXPECT_EQ(mesh.vertices.size(), input.vertices.size());
+	EXPECT_EQ(mesh.faces.size(), input.faces.size());
+}
+
+TEST(SimplifyParams, LocksAloneFollowTheTarget)
+{
+	Mesh mesh = corpus::UVSphere(32, 48);
+	const Mesh input = mesh;
+	std::vector<uint8_t> locked(mesh.vertices.size());
+	for (size_t v = 0; v < locked.size(); ++v)
+		locked[v] = v % 7 == 0;
+	Mesh::SimplifyParams params;
+	params.locked = locked;
+	mesh.Simplify(params); // target 1: identity
+	EXPECT_EQ(mesh.faces.size(), input.faces.size());
+	params.target = 0.5f;
+	mesh.TrackOrigins();
+	mesh.Simplify(params);
+	EXPECT_TRUE(mesh.halfMesh.Empty()); // array-native: no structure left behind
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+	EXPECT_NEAR(static_cast<double>(mesh.faces.size()), input.faces.size() * 0.5, 4.);
+	ExpectLockedContract(input, mesh, locked);
+}
+
+// A bumpy sphere large enough to be cut into parts at a small part size.
+static Mesh BumpySphere(uint32_t seed)
+{
+	Mesh mesh = corpus::UVSphere(120, 180);
+	std::mt19937 rng(seed);
+	std::uniform_real_distribution<float> noise(-1.f, 1.f);
+	for (Mesh::Vertex& v : mesh.vertices)
+		v *= 1.f + 0.02f * std::sin(9.f * v.x()) * std::cos(7.f * v.y()) + 2e-4f * noise(rng);
+	return mesh;
+}
+
+static Mesh::SimplifyParams PartitionedParams(const std::vector<float>& bound, unsigned threads = 0)
+{
+	Mesh::SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.partFaces = 2048;
+	params.threads = threads;
+	return params;
+}
+
+TEST(SimplifyPartitioned, ResultDoesNotDependOnTheThreadCount)
+{
+	const Mesh input = BumpySphere(7);
+	const std::vector<float> bound(input.vertices.size(), 4e-6f);
+	const SimplifyArraysResult one = SimplifyArrays(input.vertices, input.faces, PartitionedParams(bound, 1));
+	ASSERT_FALSE(one.unchanged);
+	ASSERT_LT(one.faces.size(), input.faces.size() / 2);
+	for (const unsigned threads : {2u, 8u}) {
+		const SimplifyArraysResult other = SimplifyArrays(input.vertices, input.faces, PartitionedParams(bound, threads));
+		ASSERT_EQ(other.vertices.size(), one.vertices.size());
+		ASSERT_EQ(other.faces.size(), one.faces.size());
+		EXPECT_EQ(std::memcmp(other.vertices.data(), one.vertices.data(), sizeof(Mesh::Vertex) * one.vertices.size()), 0);
+		EXPECT_EQ(std::memcmp(other.faces.data(), one.faces.data(), sizeof(Mesh::Face) * one.faces.size()), 0);
+		EXPECT_EQ(other.vertexOrigins, one.vertexOrigins);
+		EXPECT_EQ(other.faceOrigins, one.faceOrigins);
+		EXPECT_EQ(other.vertexMaxError, one.vertexMaxError);
+	}
+}
+
+TEST(SimplifyPartitioned, StitchedResultIsManifoldAndMapped)
+{
+	Mesh mesh = BumpySphere(11);
+	const Mesh input = mesh;
+	const std::vector<float> bound(input.vertices.size(), 4e-6f);
+	mesh.TrackOrigins();
+	Mesh::SimplifyResult result;
+	mesh.Simplify(PartitionedParams(bound), &result);
+	ASSERT_LT(mesh.faces.size(), input.faces.size() / 2);
+	EXPECT_TRUE(mesh.BuildHalfEdges()); // nothing left for a repair to do
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+	EXPECT_TRUE(mesh.IsWatertight());
+	ASSERT_EQ(result.vertexMaxError.size(), mesh.vertices.size());
+	ASSERT_EQ(mesh.vertexOrigins.size(), mesh.vertices.size());
+	ASSERT_EQ(mesh.faceOrigins.size(), mesh.faces.size());
+	// at this reduction few vertices, if any, are still where the input had them
+	for (size_t v = 0; v < mesh.vertices.size(); ++v) {
+		const Mesh::VIndex origin = mesh.vertexOrigins[v];
+		if (origin == math::NO_ID)
+			continue;
+		ASSERT_LT(origin, input.vertices.size());
+		EXPECT_EQ(std::memcmp(mesh.vertices[v].data(), input.vertices[origin].data(), sizeof(Mesh::Vertex)), 0);
+	}
+	std::set<Mesh::FIndex> faceOrigins(mesh.faceOrigins.begin(), mesh.faceOrigins.end());
+	EXPECT_EQ(faceOrigins.size(), mesh.faces.size()); // a collapse never creates a face
+	EXPECT_LT(*faceOrigins.rbegin(), input.faces.size());
+}
+
+// The second round continues the first across the part borders, so cutting the
+// mesh costs next to nothing in faces.
+TEST(SimplifyPartitioned, CloseToTheWholeMeshResult)
+{
+	const Mesh input = BumpySphere(13);
+	const std::vector<float> bound(input.vertices.size(), 4e-6f);
+	Mesh::SimplifyParams whole = PartitionedParams(bound);
+	whole.partFaces = 1u << 30;
+	const size_t numWhole = SimplifyArrays(input.vertices, input.faces, whole).faces.size();
+	// six parts: what the cut costs grows with the length of the borders, and
+	// at the default part size it is a fraction of a percent
+	Mesh::SimplifyParams parts = PartitionedParams(bound);
+	parts.partFaces = 8192;
+	const size_t numParts = SimplifyArrays(input.vertices, input.faces, parts).faces.size();
+	EXPECT_LT(numWhole, input.faces.size() / 2);
+	EXPECT_NEAR(static_cast<double>(numParts), static_cast<double>(numWhole), 0.05 * numWhole);
+}
+
+TEST(SimplifyPartitioned, LocksHoldAcrossThePartBorders)
+{
+	Mesh mesh = BumpySphere(17);
+	// two openings, so there is a boundary to lock
+	std::vector<Mesh::FIndex> removes;
+	for (Mesh::FIndex f = 1000; f < 1040; ++f)
+		removes.push_back(f);
+	for (Mesh::FIndex f = 20000; f < 20030; ++f)
+		removes.push_back(f);
+	mesh.RemoveFaces(removes);
+	mesh.RemoveUnreferencedVertices();
+	const Mesh input = mesh;
+	std::mt19937 rng(5);
+	std::vector<uint8_t> locked(input.vertices.size());
+	for (uint8_t& lock : locked)
+		lock = rng() % 16 == 0;
+	const std::vector<float> bound(input.vertices.size(), 4e-6f);
+	Mesh::SimplifyParams params = PartitionedParams(bound);
+	params.locked = locked;
+	params.lockBoundary = true;
+	mesh.TrackOrigins();
+	mesh.Simplify(params);
+	ASSERT_LT(mesh.faces.size(), input.faces.size());
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+	Mesh probe = input;
+	probe.ListHalfEdges();
+	std::vector<uint8_t> mustStay(locked);
+	for (Mesh::VIndex v = 0; v < input.vertices.size(); ++v)
+		if (probe.halfMesh.VIsBoundary(v))
+			mustStay[v] = 1;
+	EXPECT_GT(std::count(mustStay.begin(), mustStay.end(), uint8_t(1)), std::count(locked.begin(), locked.end(), uint8_t(1)));
+	ExpectLockedContract(input, mesh, mustStay);
+}
+
+TEST(SimplifyPartitioned, NonManifoldInputIsRepairedOrRefused)
+{
+	Mesh mesh = BumpySphere(19);
+	// a second sphere touching the first in one vertex
+	Mesh other = BumpySphere(19);
+	const Mesh::VIndex numFirst = static_cast<Mesh::VIndex>(mesh.vertices.size());
+	const Mesh::VIndex pinch = 5000;
+	const Mesh::Vertex shift = mesh.vertices[pinch] * 2.f;
+	for (Mesh::Vertex& v : other.vertices)
+		v = shift - v; // point reflection through the pinch: touches there, winding kept
+	mesh.Join(other);
+	for (Mesh::Face& face : mesh.faces)
+		for (int k = 0; k < 3; ++k)
+			if (face[k] == numFirst + pinch)
+				face[k] = pinch;
+	const std::vector<float> bound(mesh.vertices.size(), 4e-6f);
+	Mesh::SimplifyParams params = PartitionedParams(bound);
+	params.repair = false;
+	EXPECT_TRUE(SimplifyArrays(mesh.vertices, mesh.faces, params).refused);
+	{ // a face target alone refuses it too
+		Mesh::SimplifyParams byTarget;
+		byTarget.target = 0.5f;
+		byTarget.repair = false;
+		Mesh copy = mesh;
+		copy.Simplify(byTarget);
+		EXPECT_EQ(copy.faces.size(), mesh.faces.size());
+		EXPECT_EQ(copy.vertices.size(), mesh.vertices.size());
+	}
+	params.repair = true;
+	std::vector<uint8_t> locked(mesh.vertices.size(), 0);
+	locked[pinch] = 1;
+	params.locked = locked;
+	const SimplifyArraysResult result = SimplifyArrays(mesh.vertices, mesh.faces, params);
+	ASSERT_FALSE(result.refused);
+	ASSERT_LT(result.faces.size(), mesh.faces.size() / 2);
+	// the locked pinch is there twice, once per sheet, both naming the input vertex
+	EXPECT_EQ(std::count(result.vertexOrigins.begin(), result.vertexOrigins.end(), pinch), 2);
+	// the unreferenced twin of the pinch is gone, nothing else names it
+	EXPECT_EQ(std::count(result.vertexOrigins.begin(), result.vertexOrigins.end(), numFirst + pinch), 0);
+	Mesh out;
+	out.vertices = result.vertices;
+	out.faces = result.faces;
+	EXPECT_TRUE(out.BuildHalfEdges());
+	EXPECT_TRUE(out.ValidateHalfMesh());
+}
+
+TEST(SimplifyPartitioned, NothingToDoIsReportedUnchanged)
+{
+	const Mesh input = corpus::UVSphere(16, 24);
+	Mesh::SimplifyParams params;
+	EXPECT_TRUE(SimplifyArrays(input.vertices, input.faces, params).unchanged); // no bound, no target
+	const std::vector<float> zero(input.vertices.size(), 0.f);
+	params.vertexMaxError = zero;
+	const SimplifyArraysResult locked = SimplifyArrays(input.vertices, input.faces, params);
+	EXPECT_FALSE(locked.unchanged);
+	EXPECT_EQ(locked.faces.size(), input.faces.size()); // every vertex locked: all faces stay
+	EXPECT_EQ(locked.vertices.size(), input.vertices.size());
+}
+
+// ---------------------------------------------------------------------------
+// The rules of the bounded kernel, and the distance bound
+// ---------------------------------------------------------------------------
+
+// A wavy sheet with an open outline, n cells a side.
+static Mesh WavySheet(unsigned n, uint32_t seed)
+{
+	Mesh mesh = corpus::GridPlane(n);
+	std::mt19937 rng(seed);
+	std::uniform_real_distribution<float> noise(-1.f, 1.f);
+	for (Mesh::Vertex& v : mesh.vertices) {
+		v /= static_cast<float>(n);
+		v.z() = 0.02f * std::sin(9.f * v.x()) * std::cos(7.f * v.y()) + 2e-4f * noise(rng);
+	}
+	return mesh;
+}
+
+static std::vector<std::pair<Mesh::VIndex, Mesh::VIndex>> OpenEdges(const Mesh& mesh)
+{
+	std::map<std::pair<Mesh::VIndex, Mesh::VIndex>, int> count;
+	for (const Mesh::Face& face : mesh.faces)
+		for (int k = 0; k < 3; ++k)
+			++count[{std::min(face[k], face[(k + 1) % 3]), std::max(face[k], face[(k + 1) % 3])}];
+	std::vector<std::pair<Mesh::VIndex, Mesh::VIndex>> open;
+	for (const auto& [edge, faces] : count)
+		if (faces == 1)
+			open.push_back(edge);
+	return open;
+}
+
+static double DistanceToSegment(const Mesh::Vertex& point, const Mesh::Vertex& a, const Mesh::Vertex& b)
+{
+	const Eigen::Vector3d p = point.cast<double>(), from = a.cast<double>(), along = b.cast<double>() - from;
+	const double lenSq = along.squaredNorm();
+	const double t = lenSq > 0 ? std::clamp((p - from).dot(along) / lenSq, 0.0, 1.0) : 0.0;
+	return (p - (from + along * t)).norm();
+}
+
+// Largest distance from `from` to the surface of `to`, by kind of sample.
+struct Deviation
+{
+	double vertices{0}; // the vertices of `from`
+	double edges{0}; // seven points along each of its edges
+	double centroids{0};
+	double middles{0}; // of the edges
+};
+static Deviation DeviationFrom(const Mesh& from, const Mesh& to)
+{
+	const TriangleBVH bvh(to);
+	const auto distance = [&bvh](const Mesh::Vertex& p) { return static_cast<double>(bvh.NearestPoint(p).dist); };
+	Deviation deviation;
+	for (const Mesh::Face& face : from.faces) {
+		for (int k = 0; k < 3; ++k) {
+			const Mesh::Vertex& a = from.vertices[face[k]];
+			const Mesh::Vertex& b = from.vertices[face[(k + 1) % 3]];
+			deviation.vertices = std::max(deviation.vertices, distance(a));
+			for (int i = 1; i < 8; ++i)
+				deviation.edges = std::max(deviation.edges, distance(a + (b - a) * (i / 8.f)));
+			deviation.middles = std::max(deviation.middles, distance((a + b) / 2.f));
+		}
+		deviation.centroids = std::max(deviation.centroids, distance((from.vertices[face[0]] + from.vertices[face[1]] + from.vertices[face[2]]) / 3.f));
+	}
+	return deviation;
+}
+
+static double SmallestAngleDeg(const Mesh& mesh)
+{
+	double smallest = 180;
+	for (const Mesh::Face& face : mesh.faces)
+		for (int k = 0; k < 3; ++k) {
+			const Eigen::Vector3d a = (mesh.vertices[face[(k + 1) % 3]] - mesh.vertices[face[k]]).cast<double>();
+			const Eigen::Vector3d b = (mesh.vertices[face[(k + 2) % 3]] - mesh.vertices[face[k]]).cast<double>();
+			smallest = std::min(smallest, std::acos(std::clamp(a.dot(b) / (a.norm() * b.norm()), -1.0, 1.0)) * 180 / std::numbers::pi);
+		}
+	return smallest;
+}
+
+// A vertex on an open edge never moves and leaves only along the boundary, while
+// every input vertex the new open edge replaces stays within its bound of it.
+TEST(SimplifyKernel, OpenBoundaryStaysWithinTheBound)
+{
+	const Mesh input = WavySheet(60, 3);
+	const float boundSq = 1e-5f;
+	const std::vector<float> bound(input.vertices.size(), boundSq);
+	for (const ErrorBound mode : {ErrorBound::Quadric, ErrorBound::Distance})
+		for (const unsigned partFaces : {1u << 30, 1024u}) { // in parts the outline crosses the borders
+			SCOPED_TRACE(partFaces);
+			SimplifyParams params;
+			params.vertexMaxError = bound;
+			params.bound = mode;
+			params.partFaces = partFaces;
+			const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+			ASSERT_LT(output.faces.size(), input.faces.size() / 2);
+			Mesh mesh;
+			mesh.vertices = output.vertices;
+			mesh.faces = output.faces;
+			const auto openOut = OpenEdges(mesh);
+			const auto openIn = OpenEdges(input);
+			ASSERT_LT(openOut.size(), openIn.size()); // the outline is decimated too
+			std::vector<uint8_t> onOutline(mesh.vertices.size(), 0);
+			for (const auto& [a, b] : openOut)
+				onOutline[a] = onOutline[b] = 1;
+			for (size_t v = 0; v < mesh.vertices.size(); ++v)
+				if (onOutline[v])
+					EXPECT_NE(output.vertexOrigins[v], math::NO_ID) << "outline vertex " << v << " moved";
+			double worst = 0;
+			for (const auto& [a, b] : openIn)
+				for (const Mesh::VIndex v : {a, b}) {
+					double nearest = std::numeric_limits<double>::max();
+					for (const auto& [c, d] : openOut)
+						nearest = std::min(nearest, DistanceToSegment(input.vertices[v], mesh.vertices[c], mesh.vertices[d]));
+					worst = std::max(worst, nearest);
+				}
+			EXPECT_LE(worst, std::sqrt(boundSq) * 1.0001);
+		}
+}
+
+// An unlocked vertex may collapse onto a locked one, but never so that two
+// locked vertices become neighbors.
+TEST(SimplifyKernel, NoNewEdgeJoinsTwoLockedVertices)
+{
+	const Mesh input = WavySheet(60, 5);
+	std::mt19937 rng(11);
+	std::vector<uint8_t> locked(input.vertices.size());
+	for (uint8_t& lock : locked)
+		lock = rng() % 6 == 0;
+	const std::vector<float> bound(input.vertices.size(), 1e-5f);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.locked = locked;
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	ASSERT_LT(output.faces.size(), input.faces.size());
+	std::set<std::pair<Mesh::VIndex, Mesh::VIndex>> lockedIn, lockedOut;
+	for (const Mesh::Face& face : input.faces)
+		for (int k = 0; k < 3; ++k) {
+			const Mesh::VIndex a = face[k], b = face[(k + 1) % 3];
+			if (locked[a] && locked[b])
+				lockedIn.emplace(std::min(a, b), std::max(a, b));
+		}
+	for (const Mesh::Face& face : output.faces)
+		for (int k = 0; k < 3; ++k) {
+			const Mesh::VIndex a = output.vertexOrigins[face[k]], b = output.vertexOrigins[face[(k + 1) % 3]];
+			if (a != math::NO_ID && b != math::NO_ID && locked[a] && locked[b])
+				lockedOut.emplace(std::min(a, b), std::max(a, b));
+		}
+	EXPECT_EQ(lockedOut, lockedIn);
+}
+
+// A closed tetrahedron would collapse into two faces back to back and those
+// into nothing: it stays, and the run ends.
+TEST(SimplifyKernel, ATetrahedronIsLeftAsItIs)
+{
+	Mesh input = WavySheet(30, 7);
+	Mesh small = corpus::TetrahedronMesh();
+	for (Mesh::Vertex& v : small.vertices)
+		v = v * 1e-3f + Mesh::Vertex(0.5f, 0.5f, 0.5f);
+	const size_t numSheetVertices = input.vertices.size();
+	input.Join(small);
+	const std::vector<float> bound(input.vertices.size(), 1.f); // far above the tetrahedron's size
+	for (const ErrorBound mode : {ErrorBound::Quadric, ErrorBound::Distance}) {
+		SimplifyParams params;
+		params.vertexMaxError = bound;
+		params.bound = mode;
+		const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		size_t numSmall = 0;
+		for (const Mesh::Face& face : output.faces) {
+			const Mesh::VIndex origin = output.vertexOrigins[face[0]];
+			numSmall += origin != math::NO_ID && origin >= numSheetVertices;
+		}
+		EXPECT_EQ(numSmall, 4u);
+		Mesh mesh;
+		mesh.vertices = output.vertices;
+		mesh.faces = output.faces;
+		EXPECT_TRUE(mesh.BuildHalfEdges());
+		EXPECT_TRUE(mesh.ValidateHalfMesh());
+	}
+}
+
+// The shape guards: no face turns over, and no angle below the limit appears
+// where the input had none.
+TEST(SimplifyKernel, GuardsKeepOrientationAndAngles)
+{
+	const Mesh input = BumpySphere(21);
+	const std::vector<float> bound(input.vertices.size(), 4e-6f);
+	SimplifyParams guarded;
+	guarded.vertexMaxError = bound;
+	guarded.partFaces = 1u << 30;
+	guarded.minAngle = 15;
+	SimplifyParams free = guarded;
+	free.minAngle = 0;
+	free.maxNormalChange = 0;
+	Mesh with, without;
+	{
+		SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, guarded);
+		with.vertices = std::move(output.vertices);
+		with.faces = std::move(output.faces);
+		output = SimplifyArrays(input.vertices, input.faces, free);
+		without.vertices = std::move(output.vertices);
+		without.faces = std::move(output.faces);
+	}
+	ASSERT_LT(with.faces.size(), input.faces.size() / 4);
+	for (const Mesh::Face& face : with.faces) {
+		const Eigen::Vector3f normal = (with.vertices[face[1]] - with.vertices[face[0]]).cross(with.vertices[face[2]] - with.vertices[face[0]]);
+		const Eigen::Vector3f centroid = (with.vertices[face[0]] + with.vertices[face[1]] + with.vertices[face[2]]) / 3.f;
+		EXPECT_GT(normal.dot(centroid), 0.f); // outward, as on the input sphere
+	}
+	// the input's own needles at the poles stay below any limit; away from them the guard holds its angle
+	Mesh band = with;
+	std::vector<Mesh::FIndex> polar;
+	for (Mesh::FIndex f = 0; f < band.faces.size(); ++f) {
+		const Mesh::Face& face = band.faces[f];
+		if (std::abs(band.vertices[face[0]].normalized().y()) > 0.9f || std::abs(band.vertices[face[1]].normalized().y()) > 0.9f || std::abs(band.vertices[face[2]].normalized().y()) > 0.9f)
+			polar.push_back(f);
+	}
+	band.RemoveFaces(polar);
+	Mesh bandFree = without;
+	polar.clear();
+	for (Mesh::FIndex f = 0; f < bandFree.faces.size(); ++f) {
+		const Mesh::Face& face = bandFree.faces[f];
+		if (std::abs(bandFree.vertices[face[0]].normalized().y()) > 0.9f || std::abs(bandFree.vertices[face[1]].normalized().y()) > 0.9f || std::abs(bandFree.vertices[face[2]].normalized().y()) > 0.9f)
+			polar.push_back(f);
+	}
+	bandFree.RemoveFaces(polar);
+	EXPECT_GE(SmallestAngleDeg(band), 15.0 - 1e-3);
+	EXPECT_LT(SmallestAngleDeg(bandFree), SmallestAngleDeg(band));
+}
+
+// ErrorBound::Distance: every input vertex within its bound of the output, and
+// the output's vertices and edges within the bound of the input.
+TEST(SimplifyDistance, BothSurfacesStayWithinTheBound)
+{
+	const float boundSq = 4e-6f;
+	for (int shape = 0; shape < 3; ++shape) {
+		SCOPED_TRACE(shape);
+		Mesh input = shape == 0 ? BumpySphere(31) : shape == 1 ? WavySheet(80, 9)
+		                                                       : corpus::CubeMesh(1.f);
+		if (shape == 2)
+			for (int level = 0; level < 5; ++level)
+				input.SubdivideFaces(std::vector<bool>(input.faces.size(), true));
+		const std::vector<float> bound(input.vertices.size(), boundSq);
+		SimplifyParams params;
+		params.vertexMaxError = bound;
+		params.bound = ErrorBound::Distance;
+		params.partFaces = 1u << 30;
+		const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		ASSERT_LT(output.faces.size(), input.faces.size() / 2);
+		EXPECT_GT(output.maxError, 0.f);
+		EXPECT_LE(output.maxError, 1.f);
+		Mesh mesh;
+		mesh.vertices = output.vertices;
+		mesh.faces = output.faces;
+		const double limit = std::sqrt(boundSq) * 1.001;
+		const Deviation toOutput = DeviationFrom(input, mesh), toInput = DeviationFrom(mesh, input);
+		EXPECT_LE(toOutput.vertices, limit);
+		EXPECT_LE(toInput.vertices, limit);
+		EXPECT_LE(toInput.edges, limit);
+		EXPECT_LE(toInput.centroids, limit);
+		// of the input's edges the kernel holds the quarter points; the rest of an edge
+		// and the inside of a face follow from that on these shapes
+		EXPECT_LE(toOutput.middles, limit);
+		EXPECT_LE(toOutput.edges, limit * 1.25);
+		EXPECT_LE(toOutput.centroids, limit * 1.25);
+		ASSERT_EQ(output.vertexError.size(), output.vertices.size());
+		for (size_t v = 0; v < output.vertices.size(); ++v)
+			EXPECT_LE(output.vertexError[v], boundSq * 1.001f);
+		EXPECT_TRUE(mesh.BuildHalfEdges());
+		EXPECT_TRUE(mesh.ValidateHalfMesh());
+	}
+}
+
+// The quadric bound does not hold the distance: the distance bound is what
+// makes the difference, at the price of some faces.
+TEST(SimplifyDistance, HoldsWhereTheQuadricBoundDoesNot)
+{
+	const Mesh input = BumpySphere(33);
+	const float boundSq = 4e-6f;
+	const std::vector<float> bound(input.vertices.size(), boundSq);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.partFaces = 1u << 30;
+	Mesh quadric, distance;
+	{
+		SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		quadric.vertices = std::move(output.vertices);
+		quadric.faces = std::move(output.faces);
+		params.bound = ErrorBound::Distance;
+		output = SimplifyArrays(input.vertices, input.faces, params);
+		distance.vertices = std::move(output.vertices);
+		distance.faces = std::move(output.faces);
+	}
+	EXPECT_GT(DeviationFrom(input, quadric).vertices, std::sqrt(boundSq));
+	EXPECT_LE(DeviationFrom(input, distance).vertices, std::sqrt(boundSq) * 1.001);
+	EXPECT_GT(distance.faces.size(), quadric.faces.size());
+}
+
+// Cut into parts, the second round is measured against the input too.
+TEST(SimplifyDistance, HoldsAcrossThePartBordersForAnyThreadCount)
+{
+	const Mesh input = BumpySphere(35);
+	const float boundSq = 4e-6f;
+	const std::vector<float> bound(input.vertices.size(), boundSq);
+	Mesh::SimplifyParams params = PartitionedParams(bound, 1);
+	params.bound = ErrorBound::Distance;
+	const SimplifyArraysResult one = SimplifyArrays(input.vertices, input.faces, params);
+	for (const unsigned threads : {2u, 8u}) {
+		params.threads = threads;
+		const SimplifyArraysResult more = SimplifyArrays(input.vertices, input.faces, params);
+		ASSERT_EQ(more.vertices.size(), one.vertices.size());
+		ASSERT_EQ(more.faces.size(), one.faces.size());
+		EXPECT_EQ(std::memcmp(more.vertices.data(), one.vertices.data(), one.vertices.size() * sizeof(Mesh::Vertex)), 0);
+		EXPECT_EQ(std::memcmp(more.faces.data(), one.faces.data(), one.faces.size() * sizeof(Mesh::Face)), 0);
+		EXPECT_EQ(more.vertexError, one.vertexError);
+	}
+	Mesh mesh;
+	mesh.vertices = one.vertices;
+	mesh.faces = one.faces;
+	const double limit = std::sqrt(boundSq) * 1.001;
+	// the lists of edge points cross the stitch with those of the vertices
+	const Deviation toOutput = DeviationFrom(input, mesh);
+	EXPECT_LE(toOutput.vertices, limit);
+	EXPECT_LE(toOutput.middles, limit);
+	const Deviation toInput = DeviationFrom(mesh, input);
+	EXPECT_LE(toInput.vertices, limit);
+	EXPECT_LE(toInput.edges, limit);
+	EXPECT_LE(one.maxError, 1.f);
+	// cutting costs little
+	params.partFaces = 1u << 30;
+	const size_t numWhole = SimplifyArrays(input.vertices, input.faces, params).faces.size();
+	params.partFaces = 8192;
+	const size_t numParts = SimplifyArrays(input.vertices, input.faces, params).faces.size();
+	EXPECT_NEAR(static_cast<double>(numParts), static_cast<double>(numWhole), 0.05 * numWhole);
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+}
+
+// A second pass given what the first spent stays within the bound of the FIRST
+// input, and still finds something to do where the first stopped early.
+TEST(SimplifyDistance, TwoPassesTogetherStayWithinTheBound)
+{
+	const Mesh raw = BumpySphere(37);
+	const float boundSq = 4e-6f;
+	const std::vector<float> quarter(raw.vertices.size(), boundSq / 4); // half the distance
+	for (const unsigned partFaces : {1u << 30, 1024u}) { // in parts the spent error crosses the stitch
+		SCOPED_TRACE(partFaces);
+		SimplifyParams params;
+		params.vertexMaxError = quarter;
+		params.bound = ErrorBound::Distance;
+		params.partFaces = partFaces;
+		const SimplifyArraysResult first = SimplifyArrays(raw.vertices, raw.faces, params);
+		ASSERT_LT(first.faces.size(), raw.faces.size());
+		ASSERT_GE(first.faces.size(), size_t(3) * 1024); // enough for the second pass to be cut too
+		const std::vector<float> full(first.vertices.size(), boundSq);
+		params.vertexMaxError = full;
+		params.vertexError = first.vertexError;
+		const SimplifyArraysResult second = SimplifyArrays(first.vertices, first.faces, params);
+		ASSERT_FALSE(second.unchanged);
+		EXPECT_LT(second.faces.size(), first.faces.size());
+		Mesh mesh;
+		mesh.vertices = second.vertices;
+		mesh.faces = second.faces;
+		const double limit = std::sqrt(boundSq) * 1.001;
+		EXPECT_LE(DeviationFrom(raw, mesh).vertices, limit);
+		const Deviation toRaw = DeviationFrom(mesh, raw);
+		EXPECT_LE(toRaw.vertices, limit);
+		EXPECT_LE(toRaw.edges, limit);
+		// the error it returns counts both passes
+		for (size_t v = 0; v < second.vertices.size(); ++v)
+			EXPECT_LE(second.vertexError[v], boundSq * 1.001f);
+		// with nothing carried the same second pass spends the whole bound again
+		params.vertexError = {};
+		const SimplifyArraysResult forgetful = SimplifyArrays(first.vertices, first.faces, params);
+		EXPECT_LT(forgetful.faces.size(), second.faces.size());
+	}
+}
+
+// The quadric bound carries its own measure the same way: less is left, so
+// less is removed.
+TEST(SimplifyParams, SpentErrorLeavesLessOfTheQuadricBound)
+{
+	const Mesh input = BumpySphere(39);
+	const std::vector<float> bound(input.vertices.size(), 4e-6f);
+	std::vector<float> spent(input.vertices.size(), 3e-6f);
+	for (const unsigned partFaces : {1u << 30, 2048u}) {
+		SCOPED_TRACE(partFaces);
+		SimplifyParams params;
+		params.vertexMaxError = bound;
+		params.partFaces = partFaces;
+		const SimplifyArraysResult fresh = SimplifyArrays(input.vertices, input.faces, params);
+		params.vertexError = spent;
+		const SimplifyArraysResult carried = SimplifyArrays(input.vertices, input.faces, params);
+		EXPECT_GT(carried.faces.size(), fresh.faces.size());
+		ASSERT_EQ(carried.vertexError.size(), carried.vertices.size());
+		for (size_t v = 0; v < carried.vertices.size(); ++v)
+			EXPECT_GE(carried.vertexError[v], 3e-6f * 0.999f); // never below what came in
+		// what a fresh run reports is what the bound is tested against
+		for (size_t v = 0; v < fresh.vertices.size(); ++v)
+			EXPECT_LE(fresh.vertexError[v], 4e-6f * 1.001f);
+	}
+}
+
+TEST(SimplifyParams, DistanceBoundAndSpentErrorNeedABound)
+{
+	const Mesh input = BumpySphere(41);
+	Mesh mesh = input;
+	Mesh::SimplifyParams params;
+	params.target = 0.5f;
+	params.bound = ErrorBound::Distance;
+	mesh.Simplify(params);
+	EXPECT_EQ(mesh.faces.size(), input.faces.size());
+	const std::vector<float> spent(input.vertices.size(), 1e-6f);
+	params.bound = ErrorBound::Quadric;
+	params.vertexError = spent;
+	mesh.Simplify(params);
+	EXPECT_EQ(mesh.faces.size(), input.faces.size());
+	// with a bound both go through, and the result reports what was spent
+	const std::vector<float> bound(input.vertices.size(), 4e-6f);
+	params = Mesh::SimplifyParams();
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	Mesh::SimplifyResult result;
+	mesh.Simplify(params, &result);
+	EXPECT_LT(mesh.faces.size(), input.faces.size());
+	EXPECT_EQ(result.vertexError.size(), mesh.vertices.size());
+	EXPECT_LE(result.maxError, 1.f);
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+}
+
+// A part can be one face, with nothing to collapse: it still goes through the
+// stitch, whether its vertices are its own or all on the border.
+TEST(SimplifyPartitioned, APartOfOneFaceGoesThroughTheStitch)
+{
+	Mesh input = corpus::UVSphere(48, 72);
+	const Mesh::VIndex stray = static_cast<Mesh::VIndex>(input.vertices.size());
+	input.vertices.push_back({3.f, 3.f, 3.f});
+	input.vertices.push_back({3.1f, 3.f, 3.f});
+	input.vertices.push_back({3.f, 3.1f, 3.f});
+	input.faces.push_back({stray, stray + 1, stray + 2});
+	const std::vector<float> bound(input.vertices.size(), 1e-4f);
+	for (const ErrorBound mode : {ErrorBound::Quadric, ErrorBound::Distance})
+		for (const unsigned partFaces : {1u, 256u}) { // 1: every occupied cell is a part
+			SCOPED_TRACE(partFaces);
+			Mesh::SimplifyParams params = PartitionedParams(bound, 1);
+			params.bound = mode;
+			params.partFaces = partFaces;
+			const SimplifyArraysResult one = SimplifyArrays(input.vertices, input.faces, params);
+			params.threads = 4;
+			const SimplifyArraysResult four = SimplifyArrays(input.vertices, input.faces, params);
+			ASSERT_EQ(four.vertices.size(), one.vertices.size());
+			ASSERT_EQ(four.faces.size(), one.faces.size());
+			EXPECT_EQ(std::memcmp(four.vertices.data(), one.vertices.data(), one.vertices.size() * sizeof(Mesh::Vertex)), 0);
+			EXPECT_EQ(std::memcmp(four.faces.data(), one.faces.data(), one.faces.size() * sizeof(Mesh::Face)), 0);
+			EXPECT_LT(one.faces.size(), input.faces.size() / 2);
+			size_t numStray = 0;
+			for (const Mesh::Face& face : one.faces) {
+				bool all = true;
+				for (int k = 0; k < 3; ++k)
+					all = all && one.vertexOrigins[face[k]] != math::NO_ID && one.vertexOrigins[face[k]] >= stray;
+				numStray += all;
+			}
+			EXPECT_EQ(numStray, 1u);
+			Mesh mesh;
+			mesh.vertices = one.vertices;
+			mesh.faces = one.faces;
+			EXPECT_TRUE(mesh.BuildHalfEdges());
+			EXPECT_TRUE(mesh.ValidateHalfMesh());
+		}
+}
+
+// An infinite bound leaves a vertex to the guards alone, in every vertex or in some.
+TEST(SimplifyDistance, AnInfiniteBoundLeavesOnlyTheGuards)
+{
+	Mesh input = corpus::UVSphere(48, 72);
+	for (Mesh::Vertex& v : input.vertices)
+		v *= 1.f + 0.02f * std::sin(9.f * v.x()) * std::cos(7.f * v.y());
+	const float boundSq = 4e-6f;
+	for (const bool everywhere : {true, false})
+		for (const unsigned partFaces : {1u << 30, 512u}) {
+			SCOPED_TRACE(partFaces);
+			std::vector<float> bound(input.vertices.size(), std::numeric_limits<float>::infinity());
+			if (!everywhere)
+				for (size_t v = 0; v < bound.size(); ++v)
+					if (input.vertices[v].z() < 0)
+						bound[v] = boundSq;
+			SimplifyParams params;
+			params.vertexMaxError = bound;
+			params.bound = ErrorBound::Distance;
+			params.partFaces = partFaces;
+			const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+			EXPECT_LT(output.faces.size(), input.faces.size() / 4);
+			EXPECT_LE(output.maxError, 1.f);
+			Mesh mesh;
+			mesh.vertices = output.vertices;
+			mesh.faces = output.faces;
+			EXPECT_TRUE(mesh.BuildHalfEdges());
+			EXPECT_TRUE(mesh.ValidateHalfMesh());
+			if (everywhere)
+				continue;
+			// where the bound is finite it still holds
+			double worst = 0;
+			const TriangleBVH bvh(mesh);
+			for (size_t v = 0; v < input.vertices.size(); ++v)
+				if (std::isfinite(bound[v]))
+					worst = std::max(worst, static_cast<double>(bvh.NearestPoint(input.vertices[v]).dist));
+			EXPECT_LE(worst, std::sqrt(boundSq) * 1.001);
+		}
+}
+
+// The vertex that stays takes over the tighter bound of the one merged into it.
+TEST(SimplifyParams, TheSurvivorHoldsTheTighterBound)
+{
+	const Mesh input = corpus::GridPlane(24); // flat: every inner vertex goes, whatever its bound
+	Mesh probe = input;
+	probe.ListHalfEdges();
+	const float tight = 1e-2f, loose = 1.f; // of the size of a cell, for the distance bound to certify the long edges
+	std::vector<float> bound(input.vertices.size());
+	for (size_t v = 0; v < bound.size(); ++v)
+		bound[v] = probe.halfMesh.VIsBoundary(static_cast<Mesh::VIndex>(v)) ? loose : tight;
+	for (const ErrorBound mode : {ErrorBound::Quadric, ErrorBound::Distance}) {
+		SimplifyParams params;
+		params.vertexMaxError = bound;
+		params.bound = mode;
+		const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		ASSERT_LT(output.faces.size(), input.faces.size() / 4);
+		ASSERT_EQ(output.vertexMaxError.size(), output.vertices.size());
+		for (size_t v = 0; v < output.vertices.size(); ++v) { // only outline vertices are left
+			ASSERT_NE(output.vertexOrigins[v], math::NO_ID);
+			ASSERT_EQ(bound[output.vertexOrigins[v]], loose);
+		}
+		EXPECT_EQ(*std::min_element(output.vertexMaxError.begin(), output.vertexMaxError.end()), tight);
+	}
+}
+
+// A bound far below the length of the edges still lets flat ground go: a new
+// edge is cut down to the tolerance before it is refused.
+TEST(SimplifyDistance, ABoundFarBelowTheEdgeLengthFlattensAPlane)
+{
+	const Mesh input = corpus::GridPlane(24);
+	const std::vector<float> bound(input.vertices.size(), 1e-6f); // a thousandth of a cell
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	EXPECT_LE(output.faces.size(), 4u);
+	Mesh mesh;
+	mesh.vertices = output.vertices;
+	mesh.faces = output.faces;
+	EXPECT_LE(DeviationFrom(input, mesh).vertices, 1e-3 * 1.001);
+	EXPECT_LE(DeviationFrom(mesh, input).edges, 1e-3 * 1.001);
+}
+
+// What a run reports as spent at a vertex covers how far the edges at it are
+// from the input, whatever happened to their faces since they were measured:
+// the next pass takes it from the bound of what it finds there.
+TEST(SimplifyDistance, TheErrorReportedCoversTheEdgesOfTheVertex)
+{
+	// under a bound this short most faces outlive several collapses around them
+	const Mesh input = BumpySphere(7);
+	const std::vector<float> bound(input.vertices.size(), 1e-7f);
+	for (const bool parts : {false, true}) {
+		SCOPED_TRACE(parts);
+		Mesh::SimplifyParams params = PartitionedParams(bound, 1);
+		params.bound = ErrorBound::Distance;
+		if (!parts)
+			params.partFaces = 1u << 30;
+		const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		ASSERT_LT(output.faces.size(), input.faces.size() / 2);
+		const TriangleBVH bvh(input);
+		size_t numShort = 0;
+		double worst = 0;
+		for (const Mesh::Face& face : output.faces)
+			for (int c = 0; c < 3; ++c) {
+				const Mesh::VIndex from = face[c], to = face[(c + 1) % 3];
+				const double reported = std::sqrt(std::min(output.vertexError[from], output.vertexError[to]));
+				for (int step = 0; step <= 8; ++step) {
+					const Mesh::Vertex at = output.vertices[from] + (output.vertices[to] - output.vertices[from]) * (step / 8.f);
+					const double away = bvh.NearestPoint(at).dist;
+					if (away > reported * 1.001 + 1e-7) {
+						++numShort;
+						worst = std::max(worst, away - reported);
+					}
+				}
+			}
+		EXPECT_EQ(numShort, 0u) << "short by up to " << worst;
+	}
+}
+
+// A vertex locked by a mask stands for what merged onto it like any survivor,
+// and is no longer locked in a pass that follows: it reports the tightest
+// bound. One locked by its own bound reports that.
+TEST(SimplifyParams, ALockedVertexReportsTheTightestBoundMergedOntoIt)
+{
+	const unsigned n = 8;
+	const Mesh input = corpus::GridPlane(n);
+	const Mesh::VIndex middle = (n / 2) * (n + 1) + n / 2, corner = 0;
+	std::vector<float> bound(input.vertices.size(), 1.f);
+	bound[middle] = 4.f;
+	bound[corner] = 0.f;
+	std::vector<uint8_t> locked(input.vertices.size(), 0);
+	locked[middle] = 1;
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.locked = locked;
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	ASSERT_LT(output.faces.size(), input.faces.size() / 4);
+	bool foundMiddle = false, foundCorner = false;
+	for (size_t v = 0; v < output.vertices.size(); ++v) {
+		if (output.vertexOrigins[v] == middle) {
+			foundMiddle = true;
+			EXPECT_EQ(output.vertices[v], input.vertices[middle]);
+			EXPECT_EQ(output.vertexMaxError[v], 1.f);
+		} else if (output.vertexOrigins[v] == corner) {
+			foundCorner = true;
+			EXPECT_EQ(output.vertexMaxError[v], 0.f);
+		} else {
+			EXPECT_EQ(output.vertexMaxError[v], 1.f);
+		}
+	}
+	EXPECT_TRUE(foundMiddle);
+	EXPECT_TRUE(foundCorner);
+}
+
+// The second round runs in chunks and comes back for the vertices they shared:
+// an open outline that crosses parts and chunks is held as in one piece, for
+// any thread count, and the cut costs next to nothing in faces.
+TEST(SimplifyPartitioned, AnOpenSheetGoesThroughTheChunksOfTheSecondRound)
+{
+	const Mesh input = WavySheet(160, 21);
+	const float boundSq = 4e-7f;
+	const std::vector<float> bound(input.vertices.size(), boundSq);
+	const auto openIn = OpenEdges(input);
+	for (const ErrorBound mode : {ErrorBound::Quadric, ErrorBound::Distance}) {
+		SCOPED_TRACE(mode == ErrorBound::Distance);
+		Mesh::SimplifyParams params = PartitionedParams(bound, 1);
+		params.bound = mode;
+		const SimplifyArraysResult one = SimplifyArrays(input.vertices, input.faces, params);
+		EXPECT_GT(one.numChunks, 1u);
+		EXPECT_GE(one.numJointChunks, 1u);
+		params.threads = 8;
+		const SimplifyArraysResult more = SimplifyArrays(input.vertices, input.faces, params);
+		ASSERT_EQ(more.vertices.size(), one.vertices.size());
+		ASSERT_EQ(more.faces.size(), one.faces.size());
+		EXPECT_EQ(std::memcmp(more.vertices.data(), one.vertices.data(), one.vertices.size() * sizeof(Mesh::Vertex)), 0);
+		EXPECT_EQ(std::memcmp(more.faces.data(), one.faces.data(), one.faces.size() * sizeof(Mesh::Face)), 0);
+		EXPECT_EQ(more.vertexError, one.vertexError);
+		Mesh mesh;
+		mesh.vertices = one.vertices;
+		mesh.faces = one.faces;
+		const auto openOut = OpenEdges(mesh);
+		ASSERT_LT(openOut.size(), openIn.size());
+		double worst = 0;
+		for (const auto& [a, b] : openIn)
+			for (const Mesh::VIndex v : {a, b}) {
+				double nearest = std::numeric_limits<double>::max();
+				for (const auto& [c, d] : openOut)
+					nearest = std::min(nearest, DistanceToSegment(input.vertices[v], mesh.vertices[c], mesh.vertices[d]));
+				worst = std::max(worst, nearest);
+			}
+		EXPECT_LE(worst, std::sqrt(boundSq) * 1.0001);
+		if (mode == ErrorBound::Distance) {
+			const double limit = std::sqrt(boundSq) * 1.001;
+			EXPECT_LE(DeviationFrom(input, mesh).vertices, limit);
+			const Deviation toInput = DeviationFrom(mesh, input);
+			EXPECT_LE(toInput.edges, limit);
+			EXPECT_LE(toInput.centroids, limit);
+		}
+		params.partFaces = 1u << 30;
+		const size_t numWhole = SimplifyArrays(input.vertices, input.faces, params).faces.size();
+		EXPECT_NEAR(static_cast<double>(one.faces.size()), static_cast<double>(numWhole), 0.05 * numWhole);
+		EXPECT_TRUE(mesh.BuildHalfEdges());
+		EXPECT_TRUE(mesh.ValidateHalfMesh());
+	}
+}
+
+// --- DecimatePiece: the four stages of a piece in one call -------------------
+
+// A wavy sheet with a hole in the middle and a loose pair of faces above it;
+// the vertices the hole leaves unreferenced are still listed.
+static Mesh PieceWithDefects(unsigned n, uint32_t seed)
+{
+	Mesh mesh = WavySheet(n, seed);
+	std::vector<Mesh::Face> kept;
+	for (const Mesh::Face& face : mesh.faces) {
+		const Mesh::Vertex centroid = (mesh.vertices[face[0]] + mesh.vertices[face[1]] + mesh.vertices[face[2]]) / 3.f;
+		if (std::hypot(centroid.x() - 0.5f, centroid.y() - 0.5f) >= 2.5f / static_cast<float>(n))
+			kept.push_back(face);
+	}
+	mesh.faces = kept;
+	const Mesh::VIndex base = static_cast<Mesh::VIndex>(mesh.vertices.size());
+	for (int corner = 0; corner < 4; ++corner)
+		mesh.vertices.emplace_back(0.2f + 0.01f * static_cast<float>(corner & 1), 0.2f + 0.01f * static_cast<float>(corner >> 1), 0.3f);
+	mesh.faces.emplace_back(base, base + 1, base + 2);
+	mesh.faces.emplace_back(base + 1, base + 3, base + 2);
+	mesh.InvalidateHalfMesh();
+	return mesh;
+}
+
+static void ExpectSameMesh(const Mesh& a, const Mesh& b)
+{
+	ASSERT_EQ(a.vertices.size(), b.vertices.size());
+	ASSERT_EQ(a.faces.size(), b.faces.size());
+	for (size_t v = 0; v < a.vertices.size(); ++v)
+		ASSERT_EQ(a.vertices[v], b.vertices[v]) << v;
+	for (size_t f = 0; f < a.faces.size(); ++f)
+		for (int c = 0; c < 3; ++c)
+			ASSERT_EQ(a.faces[f][c], b.faces[f][c]) << f;
+}
+
+TEST(DecimatePiece, EqualsTheFourCallsInARow)
+{
+	const Mesh input = PieceWithDefects(60, 3);
+	const float boundSq = 4e-6f;
+	Mesh::PieceParams params;
+	params.holes.maxHoleEdges = 40;
+	// no vertex added, so that a uniform bound follows the stages by itself
+	params.holes.fill = Mesh::CloseHolesParams::Fill::Triangulate;
+	params.components.minFaces = 8;
+	const std::vector<float> bound(input.vertices.size(), boundSq);
+	params.simplify.vertexMaxError = bound;
+	Mesh piece = input;
+	Mesh::PieceResult result;
+	piece.DecimatePiece(params, &result);
+	EXPECT_EQ(result.holesClosed, 1u);
+	EXPECT_EQ(result.componentsRemoved, 1u);
+	EXPECT_LT(piece.faces.size(), input.faces.size() / 2);
+	EXPECT_EQ(result.vertexMaxError.size(), piece.vertices.size());
+	EXPECT_EQ(result.vertexError.size(), piece.vertices.size());
+	EXPECT_FALSE(piece.TracksOrigins());
+
+	Mesh staged = input;
+	staged.Repair(params.repair);
+	EXPECT_EQ(staged.CloseHoles(params.holes), 1u);
+	EXPECT_EQ(staged.RemoveSmallComponents(params.components), 1u);
+	const std::vector<float> stagedBound(staged.vertices.size(), boundSq);
+	SimplifyParams simplify;
+	simplify.vertexMaxError = stagedBound;
+	staged.Simplify(simplify);
+	ExpectSameMesh(piece, staged);
+	EXPECT_TRUE(piece.BuildHalfEdges());
+	EXPECT_TRUE(piece.ValidateHalfMesh());
+}
+
+TEST(DecimatePiece, EveryArgumentFollowsItsVertices)
+{
+	const Mesh input = PieceWithDefects(60, 5);
+	const size_t numInput = input.vertices.size();
+	std::vector<uint8_t> referenced(numInput, 0), locked(numInput, 0), keep(numInput, 0), rim(numInput, 0);
+	for (const Mesh::Face& face : input.faces)
+		for (int c = 0; c < 3; ++c)
+			referenced[face[c]] = 1;
+	for (size_t v = 0; v < numInput; ++v)
+		locked[v] = input.vertices[v].x() == 0.25f; // a line of the sheet, clear of the hole
+	keep[numInput - 1] = 1; // a vertex of the loose pair
+	for (const auto& [a, b] : OpenEdges(input))
+		if (std::hypot(input.vertices[a].x() - 0.5f, input.vertices[a].y() - 0.5f) < 0.1f) {
+			rim[a] = rim[b] = 1;
+			break; // one edge of the hole's rim is enough to hold it open
+		}
+	const std::vector<float> bound(numInput, 4e-6f);
+	Mesh::PieceParams params;
+	params.holes.maxHoleEdges = 40;
+	params.components.minFaces = 8;
+	params.components.keep = keep;
+	params.simplify.vertexMaxError = bound;
+	params.simplify.locked = locked;
+	Mesh piece = input;
+	piece.TrackOrigins();
+	Mesh::PieceResult result;
+	piece.DecimatePiece(params, &result);
+	EXPECT_EQ(result.holesClosed, 1u);
+	EXPECT_EQ(result.componentsRemoved, 0u); // kept by its mask
+	EXPECT_LT(piece.faces.size(), input.faces.size() / 2);
+	// the maps name the input: a mapped vertex is where its input vertex was
+	ASSERT_EQ(piece.vertexOrigins.size(), piece.vertices.size());
+	ASSERT_EQ(piece.faceOrigins.size(), piece.faces.size());
+	std::vector<uint8_t> present(numInput, 0);
+	bool loosePair = false;
+	for (size_t v = 0; v < piece.vertices.size(); ++v) {
+		loosePair = loosePair || piece.vertices[v].z() > 0.2f;
+		const Mesh::VIndex origin = piece.vertexOrigins[v];
+		if (origin == math::NO_ID)
+			continue;
+		ASSERT_LT(origin, numInput);
+		EXPECT_EQ(piece.vertices[v], input.vertices[origin]);
+		present[origin] = 1;
+	}
+	EXPECT_TRUE(loosePair);
+	size_t numLocked = 0;
+	for (size_t v = 0; v < numInput; ++v)
+		if (locked[v] && referenced[v]) {
+			EXPECT_TRUE(present[v]) << v;
+			++numLocked;
+		}
+	EXPECT_EQ(numLocked, 61u);
+	for (const Mesh::FIndex origin : piece.faceOrigins)
+		EXPECT_TRUE(origin == math::NO_ID || origin < input.faces.size());
+	ASSERT_EQ(result.vertexMaxError.size(), piece.vertices.size());
+	for (const float value : result.vertexMaxError)
+		EXPECT_EQ(value, 4e-6f); // a fill vertex took the bound of its rim
+	EXPECT_TRUE(piece.BuildHalfEdges());
+	EXPECT_TRUE(piece.ValidateHalfMesh());
+
+	// a rim vertex in `exclude` holds the hole open; without the mask on the
+	// loose pair it goes
+	params.holes.exclude = rim;
+	params.components.keep = {};
+	Mesh open = input;
+	open.DecimatePiece(params, &result);
+	EXPECT_EQ(result.holesClosed, 0u);
+	EXPECT_EQ(result.componentsRemoved, 1u);
+	for (const Mesh::Vertex& v : open.vertices)
+		EXPECT_LT(v.z(), 0.2f);
+
+	// with every vertex locked the fill is all that changes: its faces, and
+	// the vertices it adds, are in the maps as new
+	const std::vector<uint8_t> all(numInput, 1);
+	params.holes.exclude = {};
+	params.simplify.locked = all;
+	Mesh filled = input;
+	filled.TrackOrigins();
+	filled.DecimatePiece(params, &result);
+	EXPECT_EQ(result.holesClosed, 1u);
+	size_t fillFaces = 0;
+	for (size_t f = 0; f < filled.faces.size(); ++f) {
+		if (filled.faceOrigins[f] != math::NO_ID)
+			continue;
+		++fillFaces;
+		for (int c = 0; c < 3; ++c)
+			EXPECT_LT(std::hypot(filled.vertices[filled.faces[f][c]].x() - 0.5f, filled.vertices[filled.faces[f][c]].y() - 0.5f), 0.1f);
+	}
+	EXPECT_GE(fillFaces, 3u);
+	EXPECT_EQ(filled.faces.size(), input.faces.size() - 2 + fillFaces);
+	for (size_t v = 0; v < filled.vertices.size(); ++v)
+		if (filled.vertexOrigins[v] == math::NO_ID)
+			EXPECT_LT(std::hypot(filled.vertices[v].x() - 0.5f, filled.vertices[v].y() - 0.5f), 0.1f);
+}
+
+TEST(DecimatePiece, RefusesAnArgumentOfTheWrongSize)
+{
+	const Mesh input = PieceWithDefects(20, 1);
+	const std::vector<float> bound(input.vertices.size(), 4e-6f), shortBound(input.vertices.size() - 1, 4e-6f);
+	const std::vector<uint8_t> shortMask(input.vertices.size() - 1, 0);
+	for (int which = 0; which < 6; ++which) {
+		SCOPED_TRACE(which);
+		Mesh::PieceParams params;
+		params.simplify.vertexMaxError = bound;
+		if (which == 5)
+			params.simplify.target = -1.f; // refused before the repair, not after it
+		else if (which == 0)
+			params.simplify.vertexMaxError = shortBound;
+		else if (which == 1)
+			params.holes.only = shortMask;
+		else if (which == 2)
+			params.components.keep = shortMask;
+		else if (which == 3)
+			params.simplify.locked = shortMask;
+		else {
+			params.simplify.vertexMaxError = {};
+			params.simplify.bound = ErrorBound::Distance; // needs a bound
+		}
+		Mesh piece = input;
+		Mesh::PieceResult result;
+		result.holesClosed = 7;
+		piece.DecimatePiece(params, &result);
+		ExpectSameMesh(piece, input);
+		EXPECT_EQ(result.holesClosed, 0u);
+	}
+}
+
+// Two pieces decimated with their cut locked, welded, and finished as one
+// strip: the cut is decimated too and the two passes together stay within the
+// bound of the mesh the pieces were cut from.
+TEST(DecimatePiece, FinishesTheSeamOfTwoPieces)
+{
+	const Mesh whole = WavySheet(64, 7);
+	const size_t numWhole = whole.vertices.size();
+	const float boundSq = 4e-6f;
+	const std::vector<float> quarter(numWhole, boundSq / 4); // half the distance
+	std::vector<uint8_t> cut(numWhole, 0);
+	for (size_t v = 0; v < numWhole; ++v)
+		cut[v] = whole.vertices[v].x() == 0.5f;
+	Mesh joined;
+	std::vector<float> spent;
+	std::map<std::tuple<float, float, float>, Mesh::VIndex> onCut;
+	size_t cutBefore = 0;
+	for (int side = 0; side < 2; ++side) {
+		Mesh piece;
+		piece.vertices = whole.vertices;
+		for (const Mesh::Face& face : whole.faces)
+			if (((whole.vertices[face[0]].x() + whole.vertices[face[1]].x() + whole.vertices[face[2]].x()) / 3.f < 0.5f) == (side == 0))
+				piece.faces.push_back(face);
+		SimplifyParams params;
+		params.vertexMaxError = quarter;
+		params.lockBoundaryMask = cut;
+		params.bound = ErrorBound::Distance;
+		Mesh::SimplifyResult result;
+		piece.Simplify(params, &result);
+		ASSERT_EQ(result.vertexError.size(), piece.vertices.size());
+		// weld: a cut vertex is in both pieces, where it was
+		std::vector<Mesh::VIndex> index(piece.vertices.size());
+		for (size_t v = 0; v < piece.vertices.size(); ++v) {
+			const Mesh::Vertex& p = piece.vertices[v];
+			const auto found = p.x() == 0.5f ? onCut.find({p.x(), p.y(), p.z()}) : onCut.end();
+			if (found != onCut.end()) {
+				index[v] = found->second;
+				continue;
+			}
+			index[v] = static_cast<Mesh::VIndex>(joined.vertices.size());
+			if (p.x() == 0.5f) {
+				onCut[{p.x(), p.y(), p.z()}] = index[v];
+				++cutBefore;
+			}
+			joined.vertices.push_back(p);
+			spent.push_back(result.vertexError[v]);
+		}
+		for (const Mesh::Face& face : piece.faces)
+			joined.faces.emplace_back(index[face[0]], index[face[1]], index[face[2]]);
+	}
+	EXPECT_EQ(cutBefore, 65u); // locked: all of it is still there
+	const size_t facesBefore = joined.faces.size();
+	const std::vector<float> full(joined.vertices.size(), boundSq);
+	Mesh::PieceParams params;
+	params.closeHoles = false;
+	params.simplify.vertexMaxError = full;
+	params.simplify.vertexError = spent;
+	params.simplify.bound = ErrorBound::Distance;
+	Mesh::PieceResult result;
+	joined.DecimatePiece(params, &result);
+	EXPECT_LT(joined.faces.size(), facesBefore);
+	size_t cutAfter = 0;
+	for (const Mesh::Vertex& v : joined.vertices)
+		cutAfter += v.x() == 0.5f;
+	EXPECT_LT(cutAfter, cutBefore / 2);
+	EXPECT_TRUE(OpenEdges(joined).size() <= 4u * 64u); // nothing opened along the cut
+	const double limit = std::sqrt(boundSq) * 1.001;
+	const Deviation toResult = DeviationFrom(whole, joined), toWhole = DeviationFrom(joined, whole);
+	EXPECT_LE(toResult.vertices, limit);
+	EXPECT_LE(toWhole.vertices, limit);
+	EXPECT_LE(toWhole.edges, limit);
+	ASSERT_EQ(result.vertexError.size(), joined.vertices.size());
+	for (const float value : result.vertexError)
+		EXPECT_LE(value, boundSq * 1.001f);
+	EXPECT_TRUE(joined.BuildHalfEdges());
+	EXPECT_TRUE(joined.ValidateHalfMesh());
+}
+
+TEST(DecimatePiece, WithoutHolesAndComponentsEqualsSimplify)
+{
+	const Mesh input = PieceWithDefects(40, 9);
+	const std::vector<float> bound(input.vertices.size(), 4e-6f);
+	Mesh::PieceParams params;
+	params.closeHoles = false;
+	params.simplify.vertexMaxError = bound;
+	Mesh piece = input, simplified = input;
+	piece.DecimatePiece(params);
+	// the piece's repair drops the vertices no face uses, as Simplify does
+	simplified.Simplify(params.simplify);
+	EXPECT_LT(piece.faces.size(), input.faces.size());
+	ExpectSameMesh(piece, simplified);
+	EXPECT_TRUE(piece.BuildHalfEdges());
+	EXPECT_TRUE(piece.ValidateHalfMesh());
+}
+
+TEST(DecimatePiece, AcceptsAMeshWithoutFaces)
+{
+	for (const bool drop : {true, false}) {
+		SCOPED_TRACE(drop);
+		Mesh piece;
+		piece.vertices = {Mesh::Vertex(0, 0, 0), Mesh::Vertex(1, 0, 0), Mesh::Vertex(0, 1, 0)};
+		const std::vector<float> bound(piece.vertices.size(), 4e-6f);
+		Mesh::PieceParams params;
+		params.repair.dropUnreferencedVertices = drop;
+		params.components.minFaces = 8;
+		params.simplify.vertexMaxError = bound;
+		Mesh::PieceResult result;
+		piece.DecimatePiece(params, &result);
+		EXPECT_TRUE(piece.faces.empty());
+		EXPECT_EQ(piece.vertices.size(), drop ? 0u : 3u);
+		EXPECT_EQ(result.holesClosed, 0u);
+		EXPECT_EQ(result.componentsRemoved, 0u);
 	}
 }
 

@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <halfmesh/Arrays.h>
 #include <halfmesh/HalfMesh.h>
 #include <halfmesh/OrientedBoundingBox.h>
 #include <halfmesh/Util/Maths.h>
@@ -79,6 +80,23 @@ class Mesh
 	std::vector<TexIndex> faceTexblobs;
 	std::vector<Image3u> texturesDiffuse; // diffuse color images, one for each texture blob (no.blobs)
 
+	// Origin maps: either both empty (not tracked), or exactly parallel to
+	// `vertices` and to the faces. TrackOrigins() starts them as the identity; from
+	// then on every operation keeps them, so after any sequence of calls entry i
+	// names the element of the mesh as it was at TrackOrigins() that element i is,
+	// or NO_ID for an element that did not exist then.
+	//  - a vertex an operation creates (a hole-fill or midpoint vertex, the vertex
+	//    a decimating collapse places at a new position, a joined mesh's vertex) is
+	//    NO_ID; a vertex a collapse keeps where it was keeps its origin, and so
+	//    does a vertex a smoother moves;
+	//  - the copy of a split vertex carries its source's origin, so an origin can
+	//    appear more than once;
+	//  - a face keeps its origin through the collapse of its neighbors, and the
+	//    pieces of a split face carry that face's origin; a fill face is NO_ID.
+	// RemeshIsotropic rebuilds the surface and stops the tracking (both cleared).
+	std::vector<VIndex> vertexOrigins;
+	std::vector<FIndex> faceOrigins;
+
 	// Largest texture-blob count a mesh may carry. openMVS holds its texture
 	// array as cList<Image8U3,...,TexIndex>, whose size field is that same
 	// uint8, so 255 is the largest count both sides can address faithfully
@@ -101,7 +119,13 @@ class Mesh
 	// shared across threads must already be face-synced (every public method syncs
 	// on exit, so this only bites inside a BeginHalfEdgePipeline scope).
 	void SyncFacesConst() const { const_cast<Mesh*>(this)->SyncFaces(); }
+	// drop every optional array, the origin maps included (tracking stops)
 	void ReleaseOptional();
+	// start (or restart) the origin maps as the identity over the current mesh
+	void TrackOrigins();
+	// the vertex map is the flag: a tracked mesh may have no face left
+	bool TracksOrigins() const { return !vertexOrigins.empty(); }
+	void ClearOrigins();
 	// Per-vertex attribute bookkeeping, so every vertex remover/splitter keeps the
 	// whole set parallel to `vertices` instead of naming one array at a time.
 	// Positions stay with the caller: the removers need the vacated slot for their
@@ -131,6 +155,12 @@ class Mesh
 	void VertexAttributesSwapPop(VIndex idx, TexLayout tex);
 	// Append a copy of `source`'s entries, for a vertex split.
 	void VertexAttributesAppendFrom(VIndex source);
+	// Append the origin of a vertex no source vertex stands for (a fill or
+	// midpoint vertex); the caller appends the attributes it interpolates.
+	void VertexAttributesAppendNew();
+	// point the half-edge structure's face mirror at faceOrigins while the
+	// origins are tracked
+	void ArmFaceMirror();
 	// Drop the attributes that moving a vertex invalidates; call this from any
 	// operation that relocates vertices rather than only renumbering them.
 	void InvalidateVertexNormals() { vertexNormals.clear(); }
@@ -370,17 +400,26 @@ class Mesh
 	// initialize the half-edge structure to represent the mesh surface.
 	// Non-manifold input is detected (the manifold-only build fails cleanly)
 	// and auto-repaired via ListHalfEdgesSafe with a logged warning — a
-	// geometry-preserving MUTATION of the mesh (duplicate faces reduced to one
-	// copy, self-edge faces dropped, non-manifold fans/bow-ties split,
-	// unreferenced vertices removed). Every half-edge consumer (Simplify,
+	// MUTATION of the mesh that moves no vertex and keeps the order of what
+	// stays: faces that repeat an index and duplicate faces are dropped, every
+	// further fan of a non-manifold vertex gets a copy of it at the same
+	// position, appended after the existing vertices, and unreferenced vertices
+	// are dropped (the build cannot hold them). Without unreferenced vertices,
+	// input vertex i is still vertex i. Every half-edge consumer (Simplify,
 	// RemeshIsotropic, CloseHoles, SegmentCharts, ...) therefore operates on,
 	// and returns, the manifoldized mesh: identity/clamped calls on
-	// non-manifold input return that repaired mesh, not the raw input.
+	// non-manifold input return that repaired mesh, not the raw input. Call
+	// BuildHalfEdges() first to refuse such input instead; TrackOrigins() first
+	// to learn what the repair did.
 	void ListHalfEdges();
+	// build the half-edge structure only if the mesh is manifold as indexed:
+	// returns false, with the mesh untouched and no structure, when it would
+	// need the repair above. True also when the structure already exists.
+	bool BuildHalfEdges();
 	// initialize the half-edge structure to represent the mesh surface
-	// for the general case in which the mesh might be non-manifold:
-	// welds coincident vertices, removes duplicate/degenerate faces and fixes
-	// non-manifold topology, then builds the half-edge structure
+	// for the general case in which the mesh might be non-manifold: runs
+	// Repair without its weld (so coincident copies of an earlier split stay
+	// apart), then builds the half-edge structure
 	void ListHalfEdgesSafe();
 	// cheap O(faces) test for EDGE-manifoldness (no self-edge faces,
 	// no directed-edge duplicated, no edge shared by more than two faces).
@@ -498,12 +537,35 @@ class Mesh
 
 	private:
 	bool RemoveFacesHalfEdgeImpl(std::vector<FIndex>&, std::vector<VIndex>& removedVerts, std::vector<VIndex>& splitSrcVerts);
+	// Repair that also hands out, per vertex of the repaired mesh, the vertex of
+	// the mesh before the call it is or copies (left empty when nothing changed)
+	unsigned RepairImpl(const RepairParams&, RepairStats*, std::vector<VIndex>* vertexSources);
+	// ListHalfEdges for an operation taking a per-vertex argument: the same build
+	// and implicit repair, which also reports the sources (see RepairImpl)
+	void ListHalfEdges(std::vector<VIndex>& vertexSources);
 	// RemoveFaces with the texture layout its caller classified before shrinking
 	void RemoveFacesImpl(std::vector<FIndex>&, bool updateLists, TexLayout tex);
 
 	public:
 	// removes all faces outside the given oriented bounding-box
 	unsigned RemoveFacesOutside(const halfmesh::OBB&);
+
+	typedef halfmesh::RepairParams RepairParams;
+	typedef halfmesh::RepairStats RepairStats;
+	// make the mesh fit for the half-edge build without moving a vertex: weld
+	// coincident vertices, drop faces that repeat an index and duplicate faces,
+	// give every fan of a non-manifold vertex its own copy AT THE SAME POSITION and
+	// drop unreferenced vertices; every step can be switched off (RepairParams).
+	// Surviving vertices and faces keep their relative order, the copies are
+	// appended after all surviving vertices, and nothing moves unless
+	// params.displace asks for it. Every attribute follows, and so do the origin
+	// maps. Runs on the arrays, in parallel, and gives the same result for any
+	// thread count; the half-edge structure is dropped when anything changed.
+	// Coincident copies are separate vertices: welding the result by position
+	// (RemoveDuplicateVertices, a file format that welds) makes it non-manifold
+	// again.
+	// return the number of copies appended
+	unsigned Repair(const RepairParams& params = {}, RepairStats* stats = nullptr);
 
 	// find all non-manifold edges and vertices and fix topology to manifold
 	// by duplicating the non-manifold vertices; assigning the new vertex to
@@ -521,6 +583,21 @@ class Mesh
 	// clean the mesh by removing small components
 	//  - minComponentSize: remove components with less number of faces
 	unsigned RemoveSmallComponents(unsigned minComponentSize);
+
+	// Which components RemoveSmallComponents takes: those below EVERY limit that
+	// is set (a limit of 0 is not set, and with none set nothing is removed).
+	struct ComponentParams
+	{
+		unsigned minFaces{0}; // fewer faces than this
+		real minArea{0}; // less surface area than this, in squared world units
+		// per-vertex mask, empty or one entry per vertex of the mesh as passed in:
+		// a component touching a set vertex stays whatever its size
+		std::span<const uint8_t> keep;
+	};
+	// same removal under the limits of `params`; a wrong-sized mask is refused with
+	// a warning and the mesh is left untouched
+	// return the number of components removed
+	unsigned RemoveSmallComponents(const ComponentParams& params);
 
 	// remove faces containing an edge longer than percentile95(edgeLength)*factor
 	// (factor <= 0 disables); return number of faces removed
@@ -593,19 +670,18 @@ class Mesh
 	//      distance, IN/OUT over any contiguous float buffer (a std::vector or
 	//      std::array binds directly, a raw, Eigen or numpy buffer as {data, size};
 	//      empty = no bound). Exact mode only (aggressiveness 0).
-	//      In: one entry per vertex as the half-edge build leaves them (a non-manifold
-	//      mesh is manifoldized on entry and can gain vertices: build or repair first;
-	//      a wrong-sized buffer, or one combined with minEdgeLength/aggressiveness, is
-	//      refused with a warning and the decimation runs unbounded). Out: nothing is
-	//      copied, the buffer is compacted in place in lockstep with `vertices`, so its
-	//      first vertices.size() entries hold each survivor's bound (the smaller bound
-	//      of everything merged into it).
-	//      An edge collapses only while the mean squared distance of its optimal point
+	//      In: one entry per vertex of the mesh as passed in (a wrong-sized buffer,
+	//      or one combined with minEdgeLength/aggressiveness, is refused with a
+	//      warning and the decimation runs unbounded). Out: the first vertices.size()
+	//      entries hold each survivor's bound (the smaller bound of everything merged
+	//      into it); when the implicit repair left more vertices than the buffer
+	//      holds, the bounds past its end are not returned (warning). This is
+	//      Simplify(SimplifyParams) with the bound and the target, see there.
+	//      An edge collapses only while the mean squared distance of its new point
 	//      to the planes its merged quadric accumulated (the QEM error over the
 	//      quadric's plane weight) is at most the smaller bound of its two endpoints;
 	//      the queue still orders by the raw QEM error. A bound of zero or less LOCKS
-	//      its vertex; NaN locks it too. No edge touching a locked vertex is a
-	//      candidate, nor even costed. With
+	//      its vertex; NaN locks it too. With
 	//      decimateRatio == 1 the decimation runs until no edge passes its bound; with
 	//      a face target it stops at whichever comes first (no shortfall warning then).
 	//      Being per vertex is what makes a tolerance stated in image pixels
@@ -625,6 +701,33 @@ class Mesh
 	// collapses (measured: target reached at +3% area vs +50% at the raw floor).
 	void Simplify(float decimateRatio, float minEdgeLength = 0.f, float aggressiveness = 0.f);
 	void Simplify(float decimateRatio, float minEdgeLength, float aggressiveness, std::span<float> vertexMaxError);
+
+	// Bounded and locked decimation. Every per-vertex argument is either empty or
+	// holds one entry per vertex of the mesh AS PASSED IN: when the mesh needs the
+	// implicit repair (see ListHalfEdges), the copies it appends take the entries
+	// of their sources. A wrong-sized argument is refused with a warning and the
+	// mesh is left untouched.
+	typedef halfmesh::SimplifyParams SimplifyParams; // see Arrays.h
+	struct SimplifyResult
+	{
+		// each surviving vertex's bound: the smallest among its own and those of
+		// the vertices that merged onto it, also for a vertex a mask locked. Empty
+		// when the call ran without a bound.
+		std::vector<float> vertexMaxError;
+		// with a bound: the error spent at each surviving vertex, a squared
+		// distance; pass it as SimplifyParams::vertexError to a later pass
+		std::vector<float> vertexError;
+		// ErrorBound::Distance: the largest ratio of a measured distance to its
+		// tolerance, never above 1
+		float maxError{0};
+	};
+	// Array-native (SimplifyArrays): the faces are harvested, decimated over
+	// arrays and the half-edge structure is left empty. Vertex colors and normals
+	// and the face attributes are dropped; the origin maps follow.
+	// With no bound and no lock this is Simplify(params.target); with locks alone
+	// the target is the stopping rule, and target == 1 is then the identity.
+	// ErrorBound::Distance and vertexError need a bound and are refused without.
+	void Simplify(const SimplifyParams& params, SimplifyResult* result = nullptr);
 
 	// fill every hole (boundary loop) spanned by at most maxHoleEdges edges,
 	// smallest first, by Liepa minimum-weight triangulation followed by refining
@@ -648,6 +751,83 @@ class Mesh
 	// return the number of holes closed
 	unsigned CloseHoles(unsigned maxHoleEdges = 30, std::vector<std::vector<FIndex>>* holesFaces = NULL);
 
+	// Which holes CloseHoles fills, and how. A hole stays open when ANY limit
+	// that is set is exceeded; a limit of 0 is not set, so the default fills every
+	// hole the rules above do not leave open.
+	struct CloseHolesParams
+	{
+		unsigned maxHoleEdges{0}; // boundary edges of the loop
+		Type maxPerimeter{0}; // length of the rim, in world units
+		Type maxDiameter{0}; // distance of the two rim vertices furthest apart, in world units
+		// per-vertex masks, empty or one entry per vertex of the mesh as passed in
+		// (when the mesh needs the implicit repair, see ListHalfEdges, a copy of a
+		// split vertex takes its source's entry):
+		// a loop with any rim vertex set in `exclude` stays open
+		std::span<const uint8_t> exclude;
+		// a loop is filled only if every rim vertex is set in `only`
+		std::span<const uint8_t> only;
+		enum class Fill : uint8_t {
+			Triangulate, // minimum-weight triangulation of the rim: no vertex added
+			Refine, // and remeshed to the surrounding density
+			RefineAndFair // and the added vertices faired
+		};
+		Fill fill{Fill::RefineAndFair};
+		// worker threads, 0 = all; the result does not depend on it
+		unsigned threads{0};
+	};
+	// what each closed hole became, entry i of both lists being the same hole
+	struct CloseHolesResult
+	{
+		std::vector<std::vector<FIndex>> faces; // the faces added
+		// the rim, as vertex indices of the returned mesh, in loop order: a fill
+		// face on the rim traverses rim[k] -> rim[k + 1]. A point the loop passes
+		// twice (see above) is listed at each pass.
+		std::vector<std::vector<VIndex>> rims;
+	};
+	// CloseHoles under `params`; a wrong-sized mask is refused with a warning and
+	// the mesh is left untouched
+	// return the number of holes closed
+	unsigned CloseHoles(const CloseHolesParams& params, CloseHolesResult* result = nullptr);
+
+	// The post-process of one piece of a larger mesh (a tile, or the strip around
+	// a cut) in one call: Repair, CloseHoles, RemoveSmallComponents and the
+	// bounded Simplify, in that order, with one half-edge build for the two
+	// stages that need it. Every per-vertex argument of every stage is empty or
+	// holds one entry per vertex of the mesh AS PASSED IN and follows the vertices
+	// through the stages. A vertex a hole fill adds takes the smallest positive
+	// bound of its hole's rim (none: it is locked) and no mask.
+	struct PieceParams
+	{
+		// Not welding by default (the constructor): vertices that a weld merges
+		// keep the per-vertex entries of the first of them only, which can drop
+		// a lock or a mask. Weld first, with Repair, where the input needs it.
+		PieceParams() { repair.weldVertices = false; }
+		RepairParams repair;
+		bool closeHoles{true};
+		CloseHolesParams holes;
+		ComponentParams components; // no limit set: no component is removed
+		SimplifyParams simplify;
+	};
+	struct PieceResult : SimplifyResult
+	{
+		unsigned holesClosed{0};
+		unsigned componentsRemoved{0};
+	};
+	// The origin maps, when tracked, follow as through the four calls. A
+	// wrong-sized argument, a target that is no face count or fraction, or a
+	// distance bound or spent error without a bound, is refused with a warning
+	// and the mesh is left untouched.
+	// To finish a seam (a strip of decimated pieces welded along their cut):
+	// holes.only = the vertices that are not held by the rest of the mesh,
+	// simplify.locked = the held ones, simplify.vertexError = what the pieces'
+	// own passes spent (SimplifyResult::vertexError).
+	void DecimatePiece(const PieceParams& params, PieceResult* result = nullptr);
+
+	private:
+	unsigned CloseHolesImpl(const CloseHolesParams&, std::vector<std::vector<FIndex>>* holesFaces,
+	                        std::vector<std::vector<VIndex>>* rims);
+
+	public:
 	// smooth the vertex positions in place using HC Laplacian smoothing:
 	// "Improved Laplacian Smoothing of Noisy Surface Meshes", Vollmer, Mencl
 	// and Mueller, EUROGRAPHICS 1999 — a uniform-Laplacian step followed by a

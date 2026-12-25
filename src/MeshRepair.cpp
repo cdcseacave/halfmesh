@@ -17,11 +17,13 @@
 #include <halfmesh/Util/Accumulator.h>
 #include <halfmesh/Util/Hash.h> // std::hash<std::tuple<...>>
 #include "ParallelFor.h"
+#include "RepairShared.h"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <tuple>
 #include <unordered_map>
@@ -43,28 +45,25 @@ void Mesh::ListHalfEdgesSafe()
 {
 	SyncFaces();
 	halfMesh.Clear();
-	// Make the mesh manifold so the (manifold-only) half-edge build succeeds.
-	// Order matters: weld coincident vertices first (recovers shared edges from
-	// seam-split / per-texture sub-meshes), then drop duplicate and degenerate
-	// faces (HalfMesh::Build rejects self-edge/duplicate-directed-edge faces),
-	// then separate the remaining non-manifold fans/bow-ties.
+	// Make the mesh manifold so the (manifold-only) half-edge build succeeds:
+	// drop duplicate and degenerate faces (HalfMesh::Build rejects
+	// self-edge/duplicate-directed-edge faces; one copy of a duplicated face
+	// stays), then separate the non-manifold fans/bow-ties.
 	//
-	// RemoveDegenerateFaces(0.f) — thArea=0 — is topology-only: it removes ONLY
-	// faces with a repeated vertex index (the self-edge faces Build rejects) and
-	// keeps every distinct-index face, including tiny slivers. Auto-repair must be
+	// Only faces with a repeated vertex index count as degenerate here: every
+	// distinct-index face stays, tiny slivers included. Auto-repair must be
 	// geometry-preserving (a photogrammetry mesh can have millions of valid
-	// near-zero-area faces); the default 1e-5 area cull would silently delete them
-	// and punch holes. Deliberate sliver-cleaning stays opt-in via an explicit
+	// near-zero-area faces); an area cull would silently delete them and punch
+	// holes. Deliberate sliver-cleaning stays opt-in via an explicit
 	// RemoveDegenerateFaces(th) call.
-	RemoveDuplicateVertices();
-	// keep ONE copy of each duplicated face (removeBothFaces=false): the
-	// default removes every copy, deleting valid surface — auto-repair must be
-	// geometry-preserving (same principle as the thArea=0 choice below), and
-	// one surviving copy has unique directed edges, satisfying Build.
-	RemoveDuplicateFaces(false);
-	RemoveDegenerateFaces(0.f);
-	RemoveUnreferencedVertices();
-	FixNonManifold();
+	//
+	// No weld: an implicit repair must not move what the caller indexed, and a
+	// weld would merge the coincident copies a previous repair left in place, on
+	// every later build. Unreferenced vertices do go, since the build cannot hold
+	// them; the vertices after them move up, in order.
+	RepairParams params;
+	params.weldVertices = false;
+	Repair(params);
 	if (!halfMesh.Build(*this))
 		REPORT_WARNING("mesh still non-manifold after repair; half-edge build incomplete");
 }
@@ -103,23 +102,32 @@ Mesh::VIndex Mesh::RemoveDuplicateVertices(Type epsilon)
 	SyncFaces();
 	if (vertices.empty())
 		return 0;
+	if (!std::isfinite(epsilon)) {
+		REPORT_WARNING("RemoveDuplicateVertices: non-finite epsilon; no-op");
+		return 0;
+	}
+	// Each vertex welds into the first one at its (optionally grid-snapped)
+	// position. glTF and other seam-splitting formats duplicate positions
+	// bit-for-bit, so the exact-match (epsilon == 0) path recovers the shared
+	// vertices perfectly.
+	std::vector<VIndex> representative;
+	if (detail::ComputeWeldRepresentatives(vertices, epsilon, representative) == 0)
+		return 0; // nothing coincident
 	const VIndex n = static_cast<VIndex>(vertices.size());
 	const bool hasColors = vertexColors.size() == vertices.size();
 	const bool hasNormals = vertexNormals.size() == vertices.size();
+	const bool hasOrigins = vertexOrigins.size() == vertices.size();
 	std::vector<VIndex> remap(n);
 	std::vector<Vertex> unique;
 	std::vector<Pixel> uniqueColors;
 	std::vector<Normal> uniqueNormals;
+	std::vector<VIndex> uniqueOrigins;
 	unique.reserve(n);
-	if (hasColors)
-		uniqueColors.reserve(n);
-	if (hasNormals)
-		uniqueNormals.reserve(n);
-
-	// Key each vertex by its (optionally grid-snapped) coordinates.  glTF and
-	// other seam-splitting formats duplicate positions bit-for-bit, so the
-	// exact-match (epsilon == 0) path recovers the shared vertices perfectly.
-	const auto addUnique = [&](VIndex i) {
+	FOREACHIDX (VIndex, i, vertices) {
+		if (representative[i] != i) {
+			remap[i] = remap[representative[i]]; // a representative precedes its group
+			continue;
+		}
 		remap[i] = static_cast<VIndex>(unique.size());
 		unique.emplace_back(vertices[i]);
 		if (hasColors)
@@ -128,91 +136,9 @@ Mesh::VIndex Mesh::RemoveDuplicateVertices(Type epsilon)
 		// sit at the same position, so there is nothing to average
 		if (hasNormals)
 			uniqueNormals.emplace_back(vertexNormals[i]);
-	};
-	if (!std::isfinite(epsilon)) {
-		REPORT_WARNING("RemoveDuplicateVertices: non-finite epsilon; no-op");
-		return 0;
+		if (hasOrigins)
+			uniqueOrigins.emplace_back(vertexOrigins[i]);
 	}
-	if (epsilon <= 0) {
-		std::unordered_map<std::tuple<uint32_t, uint32_t, uint32_t>, VIndex> seen;
-		seen.reserve(static_cast<std::size_t>(n) * 2);
-		// -0 and +0 are the same position: both key as +0
-		const auto bits = [](float c) { return c == 0.f ? 0u : std::bit_cast<uint32_t>(c); };
-		FOREACHIDX (VIndex, i, vertices) {
-			const Vertex& v = vertices[i];
-			const std::tuple<uint32_t, uint32_t, uint32_t> key{bits(v.x()), bits(v.y()), bits(v.z())};
-			const auto [it, inserted] = seen.emplace(key, static_cast<VIndex>(unique.size()));
-			if (inserted)
-				addUnique(i);
-			else
-				remap[i] = it->second;
-		}
-	} else {
-		// epsilon>0: snap to an epsilon-sized grid, but (1) compute the cell index in
-		// DOUBLE — v.x()*inv done in float loses a whole cell once |coord/eps| > 2^23
-		// (ulp exceeds the grid step), so large-coordinate models bucket distant
-		// vertices together — and (2) probe the +/-1 neighbor cells with an exact
-		// squared-distance test, making the tolerance a true radius: near pairs that
-		// straddle a cell boundary still weld, and far pairs at large coordinates that
-		// happen to share a coarse key do NOT.
-		const double epsD = static_cast<double>(epsilon);
-		const double epsSq = epsD * epsD;
-		constexpr double maxCell = 4e18; // well inside int64_t / 2 so cx +/- 1 never overflows
-		using Cell = std::tuple<int64_t, int64_t, int64_t>;
-		std::unordered_map<Cell, std::vector<VIndex>> seen; // cell -> unique-vertex reps
-		seen.reserve(static_cast<std::size_t>(n) * 2);
-		std::unordered_map<std::tuple<uint32_t, uint32_t, uint32_t>, VIndex> exactFallback;
-		const auto bits = [](float c) { return c == 0.f ? 0u : std::bit_cast<uint32_t>(c); };
-		FOREACHIDX (VIndex, i, vertices) {
-			const Vertex& v = vertices[i];
-			const double sx = static_cast<double>(v.x()) / epsD;
-			const double sy = static_cast<double>(v.y()) / epsD;
-			const double sz = static_cast<double>(v.z()) / epsD;
-			if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) || std::abs(sx) > maxCell || std::abs(sy) > maxCell || std::abs(sz) > maxCell) {
-				// Past 2^53 in coord/eps, 1 float ULP >> eps so only exact duplicates can match.
-				const std::tuple<uint32_t, uint32_t, uint32_t> key{bits(v.x()), bits(v.y()), bits(v.z())};
-				const auto [it, inserted] = exactFallback.emplace(key, static_cast<VIndex>(unique.size()));
-				if (inserted)
-					addUnique(i);
-				else
-					remap[i] = it->second;
-				continue;
-			}
-			const int64_t cx = static_cast<int64_t>(std::llround(sx));
-			const int64_t cy = static_cast<int64_t>(std::llround(sy));
-			const int64_t cz = static_cast<int64_t>(std::llround(sz));
-			VIndex match = NO_ID;
-			// probe the 3x3x3 neighborhood in a fixed order (determinism); the first
-			// existing representative within epsilon wins.
-			for (int64_t dz = -1; dz <= 1 && match == NO_ID; ++dz)
-				for (int64_t dy = -1; dy <= 1 && match == NO_ID; ++dy)
-					for (int64_t dx = -1; dx <= 1 && match == NO_ID; ++dx) {
-						const auto it = seen.find(Cell{cx + dx, cy + dy, cz + dz});
-						if (it == seen.end())
-							continue;
-						for (VIndex u : it->second) {
-							const Vertex& w = unique[u];
-							const double ddx = static_cast<double>(v.x()) - static_cast<double>(w.x());
-							const double ddy = static_cast<double>(v.y()) - static_cast<double>(w.y());
-							const double ddz = static_cast<double>(v.z()) - static_cast<double>(w.z());
-							if (ddx * ddx + ddy * ddy + ddz * ddz <= epsSq) {
-								match = u;
-								break;
-							}
-						}
-					}
-			if (match == NO_ID) {
-				const VIndex u = static_cast<VIndex>(unique.size());
-				addUnique(i);
-				seen[Cell{cx, cy, cz}].push_back(u);
-			} else {
-				remap[i] = match;
-			}
-		}
-	}
-
-	if (unique.size() == vertices.size())
-		return 0; // nothing coincident
 
 	const VIndex removed = n - static_cast<VIndex>(unique.size());
 	for (Face& face : faces)
@@ -223,6 +149,8 @@ Mesh::VIndex Mesh::RemoveDuplicateVertices(Type epsilon)
 		vertexColors.swap(uniqueColors);
 	if (hasNormals)
 		vertexNormals.swap(uniqueNormals);
+	if (hasOrigins)
+		vertexOrigins.swap(uniqueOrigins);
 	// vertex indices changed: any cached adjacency / half-edge is now stale.
 	vertexFaces = std::vector<VertexFaces>();
 	halfMesh.Clear();
@@ -416,6 +344,7 @@ Mesh::FIndex Mesh::RemoveDegenerateFacesArrays(Type thArea)
 Mesh::FIndex Mesh::RemoveDegenerateFacesHalfEdge(Type thArea)
 {
 	ASSERT(!halfMesh.Empty());
+	ArmFaceMirror(); // an entry that skips ListHalfEdges
 	ASSERT(halfMesh.VSize() == vertices.size());
 	if (thArea <= 0) {
 		SyncFacesOnPublicExit();
@@ -510,6 +439,9 @@ Mesh::FIndex Mesh::RemoveDegenerateFacesHalfEdge(Type thArea)
 			// is stale; drop them before the swap-pop rather than shuffle them first
 			InvalidateVertexNormals();
 			VertexAttributesSwapPop(removedData.verts[0], {});
+			// a survivor that leaves its position is no longer the input vertex it was
+			if (TracksOrigins() && std::memcmp(vertices[vertexMoved].data(), midpoint.data(), sizeof(Vertex)) != 0)
+				vertexOrigins[vertexMoved] = math::NO_ID;
 			vertices[vertexMoved] = midpoint;
 			++numCollapses;
 			topologyChanged = repaired = true;
@@ -716,10 +648,23 @@ unsigned Mesh::FixNonManifold(float thMoveDuplicate, std::vector<VIndex>* duplic
 // ---------------------------------------------------------------------------
 unsigned Mesh::RemoveSmallComponents(unsigned minComponentSize)
 {
+	ComponentParams params;
+	params.minFaces = minComponentSize;
+	return RemoveSmallComponents(params);
+}
+
+unsigned Mesh::RemoveSmallComponents(const ComponentParams& params)
+{
 	if (vertices.empty() || (faces.empty() && halfMesh.Empty()))
 		return 0;
+	if (!params.keep.empty() && params.keep.size() != vertices.size()) {
+		REPORT_WARNING("RemoveSmallComponents: keep has {} entries for {} vertices; nothing done",
+		               params.keep.size(), vertices.size());
+		return 0;
+	}
 	TIMER_START("RemoveSmallComponents");
-	ListHalfEdges();
+	std::vector<VIndex> vertexSources;
+	ListHalfEdges(vertexSources);
 	std::vector<FIndex> components;
 	const FIndex numComponents = halfMesh.ConnectedComponents(components);
 	if (numComponents <= 1) {
@@ -729,8 +674,31 @@ unsigned Mesh::RemoveSmallComponents(unsigned minComponentSize)
 	std::vector<unsigned> componentSizes(numComponents, 0);
 	for (FIndex component : components)
 		++componentSizes[component];
-	const unsigned numSmallComponents = std::accumulate(componentSizes.begin(), componentSizes.end(), 0u,
-	                                                    [minComponentSize](unsigned num, unsigned size) { return size < minComponentSize ? num + 1 : num; });
+	// small: below every limit that is set
+	const bool byFaces = params.minFaces > 0;
+	const bool byArea = params.minArea > 0;
+	std::vector<char> small(numComponents, byFaces || byArea);
+	if (byFaces)
+		for (FIndex component = 0; component < numComponents; ++component)
+			small[component] = small[component] && componentSizes[component] < params.minFaces;
+	if (byArea) {
+		std::vector<double> componentAreas(numComponents, 0.0);
+		for (FIndex idxFace = 0; idxFace < halfMesh.FSize(); ++idxFace) {
+			const Face face = halfMesh.F(idxFace);
+			const Eigen::Vector3d a = vertices[face[0]].cast<double>();
+			componentAreas[components[idxFace]] += 0.5 * (vertices[face[1]].cast<double>() - a).cross(vertices[face[2]].cast<double>() - a).norm();
+		}
+		for (FIndex component = 0; component < numComponents; ++component)
+			small[component] = small[component] && componentAreas[component] < params.minArea;
+	}
+	if (!params.keep.empty())
+		for (FIndex idxFace = 0; idxFace < halfMesh.FSize(); ++idxFace) {
+			const Face face = halfMesh.F(idxFace);
+			for (int corner = 0; corner < 3; ++corner)
+				if (params.keep[vertexSources.empty() ? face[corner] : vertexSources[face[corner]]])
+					small[components[idxFace]] = 0;
+		}
+	const unsigned numSmallComponents = static_cast<unsigned>(std::count(small.begin(), small.end(), char(1)));
 	if (numSmallComponents == 0) {
 		SyncFacesOnPublicExit();
 		return 0;
@@ -738,7 +706,7 @@ unsigned Mesh::RemoveSmallComponents(unsigned minComponentSize)
 	std::vector<FIndex> faceRemoves;
 	faceRemoves.reserve(halfMesh.FSize());
 	for (FIndex idxFace = 0; idxFace < halfMesh.FSize(); ++idxFace)
-		if (componentSizes[components[idxFace]] < minComponentSize)
+		if (small[components[idxFace]])
 			faceRemoves.emplace_back(idxFace);
 	std::vector<VIndex> removedVerts;
 	std::vector<VIndex> splitSrcVerts;
