@@ -1,0 +1,136 @@
+/*
+* Decimator.h
+*
+* Copyright (c) 2026 cDc <cdc.seacave@gmail.com>
+*
+* This file is part of the halfmesh library, distributed under the MIT License.
+* See the LICENSE file in the project root for the full license text.
+*/
+
+// The bounded QEM collapse loop on one self-contained piece of a mesh.
+// Library-internal header.
+#pragma once
+
+#include <halfmesh/HalfMesh.h>
+#include <halfmesh/Quadric.h>
+
+#include <array>
+#include <vector>
+
+namespace halfmesh {
+namespace detail {
+
+// One manifold piece with part-local indices. Every per-vertex array follows
+// the renumbering of the collapses; on return they describe the survivors.
+struct DecimatorPart
+{
+	typedef TQuadric<real> Quadric;
+
+	std::vector<HalfMesh::Vertex> vertices;
+	std::vector<HalfMesh::Face> faces;
+	// collapse bound per vertex, a squared distance; zero, negative or NaN locks.
+	// A survivor takes the smaller bound of the two vertices it merges.
+	std::vector<float> bound;
+	// plane quadric per vertex. Empty: built here from the faces, open edges
+	// included. Given: used as they are, which continues an earlier run exactly.
+	std::vector<Quadric> quadrics;
+	// regularizer per vertex, built and continued with `quadrics`: the squared
+	// distance to the line through the vertex along its normal, which prices the
+	// motion inside the surface that the plane quadrics leave free. It orders the
+	// collapses and places the new vertex; the bound never reads it.
+	std::vector<Quadric> lines;
+	// when not empty, only the edges with a marked endpoint start as candidates;
+	// the edges a collapse changes join them as usual. Input only.
+	std::vector<uint8_t> seed;
+	// caller's id per vertex. A survivor that ends exactly where one of its two
+	// vertices was takes that vertex's id and `moved`; any other survivor keeps
+	// one of the two ids and is marked moved.
+	std::vector<uint32_t> vertexId;
+	std::vector<uint8_t> moved;
+	// caller's id per face; a collapse only removes faces
+	std::vector<uint32_t> faceId;
+	// when not empty: vertices no collapse may touch, at either end. The outline
+	// of a piece cut from a larger mesh, whose other faces the piece cannot see.
+	std::vector<uint8_t> frozen;
+	// The input vertices each open edge has replaced, as a list per vertex: the
+	// list of the open edge that leaves the vertex in the winding of its face.
+	// Empty until the first collapse along an open edge, then one head per vertex
+	// (NO_ID: none) into the pool. Given on input, a run continues from them.
+	struct ChainPoint
+	{
+		HalfMesh::Vertex position;
+		float bound;
+		uint32_t next;
+	};
+	std::vector<uint32_t> chainHead;
+	std::vector<ChainPoint> chainPool;
+	// What a collapse is tested against, per vertex and merged like `bound`.
+	// Empty: the bound itself. A run that follows an earlier one gives what the
+	// error already spent leaves of each bound.
+	std::vector<float> tolerance;
+	// error already spent at each vertex before this run, a distance; a survivor
+	// takes the larger of the two it merges. Empty: none. Quadric bound only.
+	std::vector<float> spent;
+
+	// The distance bound: a collapse is tested against the reference surface
+	// instead of the quadric. Every reference vertex must stay within its
+	// tolerance of the faces that replace it, and the new vertex and every new
+	// edge within the tolerance of the reference.
+	bool distance{false};
+	// The reference, with its own indices. Left empty, the part's input is its
+	// own reference: `refTolerance` and `refSpent` then have one entry per
+	// vertex of the part, and `refId` returns the caller's id of each.
+	std::vector<HalfMesh::Vertex> refVertices;
+	std::vector<HalfMesh::Face> refFaces;
+	std::vector<uint32_t> refId;
+	// per reference vertex: the tolerance, a squared distance, and the error
+	// already spent there, a distance (empty: none)
+	std::vector<float> refTolerance;
+	std::vector<float> refSpent;
+	// reference vertex each vertex sits on, NO_ID once moved
+	std::vector<uint32_t> refIndex;
+	// The samples of the reference each face stands for: a list per face (its
+	// head, NO_ID: none) linked through `ownedNext`. A sample is a reference
+	// vertex, by its index, or past those a point of a reference edge, by its
+	// place in `ownedEdges`, which names the two ends and how many quarters of
+	// the way from the first it lies; `ownedNext` has one entry per reference
+	// vertex and then one per such point. Empty: none yet.
+	std::vector<uint32_t> ownedHead;
+	std::vector<uint32_t> ownedNext;
+	std::vector<std::array<uint32_t, 3>> ownedEdges;
+	// largest deviation measured on each face, a distance, the error spent
+	// before at what the face replaced included. Empty: none yet.
+	std::vector<float> faceError;
+	// out, quadric bound: per vertex, the root of the mean squared distance to
+	// the planes it merged, plus `spent`
+	std::vector<float> error;
+	// out, distance bound: the largest squared ratio of a measured distance to
+	// its tolerance among the collapses done
+	float maxRatio{0};
+
+	// stop at this many faces (1: the bound alone stops)
+	size_t targetFaces{1};
+	// weight of the regularizer against one face plane; 0 disables
+	float regularize{0};
+	// reject a collapse that turns a surviving face by more than this many
+	// degrees; 0 disables
+	float maxNormalChange{0};
+	// reject a collapse whose smallest new angle is below this many degrees and
+	// below the smallest angle of the faces it replaces; 0 disables
+	float minAngle{0};
+};
+
+// Collapse edges in order of quadric error while the mean squared distance of
+// the new position to the planes of the merged quadric stays within the edge's
+// bound, or with `distance` while both surfaces stay within the tolerance of
+// each other. Two interior vertices merge at the optimal point of their quadric; a
+// locked or open-edge vertex keeps its place and takes the other. Single-threaded. Returns false, with the part untouched, when the
+// faces do not form a manifold the half-edge structure can hold.
+bool Decimate(DecimatorPart& part);
+
+// The regularizer of one vertex: `weight` times the squared distance to the line
+// through `position` along the unit vector `normal`.
+DecimatorPart::Quadric LineQuadric(const HalfMesh::Vertex& position, const Eigen::Matrix<real, 3, 1>& normal, real weight);
+
+} // namespace detail
+} // namespace halfmesh

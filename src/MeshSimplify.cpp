@@ -24,6 +24,8 @@
 #include <vector>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
+#include <limits>
 #include <BS_thread_pool.hpp>
 
 #include "ParallelFor.h"
@@ -53,8 +55,8 @@ using detail::ParallelForPool;
 //
 // Stopping: `decimateRatio` in (0,1] sets a target face count (ratio*faces); or,
 // exclusively, `minEdgeLength` collapses every edge shorter than the given length;
-// a per-vertex error bound (exact mode) stops when no edge passes it, alone or
-// together with a face target (whichever comes first).
+// a per-vertex error bound (exact mode) is the array engine's run: see
+// Simplify(const SimplifyParams&) and SimplifyArrays.
 void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressiveness)
 {
 	Simplify(decimateRatio, minEdgeLength, aggressiveness, {});
@@ -77,14 +79,9 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 		SyncFacesOnPublicExit();
 		return; // identity: nothing to decimate
 	}
-	ListHalfEdges();
-	ASSERT(ValidateInvariants());
-	ASSERT(decimateRatio > 0);
-	ASSERT(minEdgeLength <= 0 || decimateRatio == 1.f);
-	// Exact mode only, and one entry per vertex as the half-edge build left them (a
-	// manifoldized mesh can have gained vertices: build or repair first). A wrong-sized
+	// A bound belongs to the exact mode and has one entry per vertex. A wrong-sized
 	// buffer is a caller bug that would index out of it, so refuse it and decimate
-	// unbounded — the documented default — rather than trust it in a no-ASSERT build.
+	// unbounded (the documented default) rather than trust it in a no-ASSERT build.
 	if (!vertexMaxError.empty() && (minEdgeLength > 0 || aggressiveness > 0 || vertexMaxError.size() != vertices.size())) {
 		REPORT_WARNING("Simplify: vertexMaxError has {} entries for {} vertices and needs the exact mode "
 		               "(minEdgeLength {}, aggressiveness {}); ignoring it",
@@ -95,17 +92,52 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 			return; // the rejected bound was the only stopping rule: identity
 		}
 	}
-	const bool bounded(!vertexMaxError.empty());
+	if (!vertexMaxError.empty()) {
+		// the bounded run is the array engine's; the survivors' bounds come back
+		// in the prefix of the caller's buffer
+		SimplifyParams params;
+		params.target = decimateRatio;
+		params.vertexMaxError = vertexMaxError;
+		SimplifyResult result;
+		Simplify(params, &result);
+		if (result.vertexMaxError.size() > vertexMaxError.size())
+			REPORT_WARNING("Simplify: the repaired mesh has {} vertices and the bound buffer {}; the bounds past it are not returned",
+			               result.vertexMaxError.size(), vertexMaxError.size());
+		std::copy_n(result.vertexMaxError.begin(), std::min(result.vertexMaxError.size(), vertexMaxError.size()), vertexMaxError.begin());
+		return;
+	}
+	ListHalfEdges();
+	ASSERT(ValidateInvariants());
+	ASSERT(decimateRatio > 0);
+	ASSERT(minEdgeLength <= 0 || decimateRatio == 1.f);
 	TIMER_START("Simplify");
 	const size_t numFaces = halfMesh.FSize();
-	const size_t numTargetFaces(minEdgeLength > 0 || (bounded && decimateRatio == 1.f) ? 1u
-	                            : decimateRatio > 1.f                                  ? static_cast<size_t>(std::llround(decimateRatio))
-	                                                                                   : RoundCast<size_t>(numFaces * decimateRatio));
+	const size_t numTargetFaces(minEdgeLength > 0     ? 1u
+	                            : decimateRatio > 1.f ? static_cast<size_t>(std::llround(decimateRatio))
+	                                                  : RoundCast<size_t>(numFaces * decimateRatio));
 	if (numFaces <= numTargetFaces) {
 		SyncFacesOnPublicExit();
 		return;
 	}
 	BS::light_thread_pool pool; // persistent worker pool for the parallel setup phases
+	// Origin maps: the faces follow through the half-edge face mirror; the
+	// surviving vertex of a collapse keeps an origin only when it ends up exactly
+	// where one of the two endpoints was.
+	const bool tracked = TracksOrigins();
+	// bit for bit: -0 at a vertex that was +0 is a moved vertex
+	const auto SameBits = [](const Vertex& a, const Vertex& b) { return std::memcmp(a.data(), b.data(), sizeof(Vertex)) == 0; };
+	const auto CollapseOrigin = [&](VIndex v0, VIndex v1, const Vertex& p) {
+		return !tracked ? math::NO_ID : SameBits(p, vertices[v0]) ? vertexOrigins[v0]
+		                            : SameBits(p, vertices[v1])   ? vertexOrigins[v1]
+		                                                          : math::NO_ID;
+	};
+	const auto MirrorOrigin = [&](VIndex removed, VIndex kept, VIndex origin) {
+		if (!tracked)
+			return;
+		vertexOrigins[removed] = vertexOrigins.back();
+		vertexOrigins.pop_back();
+		vertexOrigins[kept] = origin;
+	};
 	// Build one quadric per vertex: the sum of the plane quadrics (n, d) of every
 	// incident face, where the plane is n.x + d = 0 with unit normal n. Summing
 	// these makes verticesQuadric[v] measure the squared distance of a candidate
@@ -224,6 +256,7 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 				// facesError / facesDirty) so indices stay in sync, then move the
 				// surviving vertex to the optimal point p and store its merged quadric.
 				HalfMesh::RemovedData removedData;
+				const VIndex origin = CollapseOrigin(iV0, iV1, p);
 				const VIndex vertexMoved = halfMesh.ERemove(iE, removedData);
 				ASSERT(removedData.numVerts == 1);
 				vertices[removedData.verts[0]] = vertices.back();
@@ -232,6 +265,7 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 				verticesQuadric.pop_back();
 				vertices[vertexMoved] = p;
 				verticesQuadric[vertexMoved] = quadric;
+				MirrorOrigin(removedData.verts[0], vertexMoved, origin);
 				for (uint8_t i2 = 0; i2 < removedData.numFaces; ++i2) {
 					facesError[removedData.faces[i2]] = facesError.back();
 					facesError.pop_back();
@@ -299,20 +333,6 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 		// decimation — do NOT "optimize" this to track ESize() or the relabel reads
 		// go out of bounds.
 		std::vector<Quadric::Point3> edgePoint(halfMesh.ESize());
-		// An edge's bound is the smaller of its endpoints'; non-positive or NaN locks a
-		// vertex, so no edge touching it is ever a candidate (nor even costed).
-		const auto EdgeBound = [vertexMaxError](VIndex v0, VIndex v1) {
-			const float b0 = vertexMaxError[v0], b1 = vertexMaxError[v1];
-			return b0 > 0.f && b1 > 0.f ? std::min(b0, b1) : 0.f;
-		};
-		// The bound is compared against the mean squared distance of the optimal point to the
-		// planes the merged quadric accumulated (its error over its plane weight), so a vertex
-		// that absorbed many collapses is held to the same distance as a fresh one; the queue
-		// keeps ordering by the raw error (the standard QEM priority).
-		const auto WithinBound = [](const Quadric& quadric, EdgeCost cost, float bound) {
-			const real weight = quadric.Weight();
-			return cost <= bound * (weight > 0 ? weight : real(1));
-		};
 		{
 			const EIndex numEdges = halfMesh.ESize();
 			queue.reserve(numEdges);
@@ -361,27 +381,15 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 				// so the heap layout — and thus the pop order among equal-cost edges —
 				// is bit-identical (4 of the 5 Simplify goldens run this path and must
 				// not change a byte).
-				// The bound test runs here, where the merged quadric and the cost are already
-				// in hand; the sequential emplace only reads the flag, in EIndex order, so the
-				// unbounded emplace sequence (and the goldens) are unchanged.
-				std::vector<char> edgePass(bounded ? numEdges : 0, 1);
 				ParallelForPool(pool, numEdges, [&](std::size_t iE) {
 					const auto [iV0, iV1] = halfMesh.EVertices(EIndex(iE));
-					const float bound = bounded ? EdgeBound(iV0, iV1) : 0.f;
-					if (bounded && bound <= 0) {
-						edgePass[iE] = 0; // locked endpoint: not a candidate, skip the solve
-						return;
-					}
 					const Quadric quadric = verticesQuadric[iV0] + verticesQuadric[iV1];
 					const Quadric::Point3 p = quadric.ComputeOptimalPoint(vertices[iV0].cast<real>(), vertices[iV1].cast<real>());
 					edgePoint[iE] = p;
 					edgeCost[iE] = static_cast<EdgeCost>(quadric * p);
-					if (bounded && !WithinBound(quadric, edgeCost[iE], bound))
-						edgePass[iE] = 0;
 				});
 				for (EIndex iE = 0; iE < numEdges; ++iE)
-					if (!bounded || edgePass[iE])
-						queue.emplace(iE, edgeCost[iE]);
+					queue.emplace(iE, edgeCost[iE]);
 			}
 		}
 		// remove edges in order
@@ -405,8 +413,8 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 				continue;
 			}
 			// collapse edge
-			const float boundMerged(bounded ? EdgeBound(iV0, iV1) : 0.f);
 			HalfMesh::RemovedData removedData;
+			const VIndex origin = CollapseOrigin(iV0, iV1, p);
 			const VIndex vertexMoved = halfMesh.ERemove(iE, removedData);
 			ASSERT(removedData.numVerts == 1);
 			vertices[removedData.verts[0]] = vertices.back();
@@ -415,12 +423,7 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 			verticesQuadric.pop_back();
 			vertices[vertexMoved] = p;
 			verticesQuadric[vertexMoved] = quadric;
-			if (bounded) {
-				// mirror the swap-with-last compaction in the caller's buffer, which is never
-				// shrunk: its live prefix is vertices.size() long, the old last slot now stale
-				vertexMaxError[removedData.verts[0]] = vertexMaxError[vertices.size()];
-				vertexMaxError[vertexMoved] = boundMerged;
-			}
+			MirrorOrigin(removedData.verts[0], vertexMoved, origin);
 			// remove edges
 			for (uint8_t i = 0; i < removedData.numEdges; ++i) {
 				queue.pop(removedData.edges[i]);
@@ -439,23 +442,10 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 			// dynamic-length cases here keeps the min-edge candidate set correct.
 			for (EIndex iEAdj : halfMesh.VAdjacentEdges(vertexMoved)) {
 				const VIndex jV0 = halfMesh.EFirstVertex(iEAdj), jV1 = halfMesh.ESecondVertex(iEAdj);
-				const float bound = bounded ? EdgeBound(jV0, jV1) : 0.f;
-				if (bounded && bound <= 0) {
-					// locked endpoint: skip the solve; such an edge is never queued, so the
-					// pop is only an O(1) guard of that invariant
-					queue.pop(iEAdj);
-					continue;
-				}
 				const Quadric quadricAdj = verticesQuadric[jV0] + verticesQuadric[jV1];
 				const Quadric::Point3 pAdj = quadricAdj.ComputeOptimalPoint(vertices[jV0].cast<real>(), vertices[jV1].cast<real>());
 				edgePoint[iEAdj] = pAdj;
 				const EdgeCost costAdj = static_cast<EdgeCost>(quadricAdj * pAdj);
-				if (bounded && !WithinBound(quadricAdj, costAdj, bound)) {
-					// past its bound (tightened by the merge, or a cost the collapse raised):
-					// it must leave the queue now, nothing checks the bound at pop time
-					queue.pop(iEAdj);
-					continue;
-				}
 				if (minEdgeLength > 0 && (vertices[jV0] - vertices[jV1]).norm() > minEdgeLength) {
 					// Min-edge mode, neighbor now longer than the threshold: it is not
 					// a collapse candidate, so keep it OUT of the queue (preserving the
@@ -491,7 +481,7 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 	// target (2026-08 review, pipes_textured: floor at 59.85% of faces for any
 	// requested ratio). minEdgeLength mode targets 1 face by design, so the
 	// warning applies only to ratio/count mode.
-	if (minEdgeLength <= 0 && !bounded && halfMesh.FSize() > numTargetFaces)
+	if (minEdgeLength <= 0 && halfMesh.FSize() > numTargetFaces)
 		REPORT_WARNING("Simplify: stopped at {} faces (target {}): no remaining edge passes the collapse "
 		               "validity checks; for needle/T-junction-heavy input run RemoveDegenerateFaces(1e-5f) + "
 		               "RemoveUnreferencedVertices() + FixNonManifold() before Simplify",
@@ -499,6 +489,82 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 	SyncFacesOnPublicExit();
 	ASSERT(ValidateInvariants());
 	REPORT_STATUS_NOW("Mesh decimated: {} -> {} faces ({})", numFaces, halfMesh.FSize(), TIMER_STR());
+}
+
+void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result)
+{
+	if (result)
+		*result = SimplifyResult();
+	if (vertices.empty() || (faces.empty() && halfMesh.Empty()))
+		return;
+	const size_t numInput = vertices.size();
+	const bool hasBound = !params.vertexMaxError.empty();
+	const bool hasLocks = !params.locked.empty() || params.lockBoundary || !params.lockBoundaryMask.empty();
+	const auto wrongSize = [numInput](size_t size) { return size != 0 && size != numInput; };
+	if (wrongSize(params.vertexMaxError.size()) || wrongSize(params.locked.size()) || wrongSize(params.lockBoundaryMask.size()) || wrongSize(params.vertexError.size())) {
+		REPORT_WARNING("Simplify: a per-vertex argument does not have one entry for each of the {} vertices "
+		               "(vertexMaxError {}, locked {}, lockBoundaryMask {}, vertexError {}); nothing done",
+		               numInput, params.vertexMaxError.size(), params.locked.size(), params.lockBoundaryMask.size(), params.vertexError.size());
+		return;
+	}
+	if (!hasBound && (params.bound == ErrorBound::Distance || !params.vertexError.empty())) {
+		REPORT_WARNING("Simplify: the distance bound and vertexError need vertexMaxError; nothing done");
+		return;
+	}
+	if (!(params.target > 0)) {
+		REPORT_WARNING("Simplify: target {} is not a face count or a fraction; nothing done", params.target);
+		return;
+	}
+	if (!hasBound && !hasLocks) {
+		// the unbounded run repairs on its way in: with the repair off, refuse first
+		if (!params.repair && !faces.empty() && halfMesh.Empty() && !BuildHalfEdges()) {
+			REPORT_WARNING("Simplify: the mesh is not manifold as indexed and SimplifyParams::repair is off; nothing done");
+			return;
+		}
+		Simplify(params.target);
+		return;
+	}
+	if (!hasBound && params.target == 1.f) {
+		SyncFacesOnPublicExit();
+		return; // locks alone stop nothing: identity
+	}
+	SyncFaces();
+	SimplifyArraysResult decimated = SimplifyArrays(vertices, faces, params);
+	if (decimated.refused) {
+		REPORT_WARNING("Simplify: the mesh is not manifold as indexed and SimplifyParams::repair is off; nothing done");
+		return;
+	}
+	if (decimated.unchanged) {
+		if (result && hasBound) {
+			result->vertexMaxError.assign(params.vertexMaxError.begin(), params.vertexMaxError.end());
+			result->vertexError.assign(numInput, 0.f);
+			if (!params.vertexError.empty())
+				result->vertexError.assign(params.vertexError.begin(), params.vertexError.end());
+		}
+		SyncFacesOnPublicExit();
+		return;
+	}
+	if (TracksOrigins()) {
+		for (VIndex& origin : decimated.vertexOrigins)
+			if (origin != math::NO_ID)
+				origin = vertexOrigins[origin];
+		for (FIndex& origin : decimated.faceOrigins)
+			origin = faceOrigins[origin];
+		vertexOrigins = std::move(decimated.vertexOrigins);
+		faceOrigins = std::move(decimated.faceOrigins);
+	}
+	vertexColors.clear();
+	InvalidateVertexNormals();
+	InvalidateFaces();
+	halfMesh.Clear();
+	vertices = std::move(decimated.vertices);
+	faces = std::move(decimated.faces);
+	if (result) {
+		result->vertexMaxError = std::move(decimated.vertexMaxError);
+		result->vertexError = std::move(decimated.vertexError);
+		result->maxError = decimated.maxError;
+	}
+	ASSERT(ValidateInvariants());
 }
 
 } // namespace halfmesh

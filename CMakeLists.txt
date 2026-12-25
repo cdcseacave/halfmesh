@@ -233,7 +233,11 @@ add_library(halfmesh
 	src/MeshIO.cpp
 	src/MeshIOOBJ.cpp
 	src/MeshRepair.cpp
+	src/Repair.cpp
+	src/Decimator.cpp
+	src/MeshSimplifyDriver.cpp
 	src/MeshSimplify.cpp
+	src/MeshPiece.cpp
 	src/MeshRemesh.cpp
 	src/MeshRemeshShared.cpp
 	src/MeshHoles.cpp

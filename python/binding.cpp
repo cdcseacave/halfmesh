@@ -14,6 +14,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 
+#include <halfmesh/Arrays.h>
 #include <halfmesh/Mesh.h>
 #include <halfmesh/Version.h>
 #include <halfmesh/Parametrize.h>
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -54,7 +56,26 @@ static_assert(sizeof(Mesh::Vertex) == 3 * sizeof(float),
 static_assert(sizeof(Mesh::Face) == 3 * sizeof(uint32_t),
               "Mesh::Face must be memcpy-compatible with uint32_t[3]");
 
+// Shape and index-range checks shared by everything that takes a mesh.
+void CheckArrays(const VertArray& v, const FaceArray& f);
+
 Mesh MeshFromArrays(const VertArray& v, const FaceArray& f)
+{
+	CheckArrays(v, f);
+	Mesh m;
+	// Bulk-copy the buffers (memcpy compatibility static_asserted above). The
+	// empty guards matter: a zero-size numpy array may hand out a null data
+	// pointer, and memcpy(dst, nullptr, 0) is undefined behavior.
+	m.vertices.resize(static_cast<size_t>(v.shape(0)));
+	if (!m.vertices.empty())
+		std::memcpy(m.vertices.data(), v.data(), sizeof(float) * 3 * m.vertices.size());
+	m.faces.resize(static_cast<size_t>(f.shape(0)));
+	if (!m.faces.empty())
+		std::memcpy(m.faces.data(), f.data(), sizeof(uint32_t) * 3 * m.faces.size());
+	return m;
+}
+
+void CheckArrays(const VertArray& v, const FaceArray& f)
 {
 	if (v.ndim() != 2 || v.shape(1) != 3)
 		throw py::value_error("vertices must have shape [N,3] (float32)");
@@ -69,17 +90,75 @@ Mesh MeshFromArrays(const VertArray& v, const FaceArray& f)
 		if (faceData[i] >= numVertices)
 			throw py::value_error("face index " + std::to_string(faceData[i]) + " is out of range for " + std::to_string(numVertices) + " vertices");
 	}
-	Mesh m;
-	// Bulk-copy the buffers (memcpy compatibility static_asserted above). The
-	// empty guards matter: a zero-size numpy array may hand out a null data
-	// pointer, and memcpy(dst, nullptr, 0) is undefined behavior.
-	m.vertices.resize(static_cast<size_t>(v.shape(0)));
-	if (!m.vertices.empty())
-		std::memcpy(m.vertices.data(), v.data(), sizeof(float) * 3 * m.vertices.size());
-	m.faces.resize(static_cast<size_t>(f.shape(0)));
-	if (!m.faces.empty())
-		std::memcpy(m.faces.data(), f.data(), sizeof(uint32_t) * 3 * m.faces.size());
-	return m;
+}
+
+// A numpy array over `values` without a copy: the vector moves to the heap and
+// is freed with the array.
+template <typename T, typename Scalar>
+py::array OwningArray(std::vector<T>&& values, std::vector<py::ssize_t> shape)
+{
+	static_assert(sizeof(T) % sizeof(Scalar) == 0);
+	if (values.empty())
+		return py::array(py::dtype::of<Scalar>(), std::move(shape));
+	auto* owner = new std::vector<T>(std::move(values));
+	const py::capsule keep(owner, [](void* held) { delete static_cast<std::vector<T>*>(held); });
+	return py::array(py::dtype::of<Scalar>(), std::move(shape), owner->data(), keep);
+}
+
+// An origin map as int64 with -1 for an element that has no source.
+py::array_t<int64_t> MapArray(const std::vector<uint32_t>& origins)
+{
+	py::array_t<int64_t> map(static_cast<py::ssize_t>(origins.size()));
+	int64_t* out = map.mutable_data();
+	for (size_t i = 0; i < origins.size(); ++i)
+		out[i] = origins[i] == math::NO_ID ? int64_t(-1) : static_cast<int64_t>(origins[i]);
+	return map;
+}
+
+// The maps of a mesh whose origins were tracked from the input arrays on.
+py::dict MapsFromMesh(Mesh& m)
+{
+	m.SyncFaces();
+	py::dict maps;
+	maps["vertex_map"] = MapArray(m.vertexOrigins);
+	maps["face_map"] = MapArray(m.faceOrigins);
+	return maps;
+}
+
+// on_non_manifold: "repair" lets the operation manifoldize the input in place
+// (no vertex moves), "raise" refuses input that would need it.
+void ApplyNonManifoldPolicy(Mesh& mesh, const std::string& policy)
+{
+	if (policy == "repair")
+		return;
+	if (policy != "raise")
+		throw py::value_error("on_non_manifold must be 'repair' or 'raise', got '" + policy + "'");
+	if (mesh.faces.empty())
+		return;
+	bool built = false;
+	{
+		py::gil_scoped_release release;
+		built = mesh.BuildHalfEdges();
+	}
+	if (!built)
+		throw py::value_error("input is not manifold as indexed (a non-manifold edge or vertex, a duplicate or degenerate face, or an unreferenced vertex); call repair() first, or pass on_non_manifold='repair'");
+}
+
+// A per-vertex boolean mask as bytes; None is no mask. Boolean only: forcecasting
+// would read any nonzero number as set.
+std::vector<uint8_t> MaskPerVertex(const py::object& mask, py::ssize_t numVertices, const char* name)
+{
+	std::vector<uint8_t> values;
+	if (mask.is_none())
+		return values;
+	const py::array array = py::array::ensure(mask);
+	if (!array || array.dtype().kind() != 'b' || array.ndim() != 1 || array.shape(0) != numVertices)
+		throw py::value_error(std::string(name) + " must be a boolean array of shape [N] matching the N vertices");
+	const py::array_t<bool, py::array::c_style | py::array::forcecast> flags(array);
+	values.resize(static_cast<size_t>(numVertices));
+	for (py::ssize_t i = 0; i < numVertices; ++i)
+		values[static_cast<size_t>(i)] = flags.at(i) ? 1 : 0;
+	return values;
 }
 
 py::tuple ArraysFromMesh(Mesh& m)
@@ -94,16 +173,23 @@ py::tuple ArraysFromMesh(Mesh& m)
 	return py::make_tuple(std::move(v), std::move(f));
 }
 
-// Run a counting op without the GIL and return (vertices, faces, count).
+// Run a counting op without the GIL and return (vertices, faces, count), with
+// the origin maps appended when asked for. Tracking starts before anything can
+// touch the mesh, so the maps cover an implicit repair too.
 template <typename Op>
-py::tuple ArraysWithCount(Mesh& mesh, Op op)
+py::tuple ArraysWithCount(Mesh& mesh, Op op, bool returnMaps = false, const std::string& onNonManifold = "repair")
 {
+	if (returnMaps && !mesh.TracksOrigins())
+		mesh.TrackOrigins();
+	ApplyNonManifoldPolicy(mesh, onNonManifold);
 	const auto count = [&] {
 		py::gil_scoped_release release;
 		return op(mesh);
 	}();
 	py::tuple vf = ArraysFromMesh(mesh);
-	return py::make_tuple(vf[0], vf[1], count);
+	if (!returnMaps)
+		return py::make_tuple(vf[0], vf[1], count);
+	return py::make_tuple(vf[0], vf[1], count, MapsFromMesh(mesh));
 }
 
 // Copy a per-vertex [N] array, never alias it: the op runs without the GIL, so it
@@ -172,20 +258,134 @@ void RequireIndexStableBuild(Mesh& mesh, const char* name, const char* elementKi
 		throw py::value_error(std::string("input requires topology repair, so ") + name + " may no longer address its " + elementKind + "; call repair() first and state it over its output");
 }
 
-// The recommended pre-pass from the Simplify header docs: dissolves the phantom
-// topology that blocks collapses and makes every later half-edge build
-// non-mutating.
-void RepairInPlace(Mesh& m)
+// The vertex count of an argument whose shape has not been checked yet.
+py::ssize_t Rows(const VertArray& v)
 {
-	// Same sequence and rationale as Mesh::ListHalfEdgesSafe (src/MeshRepair.cpp):
-	// removeBothFaces=false keeps one copy of each duplicated face (the default
-	// deletes both, removing valid surface), and thArea=0 drops only faces with a
-	// repeated vertex index — auto-repair must be geometry-preserving.
-	m.RemoveDuplicateVertices(0);
-	m.RemoveDuplicateFaces(false);
-	m.RemoveDegenerateFaces(0.f);
-	m.RemoveUnreferencedVertices();
-	m.FixNonManifold();
+	if (v.ndim() != 2 || v.shape(1) != 3)
+		throw py::value_error("vertices must have shape [N,3] (float32)");
+	return v.shape(0);
+}
+
+// vertex_error: one squared distance per vertex. One that is none (negative,
+// NaN) would read as nothing spent.
+void CheckSpentError(const std::optional<BoundArray>& vertexError, py::ssize_t numVertices)
+{
+	if (!vertexError)
+		return;
+	if (vertexError->ndim() != 1 || vertexError->shape(0) != numVertices)
+		throw py::value_error("vertex_error must have shape [N] matching the N vertices");
+	const float* values = vertexError->data();
+	for (py::ssize_t i = 0; i < numVertices; ++i)
+		if (!(values[i] >= 0.f) || !std::isfinite(values[i]))
+			throw py::value_error("vertex_error must be finite and >= 0 (squared distances)");
+}
+
+// decimate_piece and finish_seam: Mesh::DecimatePiece on a copy of the arrays.
+struct PieceArguments
+{
+	const py::object& locked;
+	bool lockBoundary;
+	const py::object& lockBoundaryMask;
+	const std::string& bound;
+	const std::optional<BoundArray>& vertexError;
+	float minAngle, maxNormalChange, regularize;
+	unsigned threads;
+	bool closeHoles;
+	std::optional<unsigned> maxHoleEdges;
+	std::optional<float> maxPerimeter, maxDiameter;
+	std::vector<uint8_t> exclude, only;
+	const std::string& fill;
+	unsigned minComponentFaces;
+	std::optional<float> minComponentArea;
+	const py::object& keep;
+	bool returnInfo;
+};
+
+py::object RunPiece(const char* name, const VertArray& v, const FaceArray& f, const BoundArray& vertexMaxError, const PieceArguments& args)
+{
+	const std::string prefix = std::string(name) + " ";
+	const py::ssize_t numVertices = Rows(v);
+	if (vertexMaxError.ndim() != 1 || vertexMaxError.shape(0) != numVertices)
+		throw py::value_error("vertex_max_error must have shape [N] matching the N vertices");
+	CheckSpentError(args.vertexError, numVertices);
+	if (args.bound != "quadric" && args.bound != "distance")
+		throw py::value_error("bound must be 'quadric' or 'distance', got '" + args.bound + "'");
+	if (!(args.minAngle >= 0.f) || !(args.minAngle < 60.f) || !(args.maxNormalChange >= 0.f) || !(args.maxNormalChange <= 180.f))
+		throw py::value_error(prefix + "min_angle must lie in [0, 60) and max_normal_change in [0, 180] degrees (0 disables)");
+	if (!(args.regularize >= 0.f) || !std::isfinite(args.regularize))
+		throw py::value_error(prefix + "regularize must be finite and >= 0 (0 disables)");
+	Mesh::PieceParams params;
+	using Holes = Mesh::CloseHolesParams;
+	if (args.fill == "triangulate")
+		params.holes.fill = Holes::Fill::Triangulate;
+	else if (args.fill == "refine")
+		params.holes.fill = Holes::Fill::Refine;
+	else if (args.fill != "refine_fair")
+		throw py::value_error("fill must be 'triangulate', 'refine' or 'refine_fair', got '" + args.fill + "'");
+	const auto Limit = [](const std::optional<float>& limit, const char* what) {
+		if (!limit)
+			return 0.f;
+		if (!(*limit > 0.f) || !std::isfinite(*limit))
+			throw py::value_error(std::string(what) + " must be finite and > 0, or None for no limit");
+		return *limit;
+	};
+	params.holes.maxPerimeter = Limit(args.maxPerimeter, "max_perimeter");
+	params.holes.maxDiameter = Limit(args.maxDiameter, "max_diameter");
+	params.holes.maxHoleEdges = args.maxHoleEdges.value_or(0u);
+	// 0 edges closes nothing, as in close_holes; None is no edge limit
+	params.closeHoles = args.closeHoles && !(args.maxHoleEdges && *args.maxHoleEdges == 0);
+	params.holes.exclude = args.exclude;
+	params.holes.only = args.only;
+	params.components.minFaces = args.minComponentFaces;
+	params.components.minArea = Limit(args.minComponentArea, "min_component_area");
+	const std::vector<uint8_t> keepMask = MaskPerVertex(args.keep, numVertices, "keep");
+	params.components.keep = keepMask;
+	const std::vector<uint8_t> lockedMask = MaskPerVertex(args.locked, numVertices, "locked");
+	const std::vector<uint8_t> boundaryMask = MaskPerVertex(args.lockBoundaryMask, numVertices, "lock_boundary_mask");
+	params.simplify.vertexMaxError = std::span<const float>(vertexMaxError.data(), static_cast<size_t>(numVertices));
+	if (args.vertexError)
+		params.simplify.vertexError = std::span<const float>(args.vertexError->data(), static_cast<size_t>(numVertices));
+	params.simplify.locked = lockedMask;
+	params.simplify.lockBoundary = args.lockBoundary;
+	params.simplify.lockBoundaryMask = boundaryMask;
+	params.simplify.bound = args.bound == "distance" ? halfmesh::ErrorBound::Distance : halfmesh::ErrorBound::Quadric;
+	params.simplify.minAngle = args.minAngle;
+	params.simplify.maxNormalChange = args.maxNormalChange;
+	params.simplify.regularize = args.regularize;
+	params.simplify.threads = args.threads;
+	params.repair.threads = args.threads;
+	Mesh mesh = MeshFromArrays(v, f);
+	Mesh::PieceResult result;
+	{
+		py::gil_scoped_release release;
+		mesh.TrackOrigins();
+		mesh.DecimatePiece(params, &result);
+		if (result.vertexMaxError.size() != mesh.vertices.size()) {
+			// nothing was decimated (no face, or nothing to do): the arguments as they came
+			result.vertexMaxError.assign(mesh.vertices.size(), 0.f);
+			result.vertexError.assign(mesh.vertices.size(), 0.f);
+			for (size_t i = 0; i < mesh.vertices.size(); ++i) {
+				const uint32_t origin = mesh.vertexOrigins[i];
+				if (origin == math::NO_ID)
+					continue;
+				result.vertexMaxError[i] = params.simplify.vertexMaxError[origin];
+				if (args.vertexError)
+					result.vertexError[i] = params.simplify.vertexError[origin];
+			}
+		}
+	}
+	const py::ssize_t outVertices = static_cast<py::ssize_t>(mesh.vertices.size());
+	py::tuple vf = ArraysFromMesh(mesh);
+	py::array outBounds = OwningArray<float, float>(std::move(result.vertexMaxError), {outVertices});
+	if (!args.returnInfo)
+		return py::make_tuple(vf[0], vf[1], std::move(outBounds));
+	py::dict info = MapsFromMesh(mesh);
+	info["vertex_max_error"] = std::move(outBounds);
+	info["vertex_error"] = OwningArray<float, float>(std::move(result.vertexError), {outVertices});
+	info["max_error"] = result.maxError;
+	info["holes_closed"] = result.holesClosed;
+	info["components_removed"] = result.componentsRemoved;
+	return py::make_tuple(vf[0], vf[1], std::move(info));
 }
 
 } // namespace
@@ -196,13 +396,47 @@ PYBIND11_MODULE(_halfmesh, m)
 	          "(repair / smooth / simplify / holes / remesh / UV atlas)";
 	m.def("version", []() { return std::string(halfmesh::Version()); }, "halfmesh library version string");
 
-	m.def("repair", [](const VertArray& v, const FaceArray& f) {
-		Mesh mesh = MeshFromArrays(v, f);
+	m.def("repair", [](const VertArray& v, const FaceArray& f, bool weld, float weld_epsilon, bool drop_degenerate, bool drop_duplicate_faces, bool split_non_manifold, bool drop_unreferenced, float displace, bool return_maps) -> py::object {
+		CheckArrays(v, f);
+		if (!(weld_epsilon >= 0.f) || !std::isfinite(weld_epsilon))
+			throw py::value_error("repair weld_epsilon must be finite and >= 0");
+		if (!(displace >= 0.f) || !std::isfinite(displace))
+			throw py::value_error("repair displace must be finite and >= 0");
+		halfmesh::RepairParams params;
+		params.weldVertices = weld;
+		params.weldEpsilon = weld_epsilon;
+		params.dropDegenerateFaces = drop_degenerate;
+		params.dropDuplicateFaces = drop_duplicate_faces;
+		params.splitNonManifold = split_non_manifold;
+		params.dropUnreferencedVertices = drop_unreferenced;
+		params.displace = displace;
+		const size_t numVertices = static_cast<size_t>(v.shape(0)), numFaces = static_cast<size_t>(f.shape(0));
+		// read in place: `v` and `f` hold the arrays (or their converted copies) for the call
+		const std::span<const Mesh::Vertex> vertices(reinterpret_cast<const Mesh::Vertex*>(v.data()), numVertices);
+		const std::span<const Mesh::Face> faces(reinterpret_cast<const Mesh::Face*>(f.data()), numFaces);
+		halfmesh::RepairResult result;
 		{
 			py::gil_scoped_release release;
-			RepairInPlace(mesh);
+			result = halfmesh::RepairArrays(vertices, faces, params);
+			if (result.unchanged) {
+				// new arrays out, also when the input is its own repair
+				result.vertices.assign(vertices.begin(), vertices.end());
+				result.faces.assign(faces.begin(), faces.end());
+				result.vertexOrigins.resize(numVertices);
+				std::iota(result.vertexOrigins.begin(), result.vertexOrigins.end(), 0u);
+				result.faceOrigins.resize(numFaces);
+				std::iota(result.faceOrigins.begin(), result.faceOrigins.end(), 0u);
+			}
 		}
-		return ArraysFromMesh(mesh); }, py::arg("vertices"), py::arg("faces"), "Weld duplicate vertices, drop duplicate/degenerate faces and unreferenced vertices, fix non-manifold topology.");
+		const py::ssize_t outVertices = static_cast<py::ssize_t>(result.vertices.size()), outFaces = static_cast<py::ssize_t>(result.faces.size());
+		py::array outV = OwningArray<Mesh::Vertex, float>(std::move(result.vertices), {outVertices, py::ssize_t(3)});
+		py::array outF = OwningArray<Mesh::Face, uint32_t>(std::move(result.faces), {outFaces, py::ssize_t(3)});
+		if (!return_maps)
+			return py::make_tuple(std::move(outV), std::move(outF));
+		py::dict maps;
+		maps["vertex_map"] = MapArray(result.vertexOrigins);
+		maps["face_map"] = MapArray(result.faceOrigins);
+		return py::make_tuple(std::move(outV), std::move(outF), std::move(maps)); }, py::arg("vertices"), py::arg("faces"), py::kw_only(), py::arg("weld") = true, py::arg("weld_epsilon") = 0.f, py::arg("drop_degenerate") = true, py::arg("drop_duplicate_faces") = true, py::arg("split_non_manifold") = true, py::arg("drop_unreferenced") = true, py::arg("displace") = 0.f, py::arg("return_maps") = false, "Make a triangle soup manifold without moving a vertex: weld coincident vertices (bit-equal, or within weld_epsilon), drop faces that repeat an index and duplicate faces (the first copy stays), give every fan of a non-manifold vertex its own copy AT THE SAME POSITION, and drop unreferenced vertices. Each step has its switch. Surviving vertices and faces keep their relative order; the copies are appended after all surviving vertices. The result is the same for any thread count.\n\ndisplace > 0 moves every split vertex and its copies by that fraction of the way to the mean of their own neighbors (0.01 is what repair did before 0.6.0); the default 0 moves nothing. Coincident copies are separate vertices: welding the result by position makes it non-manifold again.\n\nfloat32 / uint32 C-contiguous input is read in place, without a copy: do not write to it from another thread during the call. return_maps=True returns (vertices, faces, maps), where maps holds vertex_map and face_map: the input index of each output vertex (for a copy, its source) and face, as int64.");
 
 	m.def("smooth", [](const VertArray& v, const FaceArray& f, int iterations, const std::string& method) {
 		if (method != "taubin" && method != "hc")
@@ -219,41 +453,171 @@ PYBIND11_MODULE(_halfmesh, m)
 		}
 		return ArraysFromMesh(mesh); }, py::arg("vertices"), py::arg("faces"), py::arg("iterations"), py::arg("method"), "Smooth vertex positions: 'taubin' (band-pass, ~zero shrink) or 'hc' (anti-shrink Laplacian).");
 
-	m.def("simplify", [](const VertArray& v, const FaceArray& f, float target, float aggressiveness, std::optional<BoundArray> vertexMaxError) -> py::object {
+	m.def("simplify", [](const VertArray& v, const FaceArray& f, float target, float aggressiveness, std::optional<BoundArray> vertexMaxError, const py::object& locked, bool lock_boundary, const py::object& lock_boundary_mask, const std::string& bound, std::optional<BoundArray> vertexError, float min_angle, float max_normal_change, float regularize, unsigned threads, const std::string& on_non_manifold, bool return_info) -> py::object {
 		if (!(target > 0.f) || !std::isfinite(target))
 			throw py::value_error("simplify target must be finite and > 0 (fraction in (0,1) or absolute count > 1)");
 		if (!(aggressiveness >= 0.f) || !std::isfinite(aggressiveness))
 			throw py::value_error("simplify aggressiveness must be finite and >= 0 (0 = exact mode)");
-		Mesh mesh = MeshFromArrays(v, f);
-		if (!vertexMaxError) {
-			{
+		if (on_non_manifold != "repair" && on_non_manifold != "raise")
+			throw py::value_error("on_non_manifold must be 'repair' or 'raise', got '" + on_non_manifold + "'");
+		const std::vector<uint8_t> lockedMask = MaskPerVertex(locked, Rows(v), "locked");
+		const std::vector<uint8_t> boundaryMask = MaskPerVertex(lock_boundary_mask, Rows(v), "lock_boundary_mask");
+		const bool constrained = vertexMaxError || !lockedMask.empty() || lock_boundary || !boundaryMask.empty();
+		if (constrained && aggressiveness > 0.f)
+			throw py::value_error("vertex_max_error and the locks are exact-mode only: leave aggressiveness at 0");
+		if (!(min_angle >= 0.f) || !(min_angle < 60.f) || !(max_normal_change >= 0.f) || !(max_normal_change <= 180.f))
+			throw py::value_error("simplify min_angle must lie in [0, 60) and max_normal_change in [0, 180] degrees (0 disables)");
+		if (!(regularize >= 0.f) || !std::isfinite(regularize))
+			throw py::value_error("simplify regularize must be finite and >= 0 (0 disables)");
+		if (vertexMaxError && (vertexMaxError->ndim() != 1 || vertexMaxError->shape(0) != v.shape(0)))
+			throw py::value_error("vertex_max_error must have shape [N] matching the N vertices");
+		if (bound != "quadric" && bound != "distance")
+			throw py::value_error("bound must be 'quadric' or 'distance', got '" + bound + "'");
+		if ((bound == "distance" || vertexError) && !vertexMaxError)
+			throw py::value_error("bound='distance' and vertex_error need vertex_max_error");
+		CheckSpentError(vertexError, v.shape(0));
+		if (!constrained) {
+			// the unbounded modes run on a Mesh copy
+			Mesh mesh = MeshFromArrays(v, f);
+			if (return_info)
+				mesh.TrackOrigins();
+			ApplyNonManifoldPolicy(mesh, on_non_manifold);
+			if (!mesh.faces.empty()) {
 				py::gil_scoped_release release;
 				mesh.Simplify(target, /*minEdgeLength=*/0.f, aggressiveness);
 			}
-			return ArraysFromMesh(mesh);
+			py::tuple vf = ArraysFromMesh(mesh);
+			if (return_info)
+				return py::make_tuple(vf[0], vf[1], MapsFromMesh(mesh));
+			return vf;
 		}
-		if (aggressiveness > 0.f)
-			throw py::value_error("vertex_max_error is exact-mode only: leave aggressiveness at 0");
-		// the copy also keeps the input unmutated: Simplify compacts the bound in place
-		std::vector<float> bounds = CopyPerVertex(*vertexMaxError, v.shape(0), "vertex_max_error");
-		RequireIndexStableBuild(mesh, "vertex_max_error");
-		if (!mesh.faces.empty()) {
+		CheckArrays(v, f);
+		const size_t numVertices = static_cast<size_t>(v.shape(0)), numFaces = static_cast<size_t>(f.shape(0));
+		// read in place: the arguments hold the arrays (or their converted copies) for the call
+		const std::span<const Mesh::Vertex> vertices(reinterpret_cast<const Mesh::Vertex*>(v.data()), numVertices);
+		const std::span<const Mesh::Face> faces(reinterpret_cast<const Mesh::Face*>(f.data()), numFaces);
+		halfmesh::SimplifyParams params;
+		params.target = target;
+		if (vertexMaxError)
+			params.vertexMaxError = std::span<const float>(vertexMaxError->data(), numVertices);
+		params.locked = lockedMask;
+		params.lockBoundary = lock_boundary;
+		params.lockBoundaryMask = boundaryMask;
+		params.bound = bound == "distance" ? halfmesh::ErrorBound::Distance : halfmesh::ErrorBound::Quadric;
+		if (vertexError)
+			params.vertexError = std::span<const float>(vertexError->data(), numVertices);
+		params.maxNormalChange = max_normal_change;
+		params.minAngle = min_angle;
+		params.regularize = regularize;
+		params.repair = on_non_manifold == "repair";
+		params.threads = threads;
+		halfmesh::SimplifyArraysResult result;
+		{
 			py::gil_scoped_release release;
-			mesh.Simplify(target, /*minEdgeLength=*/0.f, aggressiveness, bounds);
+			if (numFaces > 0)
+				result = halfmesh::SimplifyArrays(vertices, faces, params);
+			else
+				result.unchanged = true;
+			if (result.unchanged) {
+				// new arrays out, also when there was nothing to do
+				result.vertices.assign(vertices.begin(), vertices.end());
+				result.faces.assign(faces.begin(), faces.end());
+				result.vertexOrigins.resize(numVertices);
+				std::iota(result.vertexOrigins.begin(), result.vertexOrigins.end(), 0u);
+				result.faceOrigins.resize(numFaces);
+				std::iota(result.faceOrigins.begin(), result.faceOrigins.end(), 0u);
+				result.vertexMaxError.assign(params.vertexMaxError.begin(), params.vertexMaxError.end());
+				if (vertexError)
+					result.vertexError.assign(params.vertexError.begin(), params.vertexError.end());
+				else
+					result.vertexError.assign(vertexMaxError ? numVertices : size_t(0), 0.f);
+			}
 		}
-		py::tuple vf = ArraysFromMesh(mesh);
-		// the live prefix Simplify compacted the bound into: one entry per survivor
-		bounds.resize(mesh.vertices.size());
-		py::array_t<float> out(static_cast<py::ssize_t>(bounds.size()));
-		if (!bounds.empty())
-			std::memcpy(out.mutable_data(), bounds.data(), sizeof(float) * bounds.size());
-		return py::make_tuple(vf[0], vf[1], std::move(out)); }, py::arg("vertices"), py::arg("faces"), py::arg("target"), py::arg("aggressiveness") = 0.f, py::arg("vertex_max_error") = py::none(), "QEM edge-collapse decimation. target in (0,1) = keep-fraction, > 1 = absolute face count.\n\nvertex_max_error: optional [N] float32 per-vertex bound on the collapse error, a SQUARED distance (exact mode only, so leave aggressiveness at 0). An edge collapses only while the mean squared distance of its optimal point to the planes of its merged quadric stays within the smaller bound of its endpoints; zero or less LOCKS its vertex. With target == 1 the bound alone stops the decimation (it is no longer the identity call); with a face target, whichever comes first. Passing it returns a 3-tuple (vertices, faces, vertex_max_error) whose third entry holds each surviving vertex's bound.");
+		if (result.refused)
+			throw py::value_error("input is not manifold as indexed (a non-manifold edge or vertex, a duplicate or degenerate face, or an unreferenced vertex); call repair() first, or pass on_non_manifold='repair'");
+		const py::ssize_t outVertices = static_cast<py::ssize_t>(result.vertices.size()), outFaces = static_cast<py::ssize_t>(result.faces.size());
+		py::array outV = OwningArray<Mesh::Vertex, float>(std::move(result.vertices), {outVertices, py::ssize_t(3)});
+		py::array outF = OwningArray<Mesh::Face, uint32_t>(std::move(result.faces), {outFaces, py::ssize_t(3)});
+		py::object outBounds = py::none();
+		if (vertexMaxError)
+			outBounds = OwningArray<float, float>(std::move(result.vertexMaxError), {outVertices});
+		if (return_info) {
+			py::dict info;
+			info["vertex_map"] = MapArray(result.vertexOrigins);
+			info["face_map"] = MapArray(result.faceOrigins);
+			if (vertexMaxError) {
+				info["vertex_max_error"] = outBounds;
+				info["vertex_error"] = OwningArray<float, float>(std::move(result.vertexError), {outVertices});
+				info["max_error"] = result.maxError;
+			}
+			return py::make_tuple(std::move(outV), std::move(outF), std::move(info));
+		}
+		if (vertexMaxError)
+			return py::make_tuple(std::move(outV), std::move(outF), std::move(outBounds));
+		return py::make_tuple(std::move(outV), std::move(outF)); }, py::arg("vertices"), py::arg("faces"), py::arg("target") = 1.f, py::arg("aggressiveness") = 0.f, py::arg("vertex_max_error") = py::none(), py::kw_only(), py::arg("locked") = py::none(), py::arg("lock_boundary") = false, py::arg("lock_boundary_mask") = py::none(), py::arg("bound") = "quadric", py::arg("vertex_error") = py::none(), py::arg("min_angle") = 5.f, py::arg("max_normal_change") = 75.f, py::arg("regularize") = 1e-3f, py::arg("threads") = 0u, py::arg("on_non_manifold") = "repair", py::arg("return_info") = false, "QEM edge-collapse decimation. target in (0,1) = keep-fraction, > 1 = absolute face count, 1 = no face target.\n\nvertex_max_error: optional [N] float32 per-vertex bound on the error, a SQUARED distance (exact mode only, so leave aggressiveness at 0); zero or less LOCKS its vertex. With target == 1 the bound alone stops the decimation (it is no longer the identity call); with a face target, whichever comes first. Passing it returns a 3-tuple (vertices, faces, vertex_max_error) whose third entry holds each surviving vertex's bound.\n\nbound says what the bound is tested against. 'quadric' (default, fast): an edge collapses only while the mean squared distance of its new point to the planes of its merged quadric stays within the smaller bound of its endpoints; this follows the surface closely but is not a distance, and a thin fold can vanish within it. 'distance': the input and the output stay within the bound of each other, measured: every input vertex and the quarter points of every input edge against the faces that replace them, and every new edge, along its whole length, against the input. It keeps more faces and takes several times longer.\n\nvertex_error: optional [N] float32, the error an earlier pass already spent at each vertex (a squared distance: the vertex_error that pass returned in its info). The pass then has only what is left of each bound, so that several passes together stay within it.\n\nWith a bound or a lock the collapses are guarded: min_angle rejects a collapse whose smallest new angle is below it (degrees) and below the smallest angle of the faces it replaces; max_normal_change rejects one that turns a surviving face by more than it (degrees); 0 disables either. regularize weighs a term that keeps a merged vertex near its edge where the planes leave it free (flat ground); 0 disables. A vertex on an open edge never moves and leaves only along the boundary, while the vertices its new edge replaces stay within their bound of it.\n\nlocked: optional [N] boolean mask of vertices that must stay. A locked vertex is in the output at its exact position, and an edge between two locked vertices is never removed. lock_boundary=True locks every vertex on an open edge; lock_boundary_mask ([N] boolean) locks only the open-edge vertices it selects (a cut shared with another piece, not the scene's own boundaries). Locks alone leave the target as the stopping rule.\n\nNon-manifold input is manifoldized in place first (no vertex moves; a copy of a split vertex takes its source's bound, error, lock and mask); on_non_manifold='raise' refuses it instead. A call with a bound or a lock reads float32 / uint32 C-contiguous input in place, without a copy (do not write to it from another thread during the call), and returns arrays that own the result. With a bound and no face target a large mesh is cut into spatial parts that are decimated in parallel and then finished across their borders; threads (0 = all) changes the time, never the result.\n\nreturn_info=True returns (vertices, faces, info): info holds vertex_map and face_map (the input index of each output vertex and face as int64; -1 for a vertex the decimation placed at a new position) and, when a bound was passed, vertex_max_error, vertex_error (the error spent at each output vertex, a squared distance, to pass to a later pass) and max_error (bound='distance': the largest ratio of a measured distance to its tolerance, never above 1; 0 otherwise).");
 
-	m.def("close_holes", [](const VertArray& v, const FaceArray& f, unsigned max_hole_edges) {
+	m.def("close_holes", [](const VertArray& v, const FaceArray& f, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const py::object& exclude, const py::object& only, const std::string& fill, const std::string& on_non_manifold, bool return_info, bool return_maps) -> py::tuple {
+		using Params = Mesh::CloseHolesParams;
+		Params params;
+		if (fill == "triangulate")
+			params.fill = Params::Fill::Triangulate;
+		else if (fill == "refine")
+			params.fill = Params::Fill::Refine;
+		else if (fill != "refine_fair")
+			throw py::value_error("fill must be 'triangulate', 'refine' or 'refine_fair', got '" + fill + "'");
+		const auto Limit = [](const std::optional<float>& limit, const char* name) {
+			if (!limit)
+				return 0.f;
+			if (!(*limit > 0.f) || !std::isfinite(*limit))
+				throw py::value_error(std::string(name) + " must be finite and > 0, or None for no limit");
+			return *limit;
+		};
+		params.maxPerimeter = Limit(max_perimeter, "max_perimeter");
+		params.maxDiameter = Limit(max_diameter, "max_diameter");
+		if (return_info && return_maps)
+			throw py::value_error("pass return_info or return_maps, not both: info holds the maps");
+		const std::vector<uint8_t> excludeMask = MaskPerVertex(exclude, Rows(v), "exclude");
+		const std::vector<uint8_t> onlyMask = MaskPerVertex(only, Rows(v), "only");
+		params.exclude = excludeMask;
+		params.only = onlyMask;
+		params.maxHoleEdges = max_hole_edges.value_or(0u);
+		// 0 edges closes nothing, as it always did; None is no edge limit
+		const bool none = max_hole_edges && *max_hole_edges == 0;
 		Mesh mesh = MeshFromArrays(v, f);
-		return ArraysWithCount(mesh, [=](Mesh& self) { return self.CloseHoles(max_hole_edges); }); }, py::arg("vertices"), py::arg("faces"), py::arg("max_hole_edges") = 30u, "Liepa hole filling (fill + refine + fair) of every hole spanned by at most max_hole_edges boundary edges; a loop that outlines its own connected component (an isolated triangle, a flat fragment) stays open. Returns (vertices, faces, closed).");
+		Mesh::CloseHolesResult result;
+		const auto op = [&](Mesh& self) -> unsigned { return none ? self.CloseHoles(0u) : self.CloseHoles(params, &result); };
+		if (!return_info)
+			return ArraysWithCount(mesh, op, return_maps, on_non_manifold);
+		const py::tuple out = ArraysWithCount(mesh, op, true, on_non_manifold);
+		py::dict info = out[3].cast<py::dict>();
+		const auto Flatten = [&info](const std::vector<std::vector<uint32_t>>& lists, const char* values, const char* offsets) {
+			py::array_t<int64_t> bounds(static_cast<py::ssize_t>(lists.size() + 1));
+			int64_t* bound = bounds.mutable_data();
+			bound[0] = 0;
+			for (size_t i = 0; i < lists.size(); ++i)
+				bound[i + 1] = bound[i] + static_cast<int64_t>(lists[i].size());
+			py::array_t<int64_t> flat(bound[lists.size()]);
+			int64_t* value = flat.mutable_data();
+			for (const std::vector<uint32_t>& list : lists)
+				value = std::copy(list.begin(), list.end(), value);
+			info[values] = std::move(flat);
+			info[offsets] = std::move(bounds);
+		};
+		Flatten(result.faces, "fill_faces", "fill_offsets");
+		Flatten(result.rims, "rim_vertices", "rim_offsets");
+		return py::make_tuple(out[0], out[1], std::move(info)); }, py::arg("vertices"), py::arg("faces"), py::arg("max_hole_edges") = 30u, py::kw_only(), py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("exclude") = py::none(), py::arg("only") = py::none(), py::arg("fill") = "refine_fair", py::arg("on_non_manifold") = "repair", py::arg("return_info") = false, py::arg("return_maps") = false, "Liepa hole filling of every hole within the limits; a loop that outlines its own connected component (an isolated triangle, a flat fragment) stays open. No existing vertex moves. Returns (vertices, faces, closed).\n\nA hole stays open when any limit that is set is exceeded: max_hole_edges boundary edges (None = no edge limit, 0 closes nothing), max_perimeter (rim length) or max_diameter (diagonal of the rim's bounding box), both in world units, None = no limit. exclude ([N] boolean): a loop with any rim vertex set stays open. only ([N] boolean): a loop is closed only if every rim vertex is set. fill: 'triangulate' adds no vertex, 'refine' remeshes the patch to the surrounding density, 'refine_fair' also fairs it.\n\nreturn_info=True returns (vertices, faces, info): info holds vertex_map and face_map (as return_maps) and, per closed hole i, its added faces fill_faces[fill_offsets[i]:fill_offsets[i+1]] and its rim rim_vertices[rim_offsets[i]:rim_offsets[i+1]], all int64 indices into the returned arrays. return_maps=True instead appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, -1 for an element the call created. on_non_manifold='raise' refuses input that is not manifold as indexed instead of repairing it in place (the repair moves no vertex).");
 
-	m.def("subdivide_faces", [](const VertArray& v, const FaceArray& f, const py::array& selected) {
+	m.def("decimate_piece", [](const VertArray& v, const FaceArray& f, const BoundArray& vertexMaxError, const py::object& locked, bool lock_boundary, const py::object& lock_boundary_mask, const std::string& bound, std::optional<BoundArray> vertexError, float min_angle, float max_normal_change, float regularize, unsigned threads, bool close_holes, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const py::object& exclude, const py::object& only, const std::string& fill, unsigned min_component_faces, std::optional<float> min_component_area, const py::object& keep, bool return_info) -> py::object { return RunPiece("decimate_piece", v, f, vertexMaxError, {locked, lock_boundary, lock_boundary_mask, bound, vertexError, min_angle, max_normal_change, regularize, threads, close_holes, max_hole_edges, max_perimeter, max_diameter, MaskPerVertex(exclude, Rows(v), "exclude"), MaskPerVertex(only, Rows(v), "only"), fill, min_component_faces, min_component_area, keep, return_info}); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_max_error"), py::kw_only(), py::arg("locked") = py::none(), py::arg("lock_boundary") = false, py::arg("lock_boundary_mask") = py::none(), py::arg("bound") = "quadric", py::arg("vertex_error") = py::none(), py::arg("min_angle") = 5.f, py::arg("max_normal_change") = 75.f, py::arg("regularize") = 1e-3f, py::arg("threads") = 0u, py::arg("close_holes") = true, py::arg("max_hole_edges") = 30u, py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("exclude") = py::none(), py::arg("only") = py::none(), py::arg("fill") = "refine_fair", py::arg("min_component_faces") = 0u, py::arg("min_component_area") = py::none(), py::arg("keep") = py::none(), py::arg("return_info") = false, "The post-process of one piece of a larger mesh (a tile) in one call: repair, close_holes, remove_small_components and the bounded simplify, in that order, with one connectivity build for the two middle stages. Returns (vertices, faces, vertex_max_error) like the bounded simplify.\n\nEvery per-vertex argument ([N], indexed by the input vertices) follows its vertices through the stages: vertex_max_error, vertex_error, locked and lock_boundary_mask as in simplify; exclude and only select the holes as in close_holes; keep holds a component as in remove_small_components. A vertex a hole fill adds takes the smallest positive bound of its hole's rim (locked when the rim has none) and no mask. The repair does not weld: coincident vertices stay separate, each with its own entries (weld a soup with repair() first). Holes: close_holes=False skips the stage; max_hole_edges (None = no edge limit, 0 closes nothing), max_perimeter, max_diameter and fill as in close_holes. Components: a component below every limit that is set (min_component_faces, min_component_area; 0 / None = not set) is removed; with none set the stage is skipped. bound, min_angle, max_normal_change and regularize as in simplify; threads (0 = all) bounds the repair and the decimation, the hole filling runs on its own pool.\n\nreturn_info=True returns (vertices, faces, info): info holds vertex_map and face_map (the input index of each output vertex and face as int64, -1 for an element a fill or the decimation created), vertex_max_error, vertex_error, max_error, holes_closed and components_removed.");
+
+	m.def("finish_seam", [](const VertArray& v, const FaceArray& f, const BoundArray& vertexMaxError, std::optional<BoundArray> vertexError, const py::object& held, const std::string& bound, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const std::string& fill, float min_angle, float max_normal_change, float regularize, unsigned threads, bool return_info) -> py::object {
+		// holes close where the whole rim is free, and the held vertices stay
+		const std::vector<uint8_t> heldMask = MaskPerVertex(held, Rows(v), "held");
+		std::vector<uint8_t> free(heldMask.size());
+		for (size_t i = 0; i < heldMask.size(); ++i)
+			free[i] = !heldMask[i];
+		return RunPiece("finish_seam", v, f, vertexMaxError, {held, false, py::none(), bound, vertexError, min_angle, max_normal_change, regularize, threads, true, max_hole_edges, max_perimeter, max_diameter, {}, std::move(free), fill, 0u, std::nullopt, py::none(), return_info}); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_max_error"), py::kw_only(), py::arg("vertex_error") = py::none(), py::arg("held") = py::none(), py::arg("bound") = "quadric", py::arg("max_hole_edges") = 30u, py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("fill") = "refine_fair", py::arg("min_angle") = 5.f, py::arg("max_normal_change") = 75.f, py::arg("regularize") = 1e-3f, py::arg("threads") = 0u, py::arg("return_info") = false, "Finish the seam of pieces that were decimated with their shared cut locked: pass the strip of faces around the cut, welded along it, and the cut is decimated too. held ([N] boolean) marks the vertices the rest of the mesh hangs on (the strip's outline away from the cut): they stay where they are, and a hole is closed only if no rim vertex is held. vertex_max_error is the bound of each strip vertex and vertex_error what the pieces' own passes already spent there (the vertex_error their simplify returned), so both passes together stay within the bound. It never needs more than the strip: with return_info=True the vertex_map and face_map say which strip vertices and faces survived, to splice the result back. Hole limits and fill as in close_holes; bound, min_angle, max_normal_change and regularize as in simplify, threads as in decimate_piece. The strip is not welded here. Returns (vertices, faces, vertex_max_error), or (vertices, faces, info) as decimate_piece.");
+
+	m.def("subdivide_faces", [](const VertArray& v, const FaceArray& f, const py::array& selected, bool return_maps) {
 		Mesh mesh = MeshFromArrays(v, f);
 		// boolean only: forcecasting would read any nonzero number as a selection
 		if (selected.dtype().kind() != 'b')
@@ -265,7 +629,7 @@ PYBIND11_MODULE(_halfmesh, m)
 		for (size_t i = 0; i < mask.size(); ++i)
 			mask[i] = flags.data()[i];
 		RequireIndexStableBuild(mesh, "selected", "faces");
-		return ArraysWithCount(mesh, [&mask](Mesh& self) { return self.SubdivideFaces(mask); }); }, py::arg("vertices"), py::arg("faces"), py::arg("selected"), "Split every selected face 1-to-4 at its edge midpoints and every neighbour sharing a split edge into 2 or 3 (red-green closure), so the mesh stays conforming. Returns (vertices, faces, added vertices).");
+		return ArraysWithCount(mesh, [&mask](Mesh& self) { return self.SubdivideFaces(mask); }, return_maps); }, py::arg("vertices"), py::arg("faces"), py::arg("selected"), py::kw_only(), py::arg("return_maps") = false, "Split every selected face 1-to-4 at its edge midpoints and every neighbour sharing a split edge into 2 or 3 (red-green closure), so the mesh stays conforming. Returns (vertices, faces, added vertices).\n\nreturn_maps=True appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, -1 for a vertex the call created; the pieces of a split face carry that face's index.");
 
 	m.def("sample_points", [](const VertArray& v, const FaceArray& f, double density, uint32_t seed) {
 		if (!(density >= 0) || !std::isfinite(density))
@@ -333,7 +697,7 @@ PYBIND11_MODULE(_halfmesh, m)
 			std::memcpy(map.mutable_data(), vertexMap.data(), sizeof(uint32_t) * vertexMap.size());
 		return py::make_tuple(vf[0], vf[1], std::move(map)); }, py::arg("vertices"), py::arg("faces"), py::arg("face_indices"), "Copy the given faces, in that order, and the vertices they reference, in order of first reference. Returns (vertices, faces, vertex_map), vertex_map holding the source index of each new vertex.");
 
-	m.def("remove_vertices_and_fill", [](const VertArray& v, const FaceArray& f, const py::array& vertex_indices) {
+	m.def("remove_vertices_and_fill", [](const VertArray& v, const FaceArray& f, const py::array& vertex_indices, bool return_maps) {
 		const Int64Array indices = IntegerArray(vertex_indices, 1, "vertex_indices must be a 1-D integer array (for a boolean mask pass np.flatnonzero(mask))");
 		Mesh mesh = MeshFromArrays(v, f);
 		const auto numVertices = static_cast<int64_t>(mesh.vertices.size());
@@ -346,17 +710,24 @@ PYBIND11_MODULE(_halfmesh, m)
 			removes.push_back(static_cast<Mesh::VIndex>(idx));
 		}
 		RequireIndexStableBuild(mesh, "vertex_indices");
-		return ArraysWithCount(mesh, [&removes](Mesh& self) { return self.RemoveVerticesAndFill(std::move(removes)); }); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_indices"), "Remove the given vertices with their incident faces, then close only the holes that removal created (Liepa triangulation, no refinement, so the vertex count always shrinks). Pre-existing holes stay open, as does a removed region reaching an existing boundary or a created loop that outlines its own connected component. Returns (vertices, faces, filled).");
+		return ArraysWithCount(mesh, [&removes](Mesh& self) { return self.RemoveVerticesAndFill(std::move(removes)); }, return_maps); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_indices"), py::kw_only(), py::arg("return_maps") = false, "Remove the given vertices with their incident faces, then close only the holes that removal created (Liepa triangulation, no refinement, so the vertex count always shrinks). Pre-existing holes stay open, as does a removed region reaching an existing boundary or a created loop that outlines its own connected component. Returns (vertices, faces, filled).\n\nreturn_maps=True appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, -1 for a vertex the call created; the pieces of a split face carry that face's index.");
 
-	m.def("remove_small_components", [](const VertArray& v, const FaceArray& f, unsigned min_faces) {
+	m.def("remove_small_components", [](const VertArray& v, const FaceArray& f, unsigned min_faces, std::optional<float> min_area, const py::object& keep, const std::string& on_non_manifold, bool return_maps) {
+		if (min_area && (!(*min_area > 0.f) || !std::isfinite(*min_area)))
+			throw py::value_error("min_area must be finite and > 0, or None for no limit");
+		const std::vector<uint8_t> keepMask = MaskPerVertex(keep, Rows(v), "keep");
+		Mesh::ComponentParams params;
+		params.minFaces = min_faces;
+		params.minArea = min_area.value_or(0.f);
+		params.keep = keepMask;
 		Mesh mesh = MeshFromArrays(v, f);
 		return ArraysWithCount(mesh, [=](Mesh& self) {
-			const unsigned removed = self.RemoveSmallComponents(min_faces);
+			const unsigned removed = self.RemoveSmallComponents(params);
 			self.RemoveUnreferencedVertices();
 			return removed;
-		}); }, py::arg("vertices"), py::arg("faces"), py::arg("min_faces"), "Remove connected components with fewer than min_faces faces. Returns (vertices, faces, removed components).");
+		}, return_maps, on_non_manifold); }, py::arg("vertices"), py::arg("faces"), py::arg("min_faces") = 0u, py::kw_only(), py::arg("min_area") = py::none(), py::arg("keep") = py::none(), py::arg("on_non_manifold") = "repair", py::arg("return_maps") = false, "Remove the connected components below every limit that is set: fewer than min_faces faces (0 = not set) and less surface area than min_area, in squared world units (None = not set). With neither set nothing is removed, and a mesh of a single component is left as it is. keep ([N] boolean): a component touching a set vertex stays whatever its size. Returns (vertices, faces, removed components).\n\nreturn_maps=True appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, -1 for an element the call created. on_non_manifold='raise' refuses input that is not manifold as indexed instead of repairing it in place (the repair moves no vertex).");
 
-	m.def("remove_spurious_components", [](const VertArray& v, const FaceArray& f, float factor) {
+	m.def("remove_spurious_components", [](const VertArray& v, const FaceArray& f, float factor, const std::string& on_non_manifold, bool return_maps) {
 		if (!std::isfinite(factor))
 			throw py::value_error("remove_spurious_components factor must be finite");
 		Mesh mesh = MeshFromArrays(v, f);
@@ -364,13 +735,13 @@ PYBIND11_MODULE(_halfmesh, m)
 			const Mesh::FIndex removed = self.RemoveSpuriousComponents(factor);
 			self.RemoveUnreferencedVertices();
 			return removed;
-		}); }, py::arg("vertices"), py::arg("faces"), py::arg("factor") = 2.f, "Remove connected components whose bounding-box diagonal is shorter than percentile55(edge length) * factor, a cutoff relative to the mesh's own sampling; factor <= 0 disables. Run remove_long_edge_faces first to detach debris hanging off the surface. Returns (vertices, faces, removed faces).");
+		}, return_maps, on_non_manifold); }, py::arg("vertices"), py::arg("faces"), py::arg("factor") = 2.f, py::kw_only(), py::arg("on_non_manifold") = "repair", py::arg("return_maps") = false, "Remove connected components whose bounding-box diagonal is shorter than percentile55(edge length) * factor, a cutoff relative to the mesh's own sampling; factor <= 0 disables. Run remove_long_edge_faces first to detach debris hanging off the surface. Returns (vertices, faces, removed faces).\n\nreturn_maps=True appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, -1 for an element the call created. on_non_manifold='raise' refuses input that is not manifold as indexed instead of repairing it in place (the repair moves no vertex).");
 
-	m.def("remove_spikes", [](const VertArray& v, const FaceArray& f, unsigned max_iterations) {
+	m.def("remove_spikes", [](const VertArray& v, const FaceArray& f, unsigned max_iterations, bool return_maps) {
 		Mesh mesh = MeshFromArrays(v, f);
-		return ArraysWithCount(mesh, [=](Mesh& self) { return self.RemoveSpikes(max_iterations); }); }, py::arg("vertices"), py::arg("faces"), py::arg("max_iterations") = 100u, "Remove vertices incident to at most one face (isolated vertices and dangling-triangle tips) with their face, repeating while a removal starves a neighbour down to one face, up to max_iterations rounds. Returns (vertices, faces, removed vertices).");
+		return ArraysWithCount(mesh, [=](Mesh& self) { return self.RemoveSpikes(max_iterations); }, return_maps); }, py::arg("vertices"), py::arg("faces"), py::arg("max_iterations") = 100u, py::kw_only(), py::arg("return_maps") = false, "Remove vertices incident to at most one face (isolated vertices and dangling-triangle tips) with their face, repeating while a removal starves a neighbour down to one face, up to max_iterations rounds. Returns (vertices, faces, removed vertices).\n\nreturn_maps=True appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, none is created, so no entry is -1. The input is used as indexed: it needs no manifold structure and is never repaired.");
 
-	m.def("remove_long_edge_faces", [](const VertArray& v, const FaceArray& f, float factor) {
+	m.def("remove_long_edge_faces", [](const VertArray& v, const FaceArray& f, float factor, const std::string& on_non_manifold, bool return_maps) {
 		if (!std::isfinite(factor))
 			throw py::value_error("remove_long_edge_faces factor must be finite");
 		Mesh mesh = MeshFromArrays(v, f);
@@ -378,9 +749,9 @@ PYBIND11_MODULE(_halfmesh, m)
 			const Mesh::FIndex removed = self.RemoveLongEdgeFaces(factor);
 			self.RemoveUnreferencedVertices();
 			return removed;
-		}); }, py::arg("vertices"), py::arg("faces"), py::arg("factor"), "Remove faces with an edge longer than percentile95(edge length) * factor, one global threshold over the mesh's own edge-length distribution; factor <= 0 disables. Returns (vertices, faces, removed).");
+		}, return_maps, on_non_manifold); }, py::arg("vertices"), py::arg("faces"), py::arg("factor"), py::kw_only(), py::arg("on_non_manifold") = "repair", py::arg("return_maps") = false, "Remove faces with an edge longer than percentile95(edge length) * factor, one global threshold over the mesh's own edge-length distribution; factor <= 0 disables. Returns (vertices, faces, removed).\n\nreturn_maps=True appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, -1 for an element the call created. on_non_manifold='raise' refuses input that is not manifold as indexed instead of repairing it in place (the repair moves no vertex).");
 
-	m.def("remove_long_edge_faces_local", [](const VertArray& v, const FaceArray& f, float factor, unsigned rings) {
+	m.def("remove_long_edge_faces_local", [](const VertArray& v, const FaceArray& f, float factor, unsigned rings, const std::string& on_non_manifold, bool return_maps) {
 		if (!std::isfinite(factor))
 			throw py::value_error("remove_long_edge_faces_local factor must be finite");
 		Mesh mesh = MeshFromArrays(v, f);
@@ -388,9 +759,9 @@ PYBIND11_MODULE(_halfmesh, m)
 			const Mesh::FIndex removed = self.RemoveLongEdgeFacesLocal(factor, rings);
 			self.RemoveUnreferencedVertices();
 			return removed;
-		}); }, py::arg("vertices"), py::arg("faces"), py::arg("factor"), py::arg("rings") = 3u, "Remove faces whose longest edge exceeds factor x the local edge scale: a vertex's scale is the median length of the edges inside its k-ring (BFS depth < rings), a face's scale the largest of its three vertex scales, so a uniformly sparse surface keeps its own scale and survives while a face spanning between denser regions does not; factor <= 0 disables. Returns (vertices, faces, removed).");
+		}, return_maps, on_non_manifold); }, py::arg("vertices"), py::arg("faces"), py::arg("factor"), py::arg("rings") = 3u, py::kw_only(), py::arg("on_non_manifold") = "repair", py::arg("return_maps") = false, "Remove faces whose longest edge exceeds factor x the local edge scale: a vertex's scale is the median length of the edges inside its k-ring (BFS depth < rings), a face's scale the largest of its three vertex scales, so a uniformly sparse surface keeps its own scale and survives while a face spanning between denser regions does not; factor <= 0 disables. Returns (vertices, faces, removed).\n\nreturn_maps=True appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, -1 for an element the call created. on_non_manifold='raise' refuses input that is not manifold as indexed instead of repairing it in place (the repair moves no vertex).");
 
-	m.def("remove_long_edge_faces_capped", [](const VertArray& v, const FaceArray& f, float factor, float reach, float cone) {
+	m.def("remove_long_edge_faces_capped", [](const VertArray& v, const FaceArray& f, float factor, float reach, float cone, const std::string& on_non_manifold, bool return_maps) {
 		if (!std::isfinite(factor) || !std::isfinite(reach) || !std::isfinite(cone) || cone >= 1.f)
 			throw py::value_error("remove_long_edge_faces_capped needs finite factor, reach and cone with cone < 1: the face's own plane sits at exactly one probe distance");
 		Mesh mesh = MeshFromArrays(v, f);
@@ -398,7 +769,7 @@ PYBIND11_MODULE(_halfmesh, m)
 			const Mesh::FIndex removed = self.RemoveLongEdgeFacesCapped(factor, reach, cone);
 			self.RemoveUnreferencedVertices();
 			return removed;
-		}); }, py::arg("vertices"), py::arg("faces"), py::arg("factor") = 2.f, py::arg("reach") = 4.f, py::arg("cone") = 0.35f, "Remove long-edged faces (longest edge > factor x the median longest edge) that cap a cavity: probes on both sides of the centroid along the normal, at 0.5, 1, 2, ..., reach x the longest edge, hit when the nearest surface lies within cone x the probe distance. A lid across an open box or a sheet under a chassis goes; a coarsely sampled real surface has nothing behind it and stays. factor, reach or cone <= 0 disables. Returns (vertices, faces, removed).");
+		}, return_maps, on_non_manifold); }, py::arg("vertices"), py::arg("faces"), py::arg("factor") = 2.f, py::arg("reach") = 4.f, py::arg("cone") = 0.35f, py::kw_only(), py::arg("on_non_manifold") = "repair", py::arg("return_maps") = false, "Remove long-edged faces (longest edge > factor x the median longest edge) that cap a cavity: probes on both sides of the centroid along the normal, at 0.5, 1, 2, ..., reach x the longest edge, hit when the nearest surface lies within cone x the probe distance. A lid across an open box or a sheet under a chassis goes; a coarsely sampled real surface has nothing behind it and stays. factor, reach or cone <= 0 disables. Returns (vertices, faces, removed).\n\nreturn_maps=True appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, -1 for an element the call created. on_non_manifold='raise' refuses input that is not manifold as indexed instead of repairing it in place (the repair moves no vertex).");
 
 	m.def("remesh", [](const VertArray& v, const FaceArray& f, float edge_length, int iterations, std::optional<BoundArray> vertexSizing, bool adapt, float approx_error, float min_adaptive_mult, float max_adaptive_mult) {
 		if (!(edge_length > 0.f) || !std::isfinite(edge_length))

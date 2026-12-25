@@ -45,10 +45,15 @@ segmentation → SLIM/ARAP flattening → uniform-density + skyline-packed textu
   `python/tests/`, the API reference in `docs/PYTHON.md`, and a **Python** note in the
   CHANGELOG entry. A feature left unbound goes in the "Deliberately absent" list in
   `docs/PYTHON.md`, with the reason. Binding conventions: numpy in, new arrays out;
-  release the GIL around native work; copy input arrays rather than alias them; raise
+  release the GIL around native work; copy per-vertex / per-face argument arrays
+  rather than alias them (the exceptions are read-only views held for the duration
+  of the call: the vertex / face arrays in `repair` and in a bounded or locked
+  `simplify`, and the float per-vertex arrays of `simplify`, `decimate_piece` and
+  `finish_seam`); raise
   `ValueError` where the C++ only warns and carries on or silently drops input; refuse
-  input requiring topology repair when an argument is indexed by input vertex
-  (`RequireIndexStableBuild`). Before a release, diff the `Mesh.h` / `*Params` /
+  input requiring topology repair when an argument is indexed by input vertex or
+  face and cannot be carried through the repair (`RequireIndexStableBuild`:
+  `remesh` `vertex_sizing`, `subdivide_faces`, `remove_vertices_and_fill`). Before a release, diff the `Mesh.h` / `*Params` /
   `AtlasResult` surface since the last tag against `binding.cpp`; 0.4.0 had to be
   re-cut because ops from 0.3.0 and 0.4.0 had shipped unbound.
 

@@ -6,10 +6,14 @@ Build with `-DHALFMESH_BUILD_TESTS=ON`, run with `ctest --test-dir make`. Full s
 
 ## Test files (PascalCase `*Test.cpp`)
 Per-component unit tests live at the top level: `HalfMeshTest`, `MeshCoreTest`,
-`MeshIOTest`, `MeshRepairTest`, `MeshSimplifyTest`, `MeshRemeshTest`, `MeshSmoothTest`, `MeshHolesTest`,
+`MeshIOTest`, `MeshRepairTest`, `RepairTest` (built as `repair_test`: `RepairArrays` /
+`Mesh::Repair`, the implicit repair, origin maps), `MeshSimplifyTest`, `MeshRemeshTest`, `MeshSmoothTest`, `MeshHolesTest`,
 `TriangleKDTreeTest`, `ParametrizeTest`, `FlattenTest`, `AtlasTest`, `OrientedBoundingBoxTest`,
 `PriorityQueueTest`, `AccumulatorTest`, `GeometryTest`, `UtilTest`, plus
 `HalfMeshInvariantsTest` (durable half-edge invariants + edge-collapse).
+`MeshSimplifyTest` also holds the bounded-engine suites `SimplifyParams`, `SimplifyKernel`,
+`SimplifyDistance`, `SimplifyPartitioned` and `DecimatePiece`; their Python counterparts are
+`python/tests/test_simplify_bound.py` and `python/tests/test_piece.py`.
 
 ## Reusable infrastructure (static libs)
 - `tests/metrics/` → `halfmesh_metrics` (`hmtest::metrics`): `ComputeTopology` (V/E/F, χ,
@@ -41,7 +45,8 @@ Per-component unit tests live at the top level: `HalfMeshTest`, `MeshCoreTest`,
 5. **Robustness** — `tests/robustness/` (determinism / property / metamorphic, fixed seeds).
 6. **Perf** — `tests/perf/PerfHarness.cpp` (`-DHALFMESH_BUILD_PERF=ON`, Release): machine-
    independent **scaling** assertions for `HalfMesh::Build` and `Simplify` (sub-quadratic)
-   and a KD-tree ≥10× speedup; absolute times only as an advisory regression alarm. Run the
+   and a KD-tree ≥10× speedup, plus the partitioned bounded decimation not being slower (or
+   coarser) than the whole-mesh run; absolute times only as an advisory regression alarm. Run the
    binary directly (not via ctest) so cross-test timing state is shared.
 7. **Remesh benchmark** — `tests/bench/RemeshBench.cpp` → `remeshbench`
    (`-DHALFMESH_BUILD_BENCH=ON`, Release): sweeps `RemeshIsotropic` over the corpus at several

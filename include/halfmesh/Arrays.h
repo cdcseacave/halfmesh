@@ -1,0 +1,190 @@
+/*
+* Arrays.h
+*
+* Copyright (c) 2026 cDc <cdc.seacave@gmail.com>
+*
+* This file is part of the halfmesh library, distributed under the MIT License.
+* See the LICENSE file in the project root for the full license text.
+*/
+
+// Operations over plain vertex / face arrays. They read the input through spans,
+// so a caller holding the data in another container (a numpy array, a mapped file,
+// another library's mesh) runs them without first copying it into a Mesh, and they
+// say where every output element came from.
+#pragma once
+
+#include <halfmesh/HalfMesh.h>
+
+#include <span>
+#include <vector>
+
+namespace halfmesh {
+
+// Which steps Repair runs. Each step is independent; they run in this order.
+struct RepairParams
+{
+	// merge vertices at the same position into the first of them
+	// (weldEpsilon 0: bit-equal, -0 == +0; > 0: within that distance)
+	bool weldVertices{true};
+	float weldEpsilon{0};
+	// drop faces that repeat a vertex index
+	bool dropDegenerateFaces{true};
+	// drop faces over the same three vertices as an earlier face, in any winding
+	bool dropDuplicateFaces{true};
+	// give every fan of faces around a vertex its own vertex: the first fan keeps
+	// the vertex, each further fan a copy appended after all input vertices. Two
+	// faces are in one fan when they share an edge at the vertex that no third face
+	// uses and that they traverse in opposite directions.
+	bool splitNonManifold{true};
+	// drop vertices no face references
+	bool dropUnreferencedVertices{true};
+	// 0 leaves every copy at its source's position, so no vertex moves. > 0 moves
+	// the source and its copies by this fraction of the way to the mean of their
+	// own neighbors, which keeps a later weld by position from merging them again.
+	float displace{0};
+	// worker threads, 0 = all; the result does not depend on it
+	unsigned threads{0};
+};
+
+struct RepairStats
+{
+	HalfMesh::VIndex welded{0}; // vertices merged into an earlier one
+	HalfMesh::FIndex degenerateFaces{0}; // faces dropped for repeating an index
+	HalfMesh::FIndex duplicateFaces{0}; // faces dropped as duplicates
+	HalfMesh::VIndex split{0}; // copies appended
+	HalfMesh::VIndex unreferenced{0}; // vertices dropped as unreferenced
+};
+
+struct RepairResult
+{
+	// true when the input needs none of the requested steps: the arrays below are
+	// then empty and the input is its own repair
+	bool unchanged{false};
+	// surviving input vertices in their input order, then the copies
+	std::vector<HalfMesh::Vertex> vertices;
+	// surviving faces in their input order
+	std::vector<HalfMesh::Face> faces;
+	// input vertex each output vertex is, or is a copy of
+	std::vector<HalfMesh::VIndex> vertexOrigins;
+	// input face of each output face
+	std::vector<HalfMesh::FIndex> faceOrigins;
+	RepairStats stats;
+};
+
+// Make a triangle soup fit for the half-edge build without moving a vertex:
+// see RepairParams for the steps. Surviving elements keep their relative order
+// and nothing is renumbered beyond closing the gaps of what was dropped. The
+// work is spread over the vertices, and the result is the same for any thread
+// count. Every face index must address a vertex.
+RepairResult RepairArrays(std::span<const HalfMesh::Vertex> vertices, std::span<const HalfMesh::Face> faces, const RepairParams& params = {});
+
+// What SimplifyParams::vertexMaxError bounds.
+enum class ErrorBound : uint8_t {
+	// the mean squared distance of a new vertex to the planes of the faces it
+	// replaced: fast, and not a bound on the distance between the surfaces
+	Quadric,
+	// the distance between the input and the output surface, both ways, as
+	// measured: every input vertex and the quarter points of every input edge
+	// against the faces that replace them, and every new edge along its whole
+	// length against the input. The inside of an input face and the rest of an
+	// input edge are not measured. Slower, and it keeps more faces: a new edge
+	// must be shown to stay within the bound, which a bound far below the
+	// input's edge length allows for short edges only.
+	Distance
+};
+
+// What Simplify may collapse and when it stops. The per-vertex arrays have one
+// entry per input vertex; on input that needs the implicit repair a copy of a
+// split vertex takes its source's entries.
+struct SimplifyParams
+{
+	// faces to keep: in (0,1) a fraction of the input, > 1 a count, 1 no face
+	// target (the bound alone stops the run)
+	float target{1};
+	// bound on the collapse error per vertex, a SQUARED distance: an edge
+	// collapses only while the mean squared distance of its optimal point to the
+	// planes of its merged quadric stays within the smaller bound of its
+	// endpoints. Zero, negative or NaN locks the vertex. Empty: no bound.
+	std::span<const float> vertexMaxError;
+	// what vertexMaxError bounds; Distance needs a bound
+	ErrorBound bound{ErrorBound::Quadric};
+	// Error a previous pass already spent at each vertex, as that pass returned
+	// it (a SQUARED distance, like the bound). This pass then works with what is
+	// left, so that two passes together stay within the bound of the first
+	// input. A negative or NaN entry counts as the whole bound spent. Empty: none.
+	std::span<const float> vertexError;
+	// vertices that must stay: a locked vertex that a face uses is in the output
+	// at its exact position (one that no face uses goes with the repair, like any
+	// other), and an edge between two locked vertices is never removed. An
+	// unlocked neighbor may collapse onto a locked vertex, unless that would
+	// join two locked vertices by a new edge.
+	std::span<const uint8_t> locked;
+	// lock every vertex on an open edge
+	bool lockBoundary{false};
+	// lock the open-edge vertices this mask selects
+	std::span<const uint8_t> lockBoundaryMask;
+	// Shape guards, in degrees; 0 disables one. A collapse is rejected when it
+	// turns a surviving face by more than maxNormalChange, or when its smallest
+	// new angle is below minAngle and below the smallest angle of the faces it
+	// replaces: bad input never blocks, good regions never fall under minAngle.
+	float maxNormalChange{75};
+	float minAngle{5};
+	// Weight of the regularizer against one face plane; 0 disables. It adds to
+	// each vertex the squared distance to the line through it along its normal,
+	// so that where the surface is flat and the planes say nothing, short edges
+	// collapse first and the new vertex lands between the two it replaces. It
+	// orders and places; the bound is tested without it.
+	float regularize{1e-3f};
+	// false refuses input that is not manifold as indexed instead of repairing it
+	bool repair{true};
+	// A run without a face target on a mesh of at least three parts is cut into
+	// spatial parts of about this many faces (0 = the default), decimated in
+	// parallel with their borders locked, and finished across the borders by a
+	// second round that continues from the first. The cut depends on the input
+	// alone.
+	unsigned partFaces{0};
+	// worker threads, 0 = all; the result does not depend on it
+	unsigned threads{0};
+};
+
+struct SimplifyArraysResult
+{
+	// true when nothing was to be done: the arrays below are then empty and the
+	// input is the result
+	bool unchanged{false};
+	// true when the input needs a repair that SimplifyParams::repair forbids;
+	// nothing was done
+	bool refused{false};
+	std::vector<HalfMesh::Vertex> vertices;
+	std::vector<HalfMesh::Face> faces;
+	// input vertex each output vertex is, at its exact input position (for the
+	// copy of a split vertex, its source); NO_ID for a vertex a collapse placed
+	// somewhere new
+	std::vector<HalfMesh::VIndex> vertexOrigins;
+	// input face of each output face
+	std::vector<HalfMesh::FIndex> faceOrigins;
+	// with a bound given: the bound of each output vertex (a merged vertex holds
+	// the smaller of the two it replaced)
+	std::vector<float> vertexMaxError;
+	// With a bound given: the error spent at each output vertex, a SQUARED
+	// distance that includes SimplifyParams::vertexError. Distance bound: the
+	// largest deviation measured on the faces around the vertex. Quadric bound:
+	// the mean squared distance to the planes the vertex merged.
+	std::vector<float> vertexError;
+	// distance bound: the largest ratio of a measured distance to its tolerance
+	// among the collapses done; never above 1
+	float maxError{0};
+};
+
+// Bounded QEM decimation over arrays, the engine behind Mesh::Simplify(params).
+// A vertex on an open edge never moves: it leaves only by a collapse along the
+// boundary, and only while every input vertex the new open edge replaces stays
+// within its own bound of it, so an open boundary stays within the bound of the
+// input's, in both directions.
+// Needs a bound or a face target; every per-vertex argument must have one entry
+// per vertex. Input that is not manifold as indexed is repaired first, without
+// a weld and without moving a vertex. Output order: unrelated to the input's,
+// see the origin maps.
+SimplifyArraysResult SimplifyArrays(std::span<const HalfMesh::Vertex> vertices, std::span<const HalfMesh::Face> faces, const SimplifyParams& params);
+
+} // namespace halfmesh

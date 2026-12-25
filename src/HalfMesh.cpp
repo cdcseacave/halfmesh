@@ -674,6 +674,8 @@ void HalfMesh::AddUndoRollback(AddUndo& undo, const AddMark& mark)
 	heVertices.resize(mark.numHalfedges);
 	heFaces.resize(mark.numHalfedges);
 	fHalfedges.resize(mark.numFaces);
+	if (faceMirror.values)
+		faceMirror.values->resize(mark.numFaces);
 	while (undo.representatives.size() > mark.representatives) {
 		vHalfedges[undo.representatives.back().first] = undo.representatives.back().second;
 		undo.representatives.pop_back();
@@ -751,6 +753,8 @@ HalfMesh::FIndex HalfMesh::FAddImpl(const Face& face, AddUndo& undo)
 	// add the new face
 	const FIndex iF = static_cast<FIndex>(fHalfedges.size());
 	fHalfedges.emplace_back(NO_ID);
+	if (faceMirror.values)
+		faceMirror.values->emplace_back(NO_ID);
 	// walk around this face
 	HIndex prevIHe = NO_ID, firstIHe = NO_ID;
 	for (unsigned v = 0; v < numVertices; ++v) {
@@ -1137,6 +1141,10 @@ void HalfMesh::FRemoveOnly(FIndex iF)
 		}
 	}
 	fHalfedges.pop_back();
+	if (faceMirror.values) {
+		(*faceMirror.values)[iF] = faceMirror.values->back();
+		faceMirror.values->pop_back();
+	}
 }
 
 void HalfMesh::FRemoveOnly(FIndex* faces, unsigned numFaces)
@@ -1527,6 +1535,11 @@ HalfMesh::VIndex HalfMesh::ESplit(EIndex iE)
 		const FIndex fc = static_cast<FIndex>(fHalfedges.size()); // (m,b,c)
 		const FIndex fd = fc + 1; // (m,a,d)
 		fHalfedges.resize(fc + 2);
+		if (faceMirror.values) {
+			const FIndex originA = (*faceMirror.values)[fa], originB = (*faceMirror.values)[fb];
+			faceMirror.values->emplace_back(originA);
+			faceMirror.values->emplace_back(originB);
+		}
 
 		heVertices[iHb0] = m; // b->a becomes m->a
 		// clang-format off: tabular layout shows the parallel per-fan writes at a glance
@@ -1572,6 +1585,10 @@ HalfMesh::VIndex HalfMesh::ESplit(EIndex iE)
 		heFaces.resize(H + 4);
 		const FIndex fc = static_cast<FIndex>(fHalfedges.size()); // (m,b,c)
 		fHalfedges.resize(fc + 1);
+		if (faceMirror.values) {
+			const FIndex originA = (*faceMirror.values)[fa];
+			faceMirror.values->emplace_back(originA);
+		}
 
 		heVertices[iHb0] = m; // boundary b->a becomes m->a
 		// clang-format off: tabular layout shows the parallel per-fan writes at a glance

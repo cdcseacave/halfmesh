@@ -134,7 +134,8 @@ def test_simplify_rejects_nonpositive_target():
 
 
 def test_simplify_vertex_max_error_bounds_the_decimation():
-    v, f = _grid_mesh(noise=0.0)
+    # (a flat sheet would go down to two faces at no error under any bound)
+    v, f = _grid_mesh(noise=0.002)
     tight = np.full(len(v), 1e-12, dtype=np.float32)
     loose = np.full(len(v), 0.01, dtype=np.float32)
     tv, tf, tb = hm.simplify(v, f, 1.0, vertex_max_error=tight)
@@ -176,11 +177,223 @@ def test_simplify_rejects_bad_vertex_max_error():
         hm.simplify(v, f, 0.5, 7.0, vertex_max_error=np.full(len(v), 0.01, dtype=np.float32))
 
 
-def test_simplify_vertex_max_error_rejects_input_requiring_repair():
+def test_simplify_vertex_max_error_follows_an_implicit_repair():
     v, f = _cube_mesh()
     duplicate_face = np.concatenate([f, f[:1]])
-    with pytest.raises(ValueError, match="requires topology repair"):
-        hm.simplify(v, duplicate_face, 1.0, vertex_max_error=np.ones(len(v), dtype=np.float32))
+    bound = np.ones(len(v), dtype=np.float32)
+    rv, rf, rb = hm.simplify(v, duplicate_face, 1.0, vertex_max_error=bound)
+    assert len(rb) == len(rv) and len(rf) < len(f)
+    with pytest.raises(ValueError, match="not manifold as indexed"):
+        hm.simplify(v, duplicate_face, 1.0, vertex_max_error=bound, on_non_manifold="raise")
+    with pytest.raises(ValueError, match="on_non_manifold"):
+        hm.simplify(v, f, 0.5, on_non_manifold="fix")
+
+
+def _bow_tie_grids(n=12):
+    """Two noisy grids that touch in exactly one vertex (two faces on each side): non-manifold there."""
+    v, f = _grid_mesh(n)
+    shared, twin = n - 1, n * (n - 1)  # the (1, 0) corner of the first is the (0, 1) corner of the second
+    v2 = np.delete(v + np.array([1.0, -1.0, 0.0], dtype=np.float32), twin, axis=0)
+    f2 = np.where(f == twin, shared, np.where(f < twin, f + len(v), f + len(v) - 1)).astype(np.uint32)
+    return np.concatenate([v, v2]), np.concatenate([f, f2]), shared
+
+
+def _open_edge_vertices(f):
+    edges = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]).astype(np.int64), axis=1)
+    unique, counts = np.unique(edges, axis=0, return_counts=True)
+    return np.unique(unique[counts == 1])
+
+
+def _positions(v):
+    return {row.tobytes() for row in np.ascontiguousarray(v)}
+
+
+def test_simplify_locked_vertices_stay_where_they_are():
+    v, f = _grid_mesh(24)
+    locked = np.zeros(len(v), dtype=bool)
+    locked[np.random.default_rng(3).choice(len(v), 60, replace=False)] = True
+    rv, rf, info = hm.simplify(v, f, 0.2, locked=locked, return_info=True)
+    assert len(rf) < len(f)
+    kept = info["vertex_map"]
+    assert set(np.flatnonzero(locked)) <= set(kept[kept >= 0])
+    survivors = kept >= 0
+    assert np.array_equal(rv[survivors], v[kept[survivors]])  # bit for bit
+
+
+def test_simplify_lock_boundary_keeps_every_open_edge_vertex():
+    v, f = _grid_mesh(24)
+    rv, rf = hm.simplify(v, f, 0.2, lock_boundary=True)
+    assert len(rf) < len(f)
+    assert _positions(v[_open_edge_vertices(f)]) <= _positions(rv)
+
+
+def test_simplify_lock_boundary_mask_locks_only_the_selected_open_edges():
+    v, f = _grid_mesh(24)
+    boundary = _open_edge_vertices(f)
+    mask = np.zeros(len(v), dtype=bool)
+    mask[v[:, 0] == 0.0] = True  # one side of the square, plus nothing in the interior
+    selected = boundary[mask[boundary]]
+    rv, rf = hm.simplify(v, f, 0.05, lock_boundary_mask=mask)
+    assert _positions(v[selected]) <= _positions(rv)
+    assert not _positions(v[boundary]) <= _positions(rv)  # the other sides were free to move
+
+
+def test_simplify_locks_follow_a_split_vertex_onto_its_copy():
+    v, f, shared = _bow_tie_grids()
+    locked = np.zeros(len(v), dtype=bool)
+    locked[shared] = True
+    rv, rf, info = hm.simplify(v, f, 0.3, locked=locked, return_info=True)
+    at_pinch = np.all(rv == v[shared], axis=1)
+    assert at_pinch.sum() == 2  # the vertex and its copy, both kept in place
+    assert set(info["vertex_map"][at_pinch]) == {shared}
+
+
+def test_simplify_return_info_maps_survivors_to_the_input():
+    v, f = _grid_mesh(16)
+    bound = np.full(len(v), 1e-4, dtype=np.float32)
+    rv, rf, info = hm.simplify(v, f, 0.5, vertex_max_error=bound, return_info=True)
+    assert set(info) == {"vertex_map", "face_map", "vertex_max_error", "vertex_error", "max_error"}
+    assert info["vertex_map"].dtype == np.int64 and info["vertex_map"].shape == (len(rv),)
+    assert info["face_map"].shape == (len(rf),) and info["vertex_max_error"].shape == (len(rv),)
+    assert info["face_map"].min() >= 0 and info["face_map"].max() < len(f)
+    assert len(np.unique(info["face_map"])) == len(rf)  # a face is never created, only dropped
+    kept = info["vertex_map"] >= 0
+    assert np.array_equal(rv[kept], v[info["vertex_map"][kept]])
+    assert set(hm.simplify(v, f, 0.5, return_info=True)[2]) == {"vertex_map", "face_map"}
+
+
+def test_simplify_rejects_bad_locks():
+    v, f = _grid_mesh(8)
+    for name in ("locked", "lock_boundary_mask"):
+        with pytest.raises(ValueError, match=name):
+            hm.simplify(v, f, 0.5, **{name: np.zeros(len(v) + 1, dtype=bool)})
+        with pytest.raises(ValueError, match=name):  # numbers are not a mask
+            hm.simplify(v, f, 0.5, **{name: np.zeros(len(v), dtype=np.uint8)})
+    with pytest.raises(ValueError, match="exact-mode only"):
+        hm.simplify(v, f, 0.5, 7.0, lock_boundary=True)
+
+
+def test_repair_moves_nothing_and_keeps_the_order():
+    v, f, shared = _bow_tie_grids()
+    v = np.concatenate([v[:5], np.full((1, 3), 9.0, np.float32), v[5:]])  # an unreferenced vertex at 5
+    f = np.where(f >= 5, f + 1, f).astype(np.uint32)
+    rv, rf, maps = hm.repair(v, f, return_maps=True)
+    vmap, fmap = maps["vertex_map"], maps["face_map"]
+    assert np.array_equal(rv, v[vmap])  # every output vertex sits on its source, copies included
+    assert np.array_equal(fmap, np.arange(len(f)))  # nothing dropped, nothing reordered
+    assert np.array_equal(vmap[rf], f)  # each face still names the same input vertices
+    survivors = vmap[: len(rv) - 1]
+    assert np.all(np.diff(survivors) > 0) and 5 not in survivors  # order kept, the stray dropped
+    assert vmap[-1] == shared + 1  # the copy is appended at the end
+    assert hm.simplify(rv, rf, 0.5, on_non_manifold="raise")[1].shape[0] < len(rf)
+
+
+def test_repair_steps_have_switches():
+    v, f, shared = _bow_tie_grids()
+    rv, rf = hm.repair(v, f, split_non_manifold=False, drop_unreferenced=False)
+    assert np.array_equal(rv, v) and np.array_equal(rf, f)
+    doubled = np.concatenate([f, f[:3], np.array([[0, 0, 1]], dtype=np.uint32)])
+    assert len(hm.repair(v, doubled)[1]) == len(f)
+    assert len(hm.repair(v, doubled, drop_duplicate_faces=False)[1]) == len(f) + 3
+    assert len(hm.repair(v, doubled, drop_degenerate=False, drop_duplicate_faces=False)[1]) == len(doubled)
+    twice = np.concatenate([v, v])
+    assert len(hm.repair(twice, f, drop_unreferenced=False)[0]) == len(v) + 1  # welded, then the pinch split
+    assert len(hm.repair(twice, f, weld=False, drop_unreferenced=False)[0]) == 2 * len(v) + 1
+    near = v + np.float32(1e-6)
+    both = np.concatenate([v, near])
+    f_far = f.copy()
+    f_far[1::2] += len(v)  # every other face names the shifted copies
+    assert len(hm.repair(both, f_far, weld_epsilon=1e-4)[0]) < len(hm.repair(both, f_far)[0])
+
+
+def test_repair_displace_moves_only_the_split_vertices():
+    v, f, shared = _bow_tie_grids()
+    rv, rf, maps = hm.repair(v, f, displace=0.01, return_maps=True)
+    moved = np.any(rv != v[maps["vertex_map"]], axis=1)
+    assert set(maps["vertex_map"][moved]) == {shared} and moved.sum() == 2
+    assert np.linalg.norm(rv[moved] - v[shared], axis=1).max() < 0.01
+    with pytest.raises(ValueError, match="displace"):
+        hm.repair(v, f, displace=np.nan)
+    with pytest.raises(ValueError, match="weld_epsilon"):
+        hm.repair(v, f, weld_epsilon=-1.0)
+
+
+def test_repair_does_not_alias_or_modify_its_input():
+    v, f, shared = _bow_tie_grids()
+    v0, f0 = v.copy(), f.copy()
+    for vin, fin in ((v, f), (*_cube_mesh(),)):  # one that changes, one returned as it came
+        rv, rf = hm.repair(vin, fin)
+        assert not np.shares_memory(rv, vin) and not np.shares_memory(rf, fin)
+        assert rv.flags["WRITEABLE"] and rf.flags["WRITEABLE"]
+        rv[:] = 0
+        rf[:] = 0
+    assert np.array_equal(v, v0) and np.array_equal(f, f0)
+    readonly_v, readonly_f = v.copy(), f.copy()
+    readonly_v.setflags(write=False)
+    readonly_f.setflags(write=False)
+    assert len(hm.repair(readonly_v, readonly_f)[0]) == len(v) + 1
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda v, f, **kw: hm.close_holes(v, f, **kw),
+        lambda v, f, **kw: hm.remove_small_components(v, f, 4, **kw),
+        lambda v, f, **kw: hm.remove_spurious_components(v, f, 0.01, **kw),
+        lambda v, f, **kw: hm.remove_long_edge_faces(v, f, 100.0, **kw),
+        lambda v, f, **kw: hm.remove_long_edge_faces_local(v, f, 100.0, **kw),
+        lambda v, f, **kw: hm.remove_long_edge_faces_capped(v, f, 100.0, **kw),
+    ],
+)
+def test_topology_ops_return_maps_and_take_a_non_manifold_policy(call):
+    v, f, shared = _bow_tie_grids()
+    rv, rf, count, maps = call(v, f, return_maps=True)
+    vmap, fmap = maps["vertex_map"], maps["face_map"]
+    assert vmap.shape == (len(rv),) and fmap.shape == (len(rf),)
+    known = vmap >= 0
+    assert np.array_equal(rv[known], v[vmap[known]])  # nothing moved, the split copy included
+    assert (vmap == shared).sum() == 2
+    old = fmap >= 0
+    assert np.array_equal(vmap[rf[old]], f[fmap[old]])  # a kept face names the same input vertices
+    assert len(call(v, f)) == 3
+    with pytest.raises(ValueError, match="not manifold as indexed"):
+        call(v, f, on_non_manifold="raise")
+    cv, cf = _cube_mesh()
+    assert len(call(cv, cf, on_non_manifold="raise")) == 3
+
+
+def test_remove_spikes_uses_the_input_as_indexed():
+    v, f, shared = _bow_tie_grids()
+    rv, rf, removed, maps = hm.remove_spikes(v, f, return_maps=True)
+    assert removed == 4 and len(rv) == len(v) - 4  # the one-face corners; the pinch is not split
+    assert np.array_equal(rv, v[maps["vertex_map"]])
+    assert np.array_equal(maps["vertex_map"][rf], f[maps["face_map"]])
+    with pytest.raises(TypeError):
+        hm.remove_spikes(v, f, on_non_manifold="raise")
+
+
+def test_close_holes_return_maps_marks_the_fill():
+    v, f = _cube_mesh()
+    rv, rf, closed, maps = hm.close_holes(v, f[2:], return_maps=True)  # the bottom is open
+    assert closed == 1 and len(rf) == 12
+    assert np.array_equal(maps["vertex_map"], np.arange(8))
+    assert np.array_equal(maps["face_map"][:10], np.arange(10)) and np.all(maps["face_map"][10:] == -1)
+
+
+def test_subdivide_and_fill_return_maps():
+    v, f = _grid_mesh(6)
+    selected = np.zeros(len(f), dtype=bool)
+    selected[7] = True
+    rv, rf, added, maps = hm.subdivide_faces(v, f, selected, return_maps=True)
+    assert added == 3 and (maps["vertex_map"] == -1).sum() == 3
+    assert np.array_equal(maps["vertex_map"][: len(v)], np.arange(len(v)))
+    assert (maps["face_map"] == 7).sum() == 4 and maps["face_map"].min() >= 0
+    interior = 6 * 2 + 2
+    rv, rf, filled, maps = hm.remove_vertices_and_fill(v, f, np.array([interior]), return_maps=True)
+    assert filled == 1 and interior not in maps["vertex_map"]
+    known = maps["vertex_map"] >= 0
+    assert np.array_equal(rv[known], v[maps["vertex_map"][known]])
+    assert (maps["face_map"] == -1).sum() == 4  # a hexagonal hole takes four faces
 
 
 def test_simplify_without_vertex_max_error_returns_a_pair():
@@ -214,6 +427,171 @@ def test_remove_small_components_drops_a_floater():
     rv, rf, removed = hm.remove_small_components(v2, f2, 4)
     assert removed == 1
     assert len(rf) == 12
+
+
+def _three_holes():
+    """A 12 x 6 grid of unit cells with three holes: A, one cell (4 edges, perimeter 4,
+    diagonal 1.41); B, two by two cells (8, 8, 2.83); C, one by three cells (8, 8, 3.16).
+    B's centre vertex is left unreferenced, so masks must follow the repair's renumbering."""
+    removed = {(1, 1), (3, 1), (4, 1), (3, 2), (4, 2), (8, 1), (8, 2), (8, 3)}
+    xs, ys = np.meshgrid(np.arange(13), np.arange(7))
+    v = np.stack([xs, ys, np.zeros_like(xs)], axis=-1).reshape(-1, 3).astype(np.float32)
+    f = []
+    for y in range(6):
+        for x in range(12):
+            if (x, y) not in removed:
+                a = y * 13 + x
+                f += [(a, a + 1, a + 14), (a, a + 14, a + 13)]
+    return v, np.asarray(f, dtype=np.uint32)
+
+
+def _closed_holes(rv, info):
+    bounds = info["rim_offsets"]
+    centres = [rv[info["rim_vertices"][a:b], 0].mean() for a, b in zip(bounds[:-1], bounds[1:])]
+    return "".join(sorted("A" if x < 2.5 else "B" if x < 6 else "C" for x in centres))
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({}, "ABC"),
+        ({"max_hole_edges": 4}, "A"),
+        ({"max_hole_edges": None}, "ABC"),
+        ({"max_hole_edges": 0}, ""),
+        ({"max_hole_edges": None, "max_perimeter": 7.9}, "A"),
+        ({"max_hole_edges": None, "max_diameter": 3.0}, "AB"),
+        ({"max_hole_edges": 4, "max_perimeter": 100.0, "max_diameter": 100.0}, "A"),
+    ],
+)
+def test_close_holes_limits(kwargs, expected):
+    v, f = _three_holes()
+    rv, rf, info = hm.close_holes(v, f, return_info=True, **kwargs)
+    assert _closed_holes(rv, info) == expected
+
+
+def test_close_holes_exclude_and_only():
+    v, f = _three_holes()
+    one_of_b = np.zeros(len(v), dtype=bool)
+    one_of_b[3 * 13 + 5] = True
+    rv, rf, info = hm.close_holes(v, f, exclude=one_of_b, return_info=True)
+    assert _closed_holes(rv, info) == "AC"
+    rim_of_c = (v[:, 0] >= 8) & (v[:, 0] <= 9) & (v[:, 1] >= 1) & (v[:, 1] <= 4)
+    rv, rf, info = hm.close_holes(v, f, only=rim_of_c, return_info=True)
+    assert _closed_holes(rv, info) == "C"
+    assert hm.close_holes(v, f, only=rim_of_c, exclude=rim_of_c)[2] == 0
+
+
+def test_close_holes_fill_modes_and_info():
+    v, f = _three_holes()
+    faces = {}
+    for fill in ("triangulate", "refine", "refine_fair"):
+        rv, rf, info = hm.close_holes(v, f, fill=fill, return_info=True)
+        faces[fill] = len(rf)
+        for name in ("vertex_map", "face_map", "fill_faces", "fill_offsets", "rim_vertices", "rim_offsets"):
+            assert info[name].dtype == np.int64
+        offsets, added = info["fill_offsets"], info["fill_faces"]
+        assert len(offsets) == len(info["rim_offsets"]) == 4 and offsets[0] == 0 and offsets[-1] == len(added)
+        assert np.array_equal(np.sort(added), np.flatnonzero(info["face_map"] == -1))
+        for i in range(3):
+            rim = info["rim_vertices"][info["rim_offsets"][i]:info["rim_offsets"][i + 1]]
+            edges = {(t[k], t[(k + 1) % 3]) for t in rf[added[offsets[i]:offsets[i + 1]]] for k in range(3)}
+            assert all((a, b) in edges for a, b in zip(rim, np.roll(rim, -1)))
+    assert faces["triangulate"] == len(f) + 2 + 6 + 6
+    assert faces["triangulate"] <= faces["refine"] == faces["refine_fair"]
+    default = hm.close_holes(v, f)
+    fair = hm.close_holes(v, f, fill="refine_fair")
+    assert len(default) == 3 and np.array_equal(default[0], fair[0]) and np.array_equal(default[1], fair[1])
+
+
+def test_close_holes_info_of_a_mesh_without_holes_is_empty():
+    v, f = _cube_mesh()
+    rv, rf, info = hm.close_holes(v, f, return_info=True)
+    assert info["fill_faces"].size == 0 and info["rim_vertices"].size == 0
+    assert info["fill_offsets"].tolist() == [0] and info["rim_offsets"].tolist() == [0]
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"fill": "smooth"}, "fill must be"),
+        ({"max_perimeter": 0.0}, "max_perimeter"),
+        ({"max_perimeter": float("nan")}, "max_perimeter"),
+        ({"max_diameter": -1.0}, "max_diameter"),
+        ({"max_diameter": float("inf")}, "max_diameter"),
+        ({"exclude": np.zeros(3, dtype=bool)}, "exclude must be a boolean"),
+        ({"only": np.zeros(91, dtype=np.int32)}, "only must be a boolean"),
+        ({"return_info": True, "return_maps": True}, "not both"),
+    ],
+)
+def test_close_holes_rejects_bad_arguments(kwargs, message):
+    v, f = _three_holes()
+    with pytest.raises(ValueError, match=message):
+        hm.close_holes(v, f, **kwargs)
+
+
+def _four_components():
+    """An unreferenced vertex, then a 32-face sheet of area 16, one triangle of area 50,
+    an 18-face patch of area 0.0009 and one triangle of area 0.00005."""
+    v, f = [[-5.0, -5.0, 0.0]], []
+
+    def grid(n, spacing, x0):
+        base = len(v)
+        v.extend([x0 + spacing * x, spacing * y, 0.0] for y in range(n + 1) for x in range(n + 1))
+        for y in range(n):
+            for x in range(n):
+                a = base + y * (n + 1) + x
+                f.extend([(a, a + 1, a + n + 2), (a, a + n + 2, a + n + 1)])
+
+    def triangle(size, x0):
+        base = len(v)
+        v.extend([[x0, 0, 0], [x0 + size, 0, 0], [x0, size, 0]])
+        f.append((base, base + 1, base + 2))
+
+    grid(4, 1.0, 0.0)
+    triangle(10.0, 20.0)
+    grid(3, 0.01, 40.0)
+    triangle(0.01, 60.0)
+    return np.asarray(v, dtype=np.float32), np.asarray(f, dtype=np.uint32)
+
+
+@pytest.mark.parametrize(
+    "kwargs, removed, left",
+    [
+        ({}, 0, 52),
+        ({"min_faces": 2}, 2, 50),
+        ({"min_area": 1.0}, 2, 33),
+        ({"min_faces": 2, "min_area": 1.0}, 1, 51),
+    ],
+)
+def test_remove_small_components_limits(kwargs, removed, left):
+    v, f = _four_components()
+    rv, rf, count = hm.remove_small_components(v, f, **kwargs)
+    assert (count, len(rf)) == (removed, left)
+
+
+def test_remove_small_components_keep():
+    v, f = _four_components()
+    keep = np.zeros(len(v), dtype=bool)
+    keep[45] = True  # a vertex of the speck, as numbered before the repair
+    rv, rf, removed, maps = hm.remove_small_components(v, f, 100, keep=keep, return_maps=True)
+    assert removed == 3 and len(rf) == 1
+    assert 45 in maps["vertex_map"] and maps["face_map"].tolist() == [51]
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"min_area": -1.0}, "min_area"),
+        ({"min_area": 0.0}, "min_area"),
+        ({"min_area": float("nan")}, "min_area"),
+        ({"keep": np.zeros(3, dtype=bool)}, "keep must be a boolean"),
+        ({"keep": np.zeros(48)}, "keep must be a boolean"),
+    ],
+)
+def test_remove_small_components_rejects_bad_arguments(kwargs, message):
+    v, f = _four_components()
+    with pytest.raises(ValueError, match=message):
+        hm.remove_small_components(v, f, 2, **kwargs)
 
 
 def test_remove_spurious_components_drops_debris_relative_to_the_sampling():

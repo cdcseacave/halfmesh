@@ -27,9 +27,23 @@ The `Mesh` class is split across several TUs by concern:
   RemoveLongEdgeFacesCapped (probes on a TriangleBVH), RemoveSpuriousComponents,
   RemoveSpikes. Repair entry points that work on both representations dispatch
   to an `*Arrays` / `*HalfEdge` arm.
-- `MeshSimplify.cpp` — `Mesh::Simplify`: QEM edge-collapse decimation (priority/exact mode
-  and the fast threshold-sweep mode; setup is parallelized); the file has explanatory comments
-  on the QEM math, the boundary discontinuity quadric, and the swap-with-last compaction.
+- `Repair.cpp` — `RepairArrays` / `Mesh::Repair`: order-stable weld, degenerate and
+  duplicate face drop, non-manifold vertex split and unreferenced vertex drop.
+- `FanSplit.h` — internal `FanSplitter`: groups the face corners at a vertex into fans
+  (used by `Repair.cpp`).
+- `RepairShared.h` — internal `ComputeWeldRepresentatives`, shared by `Repair.cpp` and
+  `MeshRepair.cpp`.
+- `MeshSimplify.cpp` — `Mesh::Simplify`: the unbounded QEM edge-collapse decimation on the
+  half-edge structure (priority/exact mode and the fast threshold-sweep mode; setup is
+  parallelized), and the dispatch of bounded / locked runs to `SimplifyArrays`; the file has
+  explanatory comments on the QEM math.
+- `Decimator.h` / `.cpp` — internal bounded QEM kernel on one manifold part
+  (`detail::Decimate`): quadric and distance bounds, locks, open-boundary rule, shape
+  guards. Single-threaded.
+- `MeshSimplifyDriver.cpp` — `SimplifyArrays`: repair, locks and tolerances, one kernel on
+  the whole mesh or spatial parts in parallel plus a second round across their borders.
+- `MeshPiece.cpp` — `Mesh::DecimatePiece`: repair, hole closing, component removal and
+  bounded `Simplify` as one call, carrying the per-vertex arguments through the stages.
 - `MeshRemesh.cpp` — `RemeshIsotropic` (flip/collapse/relocate/refine + fairing); parallel
   tangential smoothing, surface queries run on the BVH. Shared helpers in `MeshRemeshShared.{h,cpp}`.
 - `MeshHoles.cpp` — `CloseHoles` via Liepa min-weight triangulation (O(n^3) DP) + refine +

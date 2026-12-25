@@ -1539,6 +1539,8 @@ void Mesh::RemeshIsotropic(RemeshParams params)
 	// cannot survive; the interpolating attribute sites below then see an empty
 	// array and have nothing to carry
 	InvalidateVertexNormals();
+	// the remesh rebuilds the surface: no element has a single source any more
+	ClearOrigins();
 	ListHalfEdges();
 	RemeshData data(*this, params);
 	InvalidateFaces();
@@ -1651,6 +1653,7 @@ Mesh::VIndex Mesh::SubdivideFaces(const std::vector<bool>& selected)
 		vertices.emplace_back((vertices[a] + vertices[b]) * Type(0.5));
 		if (!vertexColors.empty())
 			vertexColors.emplace_back(((vertexColors[a].cast<int>() + vertexColors[b].cast<int>()) / 2).cast<uint8_t>());
+		VertexAttributesAppendNew();
 		return idx;
 	};
 	for (FIndex f = 0; f < numFacesOld; ++f) {
@@ -1669,6 +1672,9 @@ Mesh::VIndex Mesh::SubdivideFaces(const std::vector<bool>& selected)
 		faces.emplace_back(newface);
 		for (int i = 0; i < 3; ++i)
 			faces.emplace_back(face[i], newface[(i + 2) % 3], newface[(i + 1) % 3]);
+		// every piece of a face carries that face's origin
+		if (!faceOrigins.empty())
+			faceOrigins.resize(faces.size(), faceOrigins[f]);
 		split.split = true;
 		// tell the three edge-adjacent faces about their split edge
 		ASSERT(counts.empty());
@@ -1736,6 +1742,8 @@ Mesh::VIndex Mesh::SubdivideFaces(const std::vector<bool>& selected)
 				faces.emplace_back(face[i], m[(i + 2) % 3], m[(i + 1) % 3]);
 			break;
 		}
+		if (!faceOrigins.empty())
+			faceOrigins.resize(faces.size(), faceOrigins[s.first]);
 	}
 
 	// drop the faces that were split: swap-pop is safe while every face swapped
@@ -1745,6 +1753,10 @@ Mesh::VIndex Mesh::SubdivideFaces(const std::vector<bool>& selected)
 	for (const auto& s : splits) {
 		faces[s.first] = faces.back();
 		faces.pop_back();
+		if (!faceOrigins.empty()) {
+			faceOrigins[s.first] = faceOrigins.back();
+			faceOrigins.pop_back();
+		}
 	}
 	vertexFaces.clear();
 	ASSERT(ValidateInvariants());

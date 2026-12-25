@@ -24,6 +24,9 @@
 //   5. A loop that outlines its own component (an isolated or pinched triangle,
 //      a small flat fragment, the rim of a small grid) is left open; a small
 //      hole in a closed surface is still filled.
+//   6. CloseHolesParams: each physical and edge limit, the exclude / only masks
+//      (following the implicit repair), the fill modes, the returned faces and
+//      rims, and agreement with the edge-limit overload.
 
 #include <halfmesh/Mesh.h>
 #include <halfmesh/HalfMesh.h>
@@ -1641,7 +1644,7 @@ TEST(MeshHolesTest, HolePatchFlipsNeverAddAnEdgeTwice)
 // joins through its interior: that edge would sit on three faces and the patch
 // would be rejected. Six holes of the challenge fixture (64 to 96 edges) stay
 // open without that guard; every loop left open within the size cap outlines an
-// isolated fragment of at most three faces.
+// isolated fragment of at most three faces, or is a slit of zero area.
 TEST(MeshHolesTest, RealMeshHolesUpToCapAllClose)
 {
 	Mesh m;
@@ -1657,6 +1660,7 @@ TEST(MeshHolesTest, RealMeshHolesUpToCapAllClose)
 	std::map<Mesh::FIndex, unsigned> componentFaces;
 	for (const Mesh::FIndex c : component)
 		++componentFaces[c];
+	unsigned numSlits = 0;
 	for (const auto& hole : holes) {
 		if (hole.size() > maxEdges)
 			continue;
@@ -1664,8 +1668,19 @@ TEST(MeshHolesTest, RealMeshHolesUpToCapAllClose)
 		for (const Mesh::FIndex f : m.halfMesh.VAdjacentFaces(hole[0]))
 			face = f;
 		ASSERT_NE(face, math::NO_ID);
-		EXPECT_LE(componentFaces[component[face]], 3u) << "a " << hole.size() << "-edge hole stayed open";
+		// The implicit repair leaves the copies of a split vertex where the vertex
+		// was, so a loop can pass twice through one point with only two edges in
+		// between: a slit of zero area, which no face can fill. Three 4-edge loops
+		// of the fixture are such slits.
+		bool slit = false;
+		for (size_t i = 0; i < hole.size() && !slit; ++i)
+			slit = m.vertices[hole[i]] == m.vertices[hole[(i + 2) % hole.size()]];
+		if (componentFaces[component[face]] <= 3u)
+			continue;
+		EXPECT_TRUE(slit) << "a " << hole.size() << "-edge hole stayed open";
+		++numSlits;
 	}
+	EXPECT_EQ(numSlits, 3u);
 }
 
 // A flat W x H grid of unit cells (two +z triangles each) without the listed cells.
@@ -1888,6 +1903,198 @@ TEST(MeshHolesTest, PinchWithMirroredEdgeStaysOpen)
 	EXPECT_EQ(m.CloseHoles(30), 0u); // the rim outlines the component
 	EXPECT_TRUE(m.ValidateHalfMesh());
 	EXPECT_EQ(CountBoundaryLoops(m), 2u);
+}
+
+// ---------------------------------------------------------------------------
+// CloseHolesParams / CloseHolesResult
+// ---------------------------------------------------------------------------
+using Params = Mesh::CloseHolesParams;
+
+// A 12 x 6 grid with three holes, told apart by every limit: A, one cell (4
+// edges, perimeter 4, diagonal 1.41); B, two by two cells (8, 8, 2.83); C, a
+// slot of one by three cells (8, 8, 3.16). B leaves its centre vertex
+// unreferenced, so the half-edge build repairs the mesh and renumbers the
+// vertices behind it; masks still speak of the vertices as built here.
+static Mesh MakeThreeHoles()
+{
+	return MakeGridWithoutCells(12, 6, {{1, 1}, {3, 1}, {4, 1}, {3, 2}, {4, 2}, {8, 1}, {8, 2}, {8, 3}});
+}
+
+// which of the holes A, B, C a fill closed, by the x of its rim
+static std::string ClosedHoles(const Mesh& m, const Mesh::CloseHolesResult& result)
+{
+	std::string closed;
+	for (const std::vector<Mesh::VIndex>& rim : result.rims) {
+		float x = 0;
+		for (const Mesh::VIndex v : rim)
+			x += m.vertices[v].x();
+		x /= static_cast<float>(rim.size());
+		closed += x < 2.5f ? 'A' : x < 6.f ? 'B'
+		                                   : 'C';
+	}
+	std::sort(closed.begin(), closed.end());
+	return closed;
+}
+
+static std::string CloseThreeHoles(const Params& params)
+{
+	Mesh m = MakeThreeHoles();
+	Mesh::CloseHolesResult result;
+	const unsigned closed = m.CloseHoles(params, &result);
+	EXPECT_EQ(closed, result.faces.size());
+	EXPECT_EQ(closed, result.rims.size());
+	EXPECT_TRUE(m.ValidateHalfMesh());
+	return ClosedHoles(m, result);
+}
+
+TEST(MeshHolesTest, EachLimitAlone)
+{
+	EXPECT_EQ(CloseThreeHoles({}), "ABC"); // none set; the grid's rim is its outline
+	EXPECT_EQ(CloseThreeHoles({.maxHoleEdges = 4}), "A");
+	EXPECT_EQ(CloseThreeHoles({.maxHoleEdges = 8}), "ABC");
+	EXPECT_EQ(CloseThreeHoles({.maxPerimeter = 7.9f}), "A");
+	EXPECT_EQ(CloseThreeHoles({.maxPerimeter = 8.f}), "ABC"); // a limit met is not exceeded
+	EXPECT_EQ(CloseThreeHoles({.maxDiameter = 3.f}), "AB");
+	EXPECT_EQ(CloseThreeHoles({.maxDiameter = 1.f}), "");
+}
+
+TEST(MeshHolesTest, AnyExceededLimitKeepsAHoleOpen)
+{
+	EXPECT_EQ(CloseThreeHoles({.maxHoleEdges = 4, .maxPerimeter = 100.f, .maxDiameter = 100.f}), "A");
+	EXPECT_EQ(CloseThreeHoles({.maxHoleEdges = 100, .maxPerimeter = 5.f, .maxDiameter = 100.f}), "A");
+	EXPECT_EQ(CloseThreeHoles({.maxHoleEdges = 100, .maxPerimeter = 100.f, .maxDiameter = 3.f}), "AB");
+}
+
+TEST(MeshHolesTest, ExcludeAndOnlySelectLoops)
+{
+	const Mesh input = MakeThreeHoles();
+	// vertex (x, y) of the grid is y * 13 + x
+	const auto at = [](int x, int y) { return static_cast<std::size_t>(y * 13 + x); };
+	std::vector<uint8_t> mask(input.vertices.size(), 0);
+	mask[at(5, 3)] = 1; // one rim vertex of B, numbered after its dropped centre
+	EXPECT_EQ(CloseThreeHoles({.exclude = mask}), "AC");
+
+	mask.assign(mask.size(), 0);
+	for (const std::size_t v : {at(8, 1), at(9, 1), at(8, 2), at(9, 2), at(8, 3), at(9, 3), at(8, 4), at(9, 4)})
+		mask[v] = 1; // the whole rim of C
+	EXPECT_EQ(CloseThreeHoles({.only = mask}), "C");
+	EXPECT_EQ(CloseThreeHoles({.exclude = mask, .only = mask}), "");
+	mask[at(9, 4)] = 0;
+	EXPECT_EQ(CloseThreeHoles({.only = mask}), "");
+}
+
+TEST(MeshHolesTest, MasksFollowASplitVertex)
+{
+	// two cells touching at a corner: the build splits it, and the two holes
+	// become one loop through both copies
+	const Mesh grid = MakeGridWithoutCells(6, 6, {{1, 1}, {2, 2}});
+	std::vector<uint8_t> mask(grid.vertices.size(), 0);
+	mask[2 * 7 + 2] = 1;
+	Mesh excluded = grid;
+	EXPECT_EQ(excluded.CloseHoles(Params{.exclude = mask}), 0u);
+	EXPECT_TRUE(excluded.ValidateHalfMesh());
+
+	Mesh m = grid;
+	Mesh::CloseHolesResult result;
+	ASSERT_EQ(m.CloseHoles(Params{}, &result), 1u);
+	EXPECT_TRUE(m.ValidateHalfMesh());
+	// the copies are welded back, and the rim lists that point at both passes
+	ASSERT_EQ(result.rims.size(), 1u);
+	EXPECT_EQ(m.vertices.size(), grid.vertices.size());
+	unsigned passes = 0;
+	for (const Mesh::VIndex v : result.rims[0]) {
+		ASSERT_LT(v, m.vertices.size());
+		passes += m.vertices[v] == Mesh::Vertex(2, 2, 0);
+	}
+	EXPECT_EQ(passes, 2u);
+}
+
+TEST(MeshHolesTest, WrongSizedMaskIsRefused)
+{
+	Mesh m = MakeThreeHoles();
+	const std::size_t numFaces = m.faces.size();
+	const std::vector<uint8_t> mask(3, 0);
+	Mesh::CloseHolesResult result;
+	EXPECT_EQ(m.CloseHoles(Params{.exclude = mask}, &result), 0u);
+	EXPECT_EQ(m.CloseHoles(Params{.only = mask}, &result), 0u);
+	EXPECT_EQ(m.faces.size(), numFaces);
+	EXPECT_TRUE(result.faces.empty() && result.rims.empty());
+}
+
+TEST(MeshHolesTest, FillModes)
+{
+	// a curved sheet with a 4 x 4 block of cells missing
+	std::vector<std::pair<int, int>> block;
+	for (int y = 2; y < 6; ++y)
+		for (int x = 2; x < 6; ++x)
+			block.emplace_back(x, y);
+	Mesh sheet = MakeGridWithoutCells(8, 8, block);
+	sheet.RemoveUnreferencedVertices();
+	for (Mesh::Vertex& p : sheet.vertices)
+		p.z() = 0.1f * p.x() * p.x();
+
+	const auto fill = [&sheet](Params::Fill mode) {
+		Mesh m = sheet;
+		EXPECT_EQ(m.CloseHoles(Params{.fill = mode}), 1u);
+		EXPECT_TRUE(m.ValidateHalfMesh());
+		return m;
+	};
+	const Mesh triangulated = fill(Params::Fill::Triangulate);
+	const Mesh refined = fill(Params::Fill::Refine);
+	const Mesh faired = fill(Params::Fill::RefineAndFair);
+	EXPECT_EQ(triangulated.vertices.size(), sheet.vertices.size());
+	EXPECT_EQ(triangulated.faces.size(), sheet.faces.size() + 14); // a 16-gon
+	EXPECT_GT(refined.vertices.size(), sheet.vertices.size());
+	EXPECT_GT(refined.faces.size(), triangulated.faces.size());
+	EXPECT_EQ(faired.faces.size(), refined.faces.size());
+	EXPECT_NE(faired.vertices, refined.vertices);
+}
+
+TEST(MeshHolesTest, ResultListsTheAddedFacesAndRims)
+{
+	Mesh m = MakeThreeHoles();
+	m.TrackOrigins();
+	m.ListHalfEdges();
+	const Mesh before = m;
+	Mesh::CloseHolesResult result;
+	ASSERT_EQ(m.CloseHoles(Params{}, &result), 3u);
+	EXPECT_TRUE(m.ValidateHalfMesh());
+
+	std::vector<char> listed(m.faces.size(), 0);
+	for (std::size_t i = 0; i < result.faces.size(); ++i) {
+		std::set<std::pair<Mesh::VIndex, Mesh::VIndex>> directed;
+		for (const Mesh::FIndex f : result.faces[i]) {
+			ASSERT_GE(f, before.faces.size());
+			ASSERT_LT(f, m.faces.size());
+			EXPECT_EQ(listed[f]++, 0);
+			EXPECT_EQ(m.faceOrigins[f], math::NO_ID);
+			for (int k = 0; k < 3; ++k)
+				directed.emplace(m.faces[f][k], m.faces[f][(k + 1) % 3]);
+		}
+		const std::vector<Mesh::VIndex>& rim = result.rims[i];
+		for (std::size_t k = 0; k < rim.size(); ++k)
+			EXPECT_TRUE(directed.contains({rim[k], rim[(k + 1) % rim.size()]})) << "hole " << i << " edge " << k;
+		// every corner of the patch is on its rim or new
+		for (const Mesh::FIndex f : result.faces[i])
+			for (int k = 0; k < 3; ++k)
+				EXPECT_TRUE(m.faces[f][k] >= before.vertices.size() || std::find(rim.begin(), rim.end(), m.faces[f][k]) != rim.end());
+	}
+	EXPECT_EQ(static_cast<std::size_t>(std::count(listed.begin(), listed.end(), 1)), m.faces.size() - before.faces.size());
+}
+
+TEST(MeshHolesTest, EdgeLimitOverloadMatchesTheParams)
+{
+	Mesh positional = MakeThreeHoles(), params = positional;
+	std::vector<std::vector<Mesh::FIndex>> patches;
+	Mesh::CloseHolesResult result;
+	EXPECT_EQ(positional.CloseHoles(8, &patches), 3u);
+	EXPECT_EQ(params.CloseHoles(Params{.maxHoleEdges = 8}, &result), 3u);
+	EXPECT_EQ(positional.vertices, params.vertices);
+	EXPECT_EQ(positional.faces, params.faces);
+	EXPECT_EQ(patches, result.faces);
+	// 0 edges is a no-op for the positional call, and no limit in the params
+	Mesh none = MakeThreeHoles();
+	EXPECT_EQ(none.CloseHoles(0u), 0u);
 }
 
 } // namespace

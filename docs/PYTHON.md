@@ -59,10 +59,14 @@ This drives the same root `CMakeLists.txt` via `scikit-build-core`, with
 All array-taking functions accept `vertices: float32[N,3]` and
 `faces: uint32[M,3]` numpy arrays (other numeric dtypes and non-contiguous
 layouts are force-cast/copied on entry) and **return new arrays** — always
-float32/uint32, C-contiguous. This is not a style choice: halfmesh's
-half-edge construction may weld, re-index, or otherwise repair non-manifold
-input, so **the input and output index spaces are never guaranteed to match
-— do not assume vertex/face index `i` in means index `i` out.** Face indices
+float32/uint32, C-contiguous. Operations that build half-edge connectivity
+repair non-manifold input first. That repair moves no vertex and does not weld:
+it drops degenerate and duplicate faces and unreferenced vertices, keeps the
+order of what stays and appends the copies of split vertices at the end. The
+operations themselves may still remove and renumber elements, so **do not
+assume vertex/face index `i` in means index `i` out**: ask for `return_maps`
+(`return_info` in `simplify`, `decimate_piece` and `finish_seam`) to follow
+indices. Face indices
 that are out of range for the given vertex array raise `ValueError` before
 any C++ work happens. The GIL is released around all native computation (see
 [Threading and the GIL](#threading-and-the-gil)).
@@ -73,14 +77,35 @@ The halfmesh library version string (`"0.5.2"`), single-sourced from
 `project(halfmesh VERSION …)` in `CMakeLists.txt`. Also exposed as
 `halfmesh.__version__`.
 
-### `repair(vertices, faces) -> (v, f)`
+### `repair(vertices, faces, *, weld=True, weld_epsilon=0.0, drop_degenerate=True, drop_duplicate_faces=True, split_non_manifold=True, drop_unreferenced=True, displace=0.0, return_maps=False) -> (v, f) | (v, f, maps)`
 
-Weld exact-duplicate vertices, drop duplicate faces (keeping one copy) and
-degenerate faces, drop vertices left unreferenced by that, then fix
-non-manifold topology. This is the recommended pre-pass before any other
-operation — the same sequence the library's own auto-repair
-(`ListHalfEdgesSafe`) runs, since it dissolves the phantom topology that
-blocks edge collapses and makes later half-edge builds non-mutating.
+Make a triangle soup manifold without moving a vertex. The steps run in this
+order, each with its switch:
+
+- `weld` — merge coincident vertices: bit-equal ones, or those within
+  `weld_epsilon` when it is `> 0`.
+- `drop_degenerate` — drop faces that repeat a vertex index.
+- `drop_duplicate_faces` — drop faces over the same three vertices as an earlier
+  face, in any winding; the first copy stays.
+- `split_non_manifold` — give every fan of a non-manifold vertex its own copy
+  **at the same position**.
+- `drop_unreferenced` — drop vertices no face references.
+
+Surviving vertices and faces keep their relative order, the copies are appended
+after all surviving vertices, and the result is the same for any thread count.
+
+`displace > 0` moves every split vertex and its copies by that fraction of the
+way to the mean of their own neighbors (`0.01` is what `repair` did before
+0.6.0). The default `0` moves nothing. Coincident copies are separate vertices:
+welding the result by position makes it non-manifold again. A negative or
+non-finite `weld_epsilon` or `displace` raises `ValueError`.
+
+`float32` / `uint32` C-contiguous input is read in place, without a copy: do not
+write to it from another thread during the call.
+
+`return_maps=True` appends `maps`, a dict with `vertex_map` and `face_map`
+(int64): the input index of each output vertex (for a copy, its source) and
+face.
 
 ### `smooth(vertices, faces, iterations, method) -> (v, f)`
 
@@ -102,7 +127,7 @@ other value raises `ValueError`.
 smoothing/less noise at the cost of more (recoverable) surface flattening.
 `iterations <= 0` raises `ValueError`.
 
-### `simplify(vertices, faces, target, aggressiveness=0.0, vertex_max_error=None) -> (v, f) | (v, f, vertex_max_error)`
+### `simplify(vertices, faces, target=1.0, aggressiveness=0.0, vertex_max_error=None, *, locked=None, lock_boundary=False, lock_boundary_mask=None, bound="quadric", vertex_error=None, min_angle=5.0, max_normal_change=75.0, regularize=1e-3, threads=0, on_non_manifold="repair", return_info=False) -> (v, f) | (v, f, vertex_max_error) | (v, f, info)`
 
 QEM (quadric error metric) edge-collapse decimation. `target` is
 **dual-magnitude**:
@@ -111,6 +136,7 @@ QEM (quadric error metric) edge-collapse decimation. `target` is
   roughly half the input face count".
 - `target > 1` — an **absolute face count**: `500.0` means "decimate to
   roughly 500 faces".
+- `target == 1` (the default) — no face target.
 - `target <= 0`, NaN or infinity raises `ValueError`, as does a negative or
   non-finite `aggressiveness`.
 
@@ -124,18 +150,15 @@ result is fine.
 
 #### Per-vertex error bound
 
-`vertex_max_error` is an optional `[N]` float32 array — one **squared
-distance** per input vertex — that caps how far the decimation may deviate
-*locally*. An edge collapses only while the mean squared distance of its
-optimal point to the planes of its merged quadric stays within the smaller
-bound of its two endpoints; the merged vertex inherits that bound. A bound of
-**zero or less locks its vertex**; NaN locks it too. No edge touching a locked
-vertex is ever a candidate.
+`vertex_max_error` is an optional `[N]` float32 array, one **squared
+distance** per input vertex, that caps how far the decimation may deviate
+*locally*. An edge collapses only within the smaller bound of its two endpoints,
+and the merged vertex inherits that bound. A bound of **zero or less locks its
+vertex**; NaN locks it too.
 
 Passing it **returns a 3-tuple** `(v, f, vertex_max_error)`, whose third entry
 is one bound per *surviving* vertex, aligned with the returned `v` (the input
-array is never mutated). This is what lets you chain calls, or read back which
-vertices stayed locked.
+array is never mutated). This is what lets you chain calls.
 
 ```python
 # a 1 mm tolerance, tightened to 0.1 mm over a region of interest
@@ -150,29 +173,202 @@ a larger world-space error than near ones.
 
 Notes:
 
-- With `target=1.0` the bound alone stops the decimation — unlike the plain
+- With `target=1.0` the bound alone stops the decimation, unlike the plain
   `simplify(v, f, 1.0)`, which is the identity call. With a face target as
   well, decimation stops at whichever comes first.
 - Exact mode only: passing `aggressiveness > 0` alongside it raises
   `ValueError`.
 - A length other than `len(vertices)`, or a non-1-D array, raises
-  `ValueError`. Input that requires topology repair is rejected before
-  decimation because repair may remap or add vertices; call `repair()` first
-  and state the bound over *its* output.
+  `ValueError`.
 
-### `close_holes(vertices, faces, max_hole_edges=30) -> (v, f, closed)`
+#### What the bound is tested against
 
-Liepa minimum-weight-triangulation hole filling (fill → refine → fair) of every
-hole spanned by at most `max_hole_edges` boundary edges, so the big open
-boundary of a scanned surface stays open while its small gaps are patched.
-`closed` (an `int`) is the number of holes filled. Pass a large cap to fill
-every hole. A loop that outlines its own connected component (an isolated
-triangle, a small flat fragment) is not a hole and stays open; see
-`Mesh::CloseHoles` in `FEATURES.md`. A loop that passes twice through one point
-is filled lobe by lobe and the coincident vertices there are welded into one,
-so the input vertices are not always a prefix of `v`.
+`bound` is `"quadric"` (default) or `"distance"`; anything else raises
+`ValueError`, as does `"distance"` without `vertex_max_error`.
 
-### `remove_vertices_and_fill(vertices, faces, vertex_indices) -> (v, f, filled)`
+- `"quadric"`: an edge collapses while the mean squared distance of its new
+  point to the planes of its merged quadric stays within the bound. It is fast
+  and follows the surface closely, but it is not a distance guarantee: a thin
+  fold can vanish within it.
+- `"distance"`: input and output are measured against each other. Every input
+  vertex and the quarter points of every input edge are tested against the faces
+  that replace them, and every new edge, along its whole length, against the
+  input. The inside of an input face, and the rest of an input edge between its
+  quarter points, is not measured. Each vertex is held to the smallest bound
+  among its own and its neighbors'. It keeps more faces and takes several times
+  longer. A new edge is accepted only when it can be shown to stay within the
+  bound, so a bound far below the length of the input's edges keeps faces even
+  on flat ground.
+
+#### Spending one bound over several passes
+
+`vertex_error` is an optional `[N]` float32 array: the error an earlier pass
+already spent at each vertex, as that pass returned it in
+`info["vertex_error"]` (a squared distance). The pass then has only what is left
+of each bound (distances add, so the square roots are subtracted), and the
+passes together stay within it. It needs `vertex_max_error`; a wrong shape, or
+a value that is negative or not finite, raises `ValueError`.
+
+#### Guards
+
+A call with a bound or a lock guards its collapses:
+
+- `min_angle` (degrees, `[0, 60)`): reject a collapse whose smallest new angle
+  is below it and below the smallest angle of the faces it replaces.
+- `max_normal_change` (degrees, `[0, 180]`): reject a collapse that turns a
+  surviving face by more.
+- `regularize` (finite, `>= 0`): weight of a term that places a merged vertex
+  near its edge where the planes leave it free, as on flat ground. The bound is
+  tested without it.
+
+`0` disables each; a value out of range raises `ValueError`.
+
+A vertex on an open edge never moves. It leaves only along the boundary, while
+the input vertices its new open edge replaces stay within their bound of it. A
+closed tetrahedron is left as it is.
+
+#### Locked vertices
+
+- `locked`: a `[N]` boolean mask of vertices that must stay. A locked vertex
+  that a face uses is in the output at its exact position (one that no face
+  uses is dropped like any unreferenced vertex), and an edge between two locked
+  vertices is never removed. An unlocked neighbor may collapse onto it, unless that would
+  join two locked vertices by a new edge.
+- `lock_boundary=True`: lock every vertex on an open edge.
+- `lock_boundary_mask`: a `[N]` boolean mask that locks only the open-edge
+  vertices it selects: a cut shared with another piece, not the scene's own
+  boundaries.
+
+Locks alone leave the target as the stopping rule, so with `target=1.0` they
+change nothing. Like the bound, they are exact mode only: `aggressiveness > 0`
+with any of them raises `ValueError`, as does a mask that is not a boolean array
+of shape `[N]`.
+
+#### Non-manifold input and index maps
+
+Non-manifold input is repaired first (no vertex moves), and a copy of a split
+vertex takes its source's bound, spent error, lock and mask, so the per-vertex
+arguments are always stated over the input. `on_non_manifold="raise"` refuses
+such input with `ValueError` instead; any value other than `"repair"` or
+`"raise"` raises too.
+
+`return_info=True` returns `(v, f, info)`: `info` holds `vertex_map` and
+`face_map`, the input index of each output vertex and face as int64 (`-1` for a
+vertex the decimation placed at a new position). When a bound was passed it also
+holds `vertex_max_error`, `vertex_error` (the error spent at each output vertex,
+a squared distance) and `max_error` (under `bound="distance"`, the largest ratio
+of a measured distance to its tolerance, never above 1; `0` otherwise).
+
+#### Large meshes, threads and memory
+
+With a bound and no face target, a large mesh is cut into spatial parts that are
+decimated in parallel and then finished across their borders. `threads` (0 = all)
+changes the time, never the result. A call with a bound or a lock reads
+`float32` / `uint32` C-contiguous input in place, without a copy: do not write
+to it from another thread during the call. The returned arrays own the result.
+
+### `decimate_piece(vertices, faces, vertex_max_error, *, locked=None, lock_boundary=False, lock_boundary_mask=None, bound="quadric", vertex_error=None, min_angle=5.0, max_normal_change=75.0, regularize=1e-3, threads=0, close_holes=True, max_hole_edges=30, max_perimeter=None, max_diameter=None, exclude=None, only=None, fill="refine_fair", min_component_faces=0, min_component_area=None, keep=None, return_info=False) -> (v, f, vertex_max_error) | (v, f, info)`
+
+The post-process of one piece of a larger mesh (a tile) in one call: `repair`,
+`close_holes`, `remove_small_components` and the bounded `simplify`, in that
+order, with one connectivity build for the two middle stages. The repair does
+not weld: coincident vertices stay separate, each with its own per-vertex
+entries. Weld a soup with `repair()` first and index the arguments by its
+output. There is no face target and no `on_non_manifold`.
+
+Every per-vertex argument is `[N]` over the input vertices and follows its
+vertices through the stages:
+
+- `vertex_max_error`, `vertex_error`, `locked`, `lock_boundary`,
+  `lock_boundary_mask`, `bound`, `min_angle`, `max_normal_change`, `regularize`
+  and `threads`: as in `simplify`. `threads` bounds the repair and the
+  decimation; the hole filling runs on its own pool.
+- `exclude`, `only`, `max_hole_edges`, `max_perimeter`, `max_diameter`, `fill`:
+  as in `close_holes`. `close_holes=False` skips the stage.
+- `min_component_faces`, `min_component_area`, `keep`: as `min_faces`,
+  `min_area` and `keep` in `remove_small_components`. With neither limit set the
+  stage is skipped.
+
+A vertex a hole fill adds takes the smallest positive bound of its hole's rim
+(it is locked when the rim has none); no mask selects it.
+
+`return_info=True` returns `(v, f, info)`: `vertex_map` and `face_map` (int64,
+`-1` for an element a fill or the decimation created), `vertex_max_error`,
+`vertex_error`, `max_error`, `holes_closed` and `components_removed`. Bad
+arguments raise `ValueError`.
+
+### `finish_seam(vertices, faces, vertex_max_error, *, vertex_error=None, held=None, bound="quadric", max_hole_edges=30, max_perimeter=None, max_diameter=None, fill="refine_fair", min_angle=5.0, max_normal_change=75.0, regularize=1e-3, threads=0, return_info=False) -> (v, f, vertex_max_error) | (v, f, info)`
+
+Finish the seam of pieces that were decimated with their shared cut locked: pass
+the strip of faces around the cut, welded along it, and the cut is decimated
+too. It is `decimate_piece` with no component removal and these roles:
+
+- `held`: a `[N]` boolean mask of the vertices the rest of the mesh hangs on
+  (the strip's outline away from the cut). They stay where they are, and a hole
+  is closed only if no rim vertex is held. Without it nothing is held.
+- `vertex_max_error`: the bound of each strip vertex.
+- `vertex_error`: what the pieces' own passes already spent there (the
+  `info["vertex_error"]` their `simplify` returned), so both passes together
+  stay within the bound.
+
+The other arguments and the returned `info` are those of `decimate_piece`. See
+[Pieces that share a cut](#pieces-that-share-a-cut).
+
+### `close_holes(vertices, faces, max_hole_edges=30, *, max_perimeter=None, max_diameter=None, exclude=None, only=None, fill="refine_fair", on_non_manifold="repair", return_info=False, return_maps=False) -> (v, f, closed) | (v, f, closed, maps) | (v, f, info)`
+
+Liepa minimum-weight-triangulation hole filling of every hole within the limits,
+so the big open boundary of a scanned surface stays open while its small gaps
+are patched. `closed` (an `int`) is the number of holes filled. A loop that
+outlines its own connected component (an isolated triangle, a small flat
+fragment) is not a hole and stays open; see `Mesh::CloseHoles` in
+`FEATURES.md`. A loop that passes twice through one point is filled lobe by lobe
+and the coincident vertices there are welded into one, so the input vertices are
+not always a prefix of `v`. No existing vertex moves. A slit of zero area
+between coincident copies of a split vertex stays open.
+
+A hole stays open when **any** limit that is set is exceeded:
+
+- `max_hole_edges`: boundary edges of the loop. `None` sets no edge limit; `0`
+  closes nothing. It defaults to 30, so pass `None` to limit by size alone.
+- `max_perimeter`: length of the rim, in world units. `None` (default) is no
+  limit.
+- `max_diameter`: diagonal of the rim's bounding box, in world units. `None`
+  (default) is no limit.
+
+Two `[N]` boolean masks over the input vertices select loops by their rim:
+`exclude` leaves open every loop with any rim vertex set, `only` closes a loop
+only if every rim vertex is set. On non-manifold input a copy of a split vertex
+takes its source's entry.
+
+`fill` is `"triangulate"` (span the rim, no vertex added), `"refine"` (also
+remesh the patch to the surrounding density) or `"refine_fair"` (default: also
+fair the added vertices).
+
+`return_info=True` returns `(v, f, info)`. `info` holds `vertex_map` and
+`face_map` (see below) and, as int64 indices into the returned arrays, the
+closed holes in two flat lists with offsets: hole `i` added the faces
+`fill_faces[fill_offsets[i]:fill_offsets[i+1]]` and has the rim
+`rim_vertices[rim_offsets[i]:rim_offsets[i+1]]`, in loop order (a fill face on
+the rim runs from a rim vertex to the next; a point the loop passes twice is
+listed twice). The number of holes is `len(fill_offsets) - 1`. It cannot be
+combined with `return_maps`.
+
+Bad arguments raise `ValueError`: an unknown `fill`, a `max_perimeter` or
+`max_diameter` that is not finite and positive, a mask that is not boolean of
+shape `[N]`.
+
+`on_non_manifold` and `return_maps` behave the same in every function that takes
+them:
+
+- `on_non_manifold="repair"` (default) repairs non-manifold input in place,
+  moving no vertex; `"raise"` refuses input that is not manifold as indexed (a
+  non-manifold edge or vertex, a duplicate or degenerate face, or an
+  unreferenced vertex).
+- `return_maps=True` appends a dict with `vertex_map` and `face_map`: the input
+  index of each output vertex and face as int64, `-1` for an element the call
+  created.
+
+### `remove_vertices_and_fill(vertices, faces, vertex_indices, *, return_maps=False) -> (v, f, filled) | (v, f, filled, maps)`
 
 Remove the selected vertices together with every face touching them, then close
 only the holes that removal created, by Liepa triangulation. Unlike
@@ -189,17 +385,30 @@ duplicates are harmless. Anything else raises `ValueError`:
   truncated, so both are rejected. Pass `np.flatnonzero(mask)` instead.
 - An index outside `[0, len(vertices))` is rejected. The C++ call silently
   drops it.
-- Input that requires topology repair is rejected, for the same reason as the
-  per-vertex arrays of `simplify` and `remesh`: repair may remap or add
-  vertices. Call `repair()` first and select from *its* output.
+- Input that requires topology repair is rejected, because repair may remap or
+  add vertices. Call `repair()` first and select from *its* output.
 
-### `remove_small_components(vertices, faces, min_faces) -> (v, f, removed)`
+`return_maps=True` appends the `vertex_map` / `face_map` dict described under
+`close_holes`.
 
-Drop every connected component with fewer than `min_faces` triangles (and
-the vertices that fall unreferenced as a result). `removed` is the number of
+### `remove_small_components(vertices, faces, min_faces=0, *, min_area=None, keep=None, on_non_manifold="repair", return_maps=False) -> (v, f, removed) | (v, f, removed, maps)`
+
+Drop every connected component that is below **every** limit set, and the
+vertices that fall unreferenced as a result. `removed` is the number of
 components dropped.
 
-### `remove_spurious_components(vertices, faces, factor=2.0) -> (v, f, removed)`
+- `min_faces`: fewer triangles than this; `0` (default) is not set.
+- `min_area`: less surface area than this, in squared world units; `None`
+  (default) is not set. Unlike a face count it means the same before and after
+  decimation. A value that is not finite and positive raises `ValueError`.
+
+With neither set nothing is removed, and a mesh of a single component is left
+as it is. `keep` is an `[N]` boolean mask over the input vertices: a component
+touching a set vertex stays whatever its size (a piece on a tile cut may
+continue in the next tile). `on_non_manifold` and `return_maps` are described
+under `close_holes`.
+
+### `remove_spurious_components(vertices, faces, factor=2.0, *, on_non_manifold="repair", return_maps=False) -> (v, f, removed) | (v, f, removed, maps)`
 
 Drop every connected component whose bounding-box diagonal is shorter than
 `percentile55(edge length) * factor`. The cutoff is relative to the mesh's own
@@ -210,34 +419,39 @@ unreferenced vertices go with them.
 Debris is often still attached to the surface by a few long edges, so run
 `remove_long_edge_faces` first to cut it loose. The two calls in that order are
 the reconstruction-debris cleanup that the C++ `RemoveSpuriousComponents`
-performed on its own before 0.4.0.
+performed on its own before 0.4.0. `on_non_manifold` and `return_maps` are
+described under `close_holes`.
 
-### `remove_spikes(vertices, faces, max_iterations=100) -> (v, f, removed)`
+### `remove_spikes(vertices, faces, max_iterations=100, *, return_maps=False) -> (v, f, removed) | (v, f, removed, maps)`
 
 Drop every vertex incident to at most one face: isolated vertices, and the tips
 of dangling triangles, each taken with its face. Dropping a tip can leave a
 neighbour with a single face, so the sweep repeats until nothing changes or
 `max_iterations` rounds have run. `removed` is the number of **vertices**
 dropped. Works on non-manifold input as is: nothing is manifoldized.
+`return_maps=True` appends the `vertex_map` / `face_map` dict; nothing is
+created, so no entry is `-1`.
 
-### `remove_long_edge_faces(vertices, faces, factor) -> (v, f, removed)`
+### `remove_long_edge_faces(vertices, faces, factor, *, on_non_manifold="repair", return_maps=False) -> (v, f, removed) | (v, f, removed, maps)`
 
 Drop every face with an edge longer than `percentile95(edge length) * factor`,
 one global threshold over the mesh's own edge-length distribution; `factor <= 0`
 disables, a non-finite `factor` raises `ValueError`. `removed` is the number of faces dropped; unreferenced vertices go
 with them. Follow it with `remove_spurious_components` to drop the debris it
-cuts loose.
+cuts loose. `on_non_manifold` and `return_maps` are described under
+`close_holes`.
 
-### `remove_long_edge_faces_local(vertices, faces, factor, rings=3) -> (v, f, removed)`
+### `remove_long_edge_faces_local(vertices, faces, factor, rings=3, *, on_non_manifold="repair", return_maps=False) -> (v, f, removed) | (v, f, removed, maps)`
 
 Drop every face whose longest edge exceeds `factor` × the local edge scale: a
 vertex's scale is the median length of the edges inside its k-ring (every edge
 with an endpoint at BFS depth `< rings`), a face's scale the largest of its three
 vertex scales. A surface that merely gets sparser keeps its own scale and
 survives; a face spanning between denser regions does not. `factor <= 0`
-disables, a non-finite `factor` raises `ValueError`; the per-vertex cost grows with the k-ring, so keep `rings` small.
+disables, a non-finite `factor` raises `ValueError`; the per-vertex cost grows with the k-ring, so keep `rings` small. `on_non_manifold` and `return_maps` are described under
+`close_holes`.
 
-### `remove_long_edge_faces_capped(vertices, faces, factor=2.0, reach=4.0, cone=0.35) -> (v, f, removed)`
+### `remove_long_edge_faces_capped(vertices, faces, factor=2.0, reach=4.0, cone=0.35, *, on_non_manifold="repair", return_maps=False) -> (v, f, removed) | (v, f, removed, maps)`
 
 Drop long-edged faces (longest edge > `factor` × the median longest edge over all
 faces) that cap a cavity: probes on both sides of the centroid along the normal,
@@ -248,6 +462,7 @@ under a chassis has surface behind it and goes; a coarsely sampled real surface
 has nothing behind it and stays, which no edge-length statistic can tell apart.
 `factor`, `reach` or `cone <= 0` disables; a non-finite parameter or `cone >= 1`
 (the face's own plane sits at exactly one probe distance) raises `ValueError`.
+`on_non_manifold` and `return_maps` are described under `close_holes`.
 
 ### `remesh(vertices, faces, edge_length, iterations=3, vertex_sizing=None, adapt=False, approx_error=0.0, min_adaptive_mult=0.25, max_adaptive_mult=4.0) -> (v, f)`
 
@@ -289,8 +504,8 @@ Notes:
 - Every entry must be finite and `> 0`; a length other than `len(vertices)`, a
   non-1-D array, or a bad entry raises `ValueError` (the C++ API only warns and
   carries on as if the field had not been supplied — the binding refuses so a
-  silently ungraded result is never what you get back). Input that requires topology repair is rejected for the
-  same reason as in `simplify`: repair may remap or add vertices, so call
+  silently ungraded result is never what you get back). Input that requires topology repair is rejected,
+  because repair may remap or add vertices, so call
   `repair()` first and state the field over *its* output.
 
 #### Curvature-adaptive sizing
@@ -387,7 +602,7 @@ Copy the given faces, in that order, and the vertices they reference, in order
 of first reference; `vertex_map` holds each new vertex's source index
 (`v == vertices[vertex_map]`). Raises `ValueError` for an out-of-range index.
 
-### `subdivide_faces(vertices, faces, selected) -> (v, f, added)`
+### `subdivide_faces(vertices, faces, selected, *, return_maps=False) -> (v, f, added) | (v, f, added, maps)`
 
 Split every face flagged in `selected` (a boolean array, one entry per face)
 1-to-4 at its edge midpoints, and every neighbour sharing a split edge into 2
@@ -395,6 +610,8 @@ or 3 (red-green closure), so the mesh stays conforming. Returns the new arrays
 and the number of vertices added. Raises `ValueError` if `selected` is not a
 boolean array with one flag per face, or if the input needs topology repair
 (the flags are indexed by input face; call `repair()` first).
+`return_maps=True` appends the `vertex_map` / `face_map` dict described under
+`close_holes`; the pieces of a split face carry that face's index.
 
 ### `unwrap(input_path, output_path, resolution=4096, padding=2, allow_rotation=True, max_cone_error=0.05, cut_to_disk=False, max_uv_distortion=0.0, repair_carve_rings=0, fold_rescue_slits=0, tiny_chart_side=0.0, debris_chart_faces=0, pack_footprints=True) -> dict`
 
@@ -613,15 +830,41 @@ print(f"{meta['charts']} charts across {meta['pages']} page(s), "
 Remember: `v, f` are reassigned after every array-op call because each call
 returns new arrays — the mesh may have been re-indexed under the hood.
 
+## Pieces that share a cut
+
+A mesh too large to hold or decimate at once can be processed in pieces: each
+piece keeps the cut locked, and a second pass decimates the strip around it.
+
+```python
+# per piece: the cut is locked, the error spent is returned
+v, f, info = hm.simplify(v, f, vertex_max_error=piece_bound, lock_boundary_mask=cut,
+                         bound="distance", return_info=True)
+# after the caller's weld along the cut: the strip of faces around it
+sv, sf, sinfo = hm.finish_seam(strip_v, strip_f, strip_bound,
+                               vertex_error=strip_spent, held=outside_band,
+                               bound="distance", return_info=True)
+# sinfo["vertex_map"] / ["face_map"] say which strip elements survived, to splice back
+```
+
+The weld, the choice of the strip and the bound of each strip vertex are the
+caller's; the finish never needs more than the strip. `strip_spent` holds the
+pieces' `info["vertex_error"]` (the larger of the two at a welded vertex) and
+`outside_band` is `True` on the strip vertices the rest of the mesh hangs on.
+
+Under the distance bound the pieces usually leave little of the budget at the
+cut, so the seam pass removes few vertices there unless the pieces were given
+only part of the bound (`piece_bound` smaller than `strip_bound`).
+
 ## Threading and the GIL
 
 Every array op and `Mesh.load`/`Mesh.save`/`Mesh.join`/`unwrap` release the GIL for the
 duration of the native call (`py::gil_scoped_release`), so a single
 long-running halfmesh call does not block other Python threads. That said,
 **halfmesh already parallelizes its own heavy phases internally** — remeshing,
-simplification setup, smoothing, hole filling, and chart flattening all run
-on halfmesh's own worker-pool (`BS::light_thread_pool`) instances, with
-deterministic (order-independent) results. Do not additionally wrap calls to
+simplification setup, the parts of a large bounded decimation, smoothing, hole
+filling, and chart flattening all run on halfmesh's own worker-pool
+(`BS::light_thread_pool`) instances, with deterministic (order-independent)
+results. Do not additionally wrap calls to
 `hm.simplify`/`hm.remesh`/etc. in a Python-level `ThreadPoolExecutor` or
 `multiprocessing.Pool` expecting extra speedup from data parallelism within
 a single mesh — you'll mostly just add scheduling overhead and, across
@@ -670,8 +913,12 @@ oversights:
   repair passes (duplicate vertices/faces, degenerate faces, non-manifold).
 - **Knobs not listed on a function** — the remaining `RemeshParams`,
   `ParametrizeParams` and `AtlasParams` fields, Taubin's `lambda`/`mu`, the
-  smoothers' vertex lock mask, and `Simplify`'s `minEdgeLength` keep their C++
-  defaults.
+  smoothers' vertex lock mask, `Simplify`'s `minEdgeLength`,
+  `SimplifyParams::partFaces` and `RepairParams::threads` keep their C++
+  defaults. `decimate_piece` and `finish_seam` also take no face target and no
+  repair switches (`PieceParams::repair`).
+- **`RepairStats`** — `repair()` returns no counts; `return_maps` shows what
+  became of each element.
 - **openMVS interop** (`InteropOpenMVS.h`) — a C++-side concern (conversion
   between `halfmesh::Mesh` and `MVS::Mesh`); out of scope for the Python
   package.
