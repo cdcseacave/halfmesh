@@ -86,10 +86,11 @@ enum class ErrorBound : uint8_t {
 	// the distance between the input and the output surface, both ways, as
 	// measured: every input vertex and the quarter points of every input edge
 	// against the faces that replace them, and every new edge along its whole
-	// length against the input. The inside of an input face and the rest of an
-	// input edge are not measured. Slower, and it keeps more faces: a new edge
-	// must be shown to stay within the bound, which a bound far below the
-	// input's edge length allows for short edges only.
+	// length against the input. A new face at an open edge that is turned
+	// against the input under its corners is tested whole, since the input may
+	// end below it. The inside of any other new face, the inside of an input
+	// face and the rest of an input edge are not measured. Slower, and it
+	// keeps more faces.
 	Distance
 };
 
@@ -140,8 +141,8 @@ struct SimplifyParams
 	// A run without a face target on a mesh of at least three parts is cut into
 	// spatial parts of about this many faces (0 = the default), decimated in
 	// parallel with their borders locked, and finished across the borders by a
-	// second round that continues from the first. The cut depends on the input
-	// alone.
+	// second round that continues from the first, itself in pieces that run in
+	// parallel. The cut depends on the input alone.
 	unsigned partFaces{0};
 	// worker threads, 0 = all; the result does not depend on it
 	unsigned threads{0};
@@ -174,6 +175,11 @@ struct SimplifyArraysResult
 	// distance bound: the largest ratio of a measured distance to its tolerance
 	// among the collapses done; never above 1
 	float maxError{0};
+#ifdef HALFMESH_TEST_HOOKS
+	// test builds only: the chunks the second round of a run in parts was cut
+	// into, and those of its last pass
+	unsigned numChunks{0}, numJointChunks{0};
+#endif
 };
 
 // Bounded QEM decimation over arrays, the engine behind Mesh::Simplify(params).

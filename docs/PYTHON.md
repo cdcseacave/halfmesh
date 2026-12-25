@@ -13,7 +13,7 @@ re-exports it.
 [GitHub Release](https://github.com/cdcseacave/halfmesh/releases):
 
 ```sh
-pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.5.2/halfmesh-0.5.2-cp312-cp312-manylinux_2_28_x86_64.whl
+pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.5.3/halfmesh-0.5.3-cp312-cp312-manylinux_2_28_x86_64.whl
 ```
 
 Pick the `cpXY-cpXY` tag matching your interpreter (`cp310`, `cp311`, `cp312`,
@@ -73,7 +73,7 @@ any C++ work happens. The GIL is released around all native computation (see
 
 ### `version() -> str`
 
-The halfmesh library version string (`"0.5.2"`), single-sourced from
+The halfmesh library version string (`"0.5.3"`), single-sourced from
 `project(halfmesh VERSION …)` in `CMakeLists.txt`. Also exposed as
 `halfmesh.__version__`.
 
@@ -193,12 +193,13 @@ Notes:
 - `"distance"`: input and output are measured against each other. Every input
   vertex and the quarter points of every input edge are tested against the faces
   that replace them, and every new edge, along its whole length, against the
-  input. The inside of an input face, and the rest of an input edge between its
-  quarter points, is not measured. Each vertex is held to the smallest bound
-  among its own and its neighbors'. It keeps more faces and takes several times
-  longer. A new edge is accepted only when it can be shown to stay within the
-  bound, so a bound far below the length of the input's edges keeps faces even
-  on flat ground.
+  input. A new face that touches an open edge and is turned more than 15 degrees
+  against the input under one of its corners is tested whole: there the input
+  may end below the face while other sheets still cover its edges. The inside of
+  any other new face, the inside of an input face, and the rest of an input edge
+  between its quarter points, is not measured. Each vertex is held to the
+  smallest bound among its own and its neighbors'. It keeps more faces and takes
+  several times longer.
 
 #### Spending one bound over several passes
 
@@ -262,8 +263,8 @@ of a measured distance to its tolerance, never above 1; `0` otherwise).
 #### Large meshes, threads and memory
 
 With a bound and no face target, a large mesh is cut into spatial parts that are
-decimated in parallel and then finished across their borders. `threads` (0 = all)
-changes the time, never the result. A call with a bound or a lock reads
+decimated in parallel and then finished across their borders, again in pieces
+that run in parallel. `threads` (0 = all) changes the time, never the result. A call with a bound or a lock reads
 `float32` / `uint32` C-contiguous input in place, without a copy: do not write
 to it from another thread during the call. The returned arrays own the result.
 
@@ -907,9 +908,11 @@ oversights:
 - **Low-level editing and the representation API** — index-level editing
   (`RemoveFaces`, `RemoveVertices`, `ECollapse`, `RemoveFacesOutside`),
   `HalfMesh`, adjacency queries, spatial indices, the texture-layout helpers
-  (`ClassifyTexLayout`, `VertexAttributesSwapPop`), and the half-edge pipeline
-  scope. Every array op builds a fresh mesh, so there is no persistent
-  structure to address or keep in sync. `repair()` bundles the individual
+  (`ClassifyTexLayout`, `VertexAttributesSwapPop`,
+  `VertexAttributesAppendNew`), the origin-map switches (`TrackOrigins`,
+  `ClearOrigins`, `ArmFaceMirror`: `return_maps` returns the maps instead), and
+  the half-edge pipeline scope. Every array op builds a fresh mesh, so there is
+  no persistent structure to address or keep in sync. `repair()` bundles the individual
   repair passes (duplicate vertices/faces, degenerate faces, non-manifold).
 - **Knobs not listed on a function** — the remaining `RemeshParams`,
   `ParametrizeParams` and `AtlasParams` fields, Taubin's `lambda`/`mu`, the

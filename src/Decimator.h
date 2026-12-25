@@ -132,5 +132,16 @@ bool Decimate(DecimatorPart& part);
 // through `position` along the unit vector `normal`.
 DecimatorPart::Quadric LineQuadric(const HalfMesh::Vertex& position, const Eigen::Matrix<real, 3, 1>& normal, real weight);
 
+// Three planes over a triangle, each given by its values at the three corners:
+// `plane[i][c]` is plane i at corner c. Returns the largest value the lowest of
+// the three takes over the triangle.
+float HighestOfLowest(const float plane[3][3]);
+
+#ifdef HALFMESH_TEST_HOOKS
+// test builds only: whether the distance bound finds every point of the
+// triangle within `tolerance`, a distance, of the surface
+bool TriangleWithinForTest(const std::vector<HalfMesh::Vertex>& vertices, const std::vector<HalfMesh::Face>& faces, float tolerance, const HalfMesh::Vertex corners[3]);
+#endif
+
 } // namespace detail
 } // namespace halfmesh

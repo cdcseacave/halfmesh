@@ -20,8 +20,15 @@
 #include <stdexcept>
 #include <vector>
 
+#include "Decimator.h"
 #include "MeshRemeshShared.h"
 #include "ParallelFor.h"
+
+#include <halfmesh/TriangleBVH.h>
+
+#include <random>
+
+using halfmesh::Mesh;
 
 namespace {
 
@@ -210,3 +217,77 @@ TEST(InternalsTest, ParallelForPoolRethrowsWorkerException)
 }
 
 } // namespace
+
+TEST(InternalsTest, HighestOfLowestMatchesAScanOfTheTriangle)
+{
+	// one plane: its highest corner
+	const float one[3][3] = {{1, 2, 3}, {1, 2, 3}, {1, 2, 3}};
+	EXPECT_FLOAT_EQ(halfmesh::detail::HighestOfLowest(one), 3.f);
+	// each plane low at its own corner: they meet in the middle
+	const float tent[3][3] = {{0, 3, 3}, {3, 0, 3}, {3, 3, 0}};
+	EXPECT_FLOAT_EQ(halfmesh::detail::HighestOfLowest(tent), 2.f);
+	std::mt19937 rng(5);
+	std::uniform_real_distribution<float> value(0.f, 1.f);
+	const int steps = 200;
+	for (int trial = 0; trial < 200; ++trial) {
+		float plane[3][3];
+		for (auto& row : plane)
+			for (float& entry : row)
+				entry = value(rng);
+		float scanned = 0;
+		for (int i = 0; i <= steps; ++i)
+			for (int j = 0; i + j <= steps; ++j) {
+				const float w1 = float(i) / steps, w2 = float(j) / steps, w0 = 1 - w1 - w2;
+				float lowest = std::numeric_limits<float>::max();
+				for (const auto& row : plane)
+					lowest = std::min(lowest, row[0] * w0 + row[1] * w1 + row[2] * w2);
+				scanned = std::max(scanned, lowest);
+			}
+		const float highest = halfmesh::detail::HighestOfLowest(plane);
+		EXPECT_GE(highest, scanned - 1e-5f) << "trial " << trial;
+		EXPECT_LE(highest, scanned + 2.f / steps) << "trial " << trial; // no plane is steeper than 1 a side
+	}
+}
+
+// The edges of a face that spans a gap of the reference say nothing about its
+// middle: the face is measured whole.
+TEST(InternalsTest, AFaceOverAGapIsNotWithinTheReference)
+{
+	// a flat 12 x 12 sheet of unit cells without the 2 x 2 cells at its middle
+	Mesh sheet;
+	const int n = 12;
+	for (int y = 0; y <= n; ++y)
+		for (int x = 0; x <= n; ++x)
+			sheet.vertices.emplace_back(float(x), float(y), 0.f);
+	for (int y = 0; y < n; ++y)
+		for (int x = 0; x < n; ++x) {
+			if (x >= 5 && x < 7 && y >= 5 && y < 7)
+				continue;
+			const Mesh::VIndex a = y * (n + 1) + x, b = a + 1, c = a + n + 1, d = c + 1;
+			sheet.faces.emplace_back(a, b, d);
+			sheet.faces.emplace_back(a, d, c);
+		}
+	sheet.RemoveUnreferencedVertices();
+	const auto Within = [&](float tolerance, const Mesh::Vertex& a, const Mesh::Vertex& b, const Mesh::Vertex& c) {
+		const Mesh::Vertex corners[3] = {a, b, c};
+		return halfmesh::detail::TriangleWithinForTest(sheet.vertices, sheet.faces, tolerance, corners);
+	};
+	// over many faces of the sheet, a little above it
+	EXPECT_TRUE(Within(0.5f, {0.2f, 0.2f, 0.1f}, {4.6f, 0.3f, 0.1f}, {0.3f, 4.7f, 0.1f}));
+	EXPECT_FALSE(Within(0.5f, {0.2f, 0.2f, 0.6f}, {4.6f, 0.3f, 0.6f}, {0.3f, 4.7f, 0.6f}));
+	// one corner tilted away
+	EXPECT_FALSE(Within(0.5f, {0.2f, 0.2f, 0.1f}, {4.6f, 0.3f, 0.1f}, {0.3f, 4.7f, 0.7f}));
+	// around the gap: the three edges lie on the sheet, the middle of the gap
+	// is 1 from it
+	const Mesh::Vertex around[3] = {{2.f, 3.f, 0.f}, {10.f, 3.f, 0.f}, {6.f, 10.5f, 0.f}};
+	const halfmesh::TriangleBVH bvh(sheet);
+	for (int k = 0; k < 3; ++k)
+		for (int i = 0; i <= 64; ++i)
+			EXPECT_LT(bvh.NearestPoint(around[k] + (around[(k + 1) % 3] - around[k]) * (i / 64.f)).dist, 1e-5f);
+	EXPECT_FALSE(Within(0.5f, around[0], around[1], around[2]));
+	EXPECT_FALSE(Within(0.95f, around[0], around[1], around[2]));
+	EXPECT_TRUE(Within(1.5f, around[0], around[1], around[2]));
+	// over the open edge of the sheet by less than the tolerance, and by more
+	EXPECT_TRUE(Within(0.5f, {1.f, -0.3f, 0.f}, {5.f, -0.3f, 0.f}, {3.f, 3.f, 0.f}));
+	EXPECT_FALSE(Within(0.5f, {1.f, -0.8f, 0.f}, {5.f, -0.8f, 0.f}, {3.f, 3.f, 0.f}));
+}

@@ -1790,6 +1790,76 @@ TEST(SimplifyParams, TheSurvivorHoldsTheTighterBound)
 	}
 }
 
+// A bound far below the length of the edges still lets flat ground go: a new
+// edge is cut down to the tolerance before it is refused.
+TEST(SimplifyDistance, ABoundFarBelowTheEdgeLengthFlattensAPlane)
+{
+	const Mesh input = corpus::GridPlane(24);
+	const std::vector<float> bound(input.vertices.size(), 1e-6f); // a thousandth of a cell
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	EXPECT_LE(output.faces.size(), 4u);
+	Mesh mesh;
+	mesh.vertices = output.vertices;
+	mesh.faces = output.faces;
+	EXPECT_LE(DeviationFrom(input, mesh).vertices, 1e-3 * 1.001);
+	EXPECT_LE(DeviationFrom(mesh, input).edges, 1e-3 * 1.001);
+}
+
+// The second round runs in chunks and comes back for the vertices they shared:
+// an open outline that crosses parts and chunks is held as in one piece, for
+// any thread count, and the cut costs next to nothing in faces.
+TEST(SimplifyPartitioned, AnOpenSheetGoesThroughTheChunksOfTheSecondRound)
+{
+	const Mesh input = WavySheet(160, 21);
+	const float boundSq = 4e-7f;
+	const std::vector<float> bound(input.vertices.size(), boundSq);
+	const auto openIn = OpenEdges(input);
+	for (const ErrorBound mode : {ErrorBound::Quadric, ErrorBound::Distance}) {
+		SCOPED_TRACE(mode == ErrorBound::Distance);
+		Mesh::SimplifyParams params = PartitionedParams(bound, 1);
+		params.bound = mode;
+		const SimplifyArraysResult one = SimplifyArrays(input.vertices, input.faces, params);
+		EXPECT_GT(one.numChunks, 1u);
+		EXPECT_GE(one.numJointChunks, 1u);
+		params.threads = 8;
+		const SimplifyArraysResult more = SimplifyArrays(input.vertices, input.faces, params);
+		ASSERT_EQ(more.vertices.size(), one.vertices.size());
+		ASSERT_EQ(more.faces.size(), one.faces.size());
+		EXPECT_EQ(std::memcmp(more.vertices.data(), one.vertices.data(), one.vertices.size() * sizeof(Mesh::Vertex)), 0);
+		EXPECT_EQ(std::memcmp(more.faces.data(), one.faces.data(), one.faces.size() * sizeof(Mesh::Face)), 0);
+		EXPECT_EQ(more.vertexError, one.vertexError);
+		Mesh mesh;
+		mesh.vertices = one.vertices;
+		mesh.faces = one.faces;
+		const auto openOut = OpenEdges(mesh);
+		ASSERT_LT(openOut.size(), openIn.size());
+		double worst = 0;
+		for (const auto& [a, b] : openIn)
+			for (const Mesh::VIndex v : {a, b}) {
+				double nearest = std::numeric_limits<double>::max();
+				for (const auto& [c, d] : openOut)
+					nearest = std::min(nearest, DistanceToSegment(input.vertices[v], mesh.vertices[c], mesh.vertices[d]));
+				worst = std::max(worst, nearest);
+			}
+		EXPECT_LE(worst, std::sqrt(boundSq) * 1.0001);
+		if (mode == ErrorBound::Distance) {
+			const double limit = std::sqrt(boundSq) * 1.001;
+			EXPECT_LE(DeviationFrom(input, mesh).vertices, limit);
+			const Deviation toInput = DeviationFrom(mesh, input);
+			EXPECT_LE(toInput.edges, limit);
+			EXPECT_LE(toInput.centroids, limit);
+		}
+		params.partFaces = 1u << 30;
+		const size_t numWhole = SimplifyArrays(input.vertices, input.faces, params).faces.size();
+		EXPECT_NEAR(static_cast<double>(one.faces.size()), static_cast<double>(numWhole), 0.05 * numWhole);
+		EXPECT_TRUE(mesh.BuildHalfEdges());
+		EXPECT_TRUE(mesh.ValidateHalfMesh());
+	}
+}
+
 // --- DecimatePiece: the four stages of a piece in one call -------------------
 
 // A wavy sheet with a hole in the middle and a loose pair of faces above it;

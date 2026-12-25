@@ -488,12 +488,13 @@ no vertex moved; `repair = false` refuses such input instead).
   `ErrorBound::Distance` measures input and output against each other: every
   input vertex and the quarter points of every input edge against the faces that
   replace them, and every new edge, along its whole length, against the input.
-  The inside of an input face, and the rest of an input edge between its quarter
-  points, is not measured. Each vertex is held to the smallest bound among its
-  own and its neighbours'. It keeps more faces and takes several times longer.
-  A new edge is accepted only when it can be shown to stay within the bound, so
-  a bound far below the length of the input's edges keeps faces even on flat
-  ground.
+  A new face that touches an open edge and is turned more than 15 degrees
+  against the input under one of its corners is tested whole: there the input
+  may end below the face while other sheets still cover its edges. The inside
+  of any other new face, the inside of an input face, and the rest of an input
+  edge between its quarter points, is not measured. Each vertex is held to the
+  smallest bound among its own and its neighbours'. It keeps more faces and
+  takes several times longer.
 - `vertexError`: the error an earlier pass spent at each vertex (squared), so
   that the passes together stay within the bound. `SimplifyResult::vertexError`
   returns it and `maxError` the largest ratio of a measured distance to its
@@ -526,9 +527,11 @@ bound.
 
 A run without a face target on a mesh of at least three parts of `partFaces`
 faces (0 = the default) is cut into spatial parts. They are decimated in
-parallel with their borders frozen, and a second, sequential round continues
-across the borders. The cut depends on the input and `partFaces` alone, so
-`threads` (0 = all) changes the time, never the result.
+parallel with their borders frozen, and a second round continues across the
+borders. That round is cut in turn: the pieces of the strip around the borders
+run in parallel with the vertices they share frozen, and a last pass goes around
+those vertices. The cuts depend on the input and `partFaces` alone, so `threads`
+(0 = all) changes the time, never the result.
 
 ### Pieces of a larger mesh
 

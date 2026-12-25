@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.3]
 
 ### Added
 
@@ -45,14 +45,24 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   non-manifold input and carries the per-vertex arguments onto split copies. A
   large mesh decimated by its bound alone is cut into spatial parts that are
   decimated in parallel with their borders frozen and then finished across the
-  borders; `threads` changes the time, never the result. **Python:** `simplify()`
+  borders by a second round, which is cut in turn: the pieces of the strip
+  around the borders run in parallel with the vertices they share frozen, and a
+  last pass goes around those vertices. `threads` changes the time, never the
+  result. **Python:** `simplify()`
   gained keyword-only `min_angle`, `max_normal_change`, `regularize` and
   `threads`; `partFaces` is not exposed.
 - **Distance bound:** `SimplifyParams::bound = ErrorBound::Distance` measures
-  input and output against each other (input vertices and the quarter points of
-  input edges against the new faces, new edges along their whole length against
-  the input). It keeps more faces and takes several times longer than the
-  default `Quadric` bound. **Python:** `simplify(bound="distance")`.
+  input and output against each other: input vertices and the quarter points of
+  input edges against the new faces, and new edges along their whole length
+  against the input. A new edge is certified piece by piece down to the
+  tolerance, so a bound far below the length of the input's edges still
+  flattens flat ground. A new face that touches an open edge and is turned more
+  than 15 degrees against the input under one of its corners is tested whole:
+  where the input is torn, such a face can leave its own sheet across the gap
+  while other sheets still cover its edges. An edge the bound refused is tried
+  again after a collapse next to it. It keeps more faces and takes several
+  times longer than the default `Quadric` bound. **Python:**
+  `simplify(bound="distance")`.
 - **Spent error carried across passes:** `SimplifyParams::vertexError` in,
   `SimplifyResult::vertexError` and `maxError` out, so several passes together
   stay within one bound. **Python:** `simplify(vertex_error=...)`;
@@ -108,6 +118,24 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   raises "requires topology repair" for `vertex_max_error`: the input is
   repaired in place and the bound follows onto the copies.
   `on_non_manifold="raise"` refuses such input instead.
+
+### Known limits
+
+- **The `Quadric` bound is not a distance guarantee.** A thin fold can vanish
+  within it; `ErrorBound::Distance` is the measured bound.
+- **The `Distance` bound is measured at samples and edges, not at every
+  point.** The inside of an input face and an input edge between its quarter
+  points are not measured, and the inside of a new face is tested only at an
+  open edge, for a face turned more than 15 degrees against the input. The
+  inside of every other new face rests on its certified edges and on the input
+  samples under it.
+- **The `Distance` bound costs time and memory.** It takes several times as
+  long as the `Quadric` bound and needs more memory, since each part keeps the
+  input it started from, with a BVH, as its reference.
+- **Cutting into parts costs faces along the borders**, a few percent at high
+  reductions. A large `partFaces` gives one pass.
+- **Several passes on one bound keep more faces than one pass**, since each
+  pass can only spend what the passes before it left.
 
 ## [0.5.2]
 
@@ -1178,6 +1206,7 @@ Initial release.
   UV-atlas and remeshing benchmarks (`HALFMESH_BUILD_BENCH`), ASan+UBSan
   (`HALFMESH_SANITIZE`), and verbose atlas diagnostics (`HALFMESH_ATLAS_DEBUG`).
 
+[0.5.3]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.3
 [0.5.2]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.2
 [0.5.1]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.1
 [0.5.0]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.0

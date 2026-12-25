@@ -52,6 +52,13 @@ constexpr unsigned kMinParts = 3;
 constexpr unsigned kCellBits = 7;
 // rings of faces around a first-round border that the second round may change
 constexpr unsigned kBorderRings = 3;
+// the second round runs in chunks of this share of a part, and of no fewer
+// faces than this
+constexpr unsigned kChunkShare = 12;
+constexpr unsigned kMinChunkFaces = 1024;
+// rings of faces around a vertex the chunks shared that the last pass may
+// change: the faces of an edge at that vertex
+constexpr unsigned kJointRings = 2;
 constexpr VIndex kBorder = NO_ID - 1;
 // a vertex chosen for a reference before it has its index there
 constexpr VIndex kMarked = NO_ID - 1;
@@ -678,17 +685,38 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		vertexPart = std::vector<VIndex>();
 		vertexSlot = std::vector<VIndex>();
 
-		// 6. round 2: the faces within a few rings of a first-round border, as one
-		// part, continued from the quadrics and bounds round 1 left. Its own
-		// outline is frozen; the border vertices lie inside it. Once round 1
+		// 6. round 2: the faces within a few rings of a first-round border,
+		// continued from the quadrics and bounds round 1 left. The outline of
+		// the region is frozen; the border vertices lie inside it. Once round 1
 		// leaves no more than one part's worth of faces the borders are a large
-		// share of them, and the region is all that a border reaches.
-		if (numSeeds > 0) {
+		// share of them, and the region is all that a border reaches. A large
+		// region runs in chunks, and a last pass then takes the few rings
+		// around the vertices the chunks had to share.
+		// Under the distance bound: the faces of the working input at each
+		// vertex, which the reference of a chunk is gathered through.
+		std::vector<FIndex> atStart, atFaces;
+		if (distance && numSeeds > 0) {
+			atStart.assign(numVertices + 1, 0);
+			for (const Face& face : faces)
+				for (int c = 0; c < 3; ++c)
+					++atStart[face[c] + 1];
+			for (size_t v = 0; v < numVertices; ++v)
+				atStart[v + 1] += atStart[v];
+			atFaces.resize(atStart[numVertices]);
+			std::vector<FIndex> next(atStart.begin(), atStart.end() - 1);
+			for (size_t f = 0; f < numFaces; ++f)
+				for (int c = 0; c < 3; ++c)
+					atFaces[next[faces[f][c]]++] = static_cast<FIndex>(f);
+		}
+		// One pass over the region the seeds reach. True when it ran in chunks
+		// that shared vertices: those are then the seeds of the next pass.
+		const auto DecimateRegion = [&](bool first) {
 			const size_t numStageVertices = stage.vertices.size(), numStageFaces = stage.faces.size();
 			std::vector<uint8_t> reached(stage.seed);
 			std::vector<uint8_t> inRegion(numStageFaces, 0);
 			std::vector<FIndex> ring;
-			const unsigned numRings = numStageFaces <= partFaces ? std::numeric_limits<unsigned>::max() : kBorderRings;
+			const unsigned numRings = !first ? kJointRings : numStageFaces <= partFaces ? std::numeric_limits<unsigned>::max()
+			                                                                            : kBorderRings;
 			for (unsigned r = 0; r < numRings; ++r) {
 				ring.clear();
 				for (size_t f = 0; f < numStageFaces; ++f) {
@@ -711,149 +739,294 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				if (!inRegion[f])
 					for (int c = 0; c < 3; ++c)
 						outline[stage.faces[f][c]] = 1;
-			DecimatorPart part;
-			std::vector<VIndex> local(numStageVertices, NO_ID);
-			for (size_t f = 0; f < numStageFaces; ++f) {
-				if (!inRegion[f])
-					continue;
-				Face face = stage.faces[f];
-				for (int c = 0; c < 3; ++c) {
-					VIndex& index = local[face[c]];
-					if (index == NO_ID) {
-						index = static_cast<VIndex>(part.vertexId.size());
-						part.vertexId.push_back(face[c]);
-					}
-					face[c] = index;
-				}
-				part.faces.push_back(face);
-				part.faceId.push_back(static_cast<FIndex>(f));
-			}
-			local = std::vector<VIndex>();
-			numRegionFaces = part.faces.size();
-			const size_t numLocal = part.vertexId.size();
-			part.vertices.resize(numLocal);
-			part.bound.resize(numLocal);
-			part.quadrics.resize(numLocal);
-			part.lines.resize(stage.lines.empty() ? 0 : numLocal);
-			part.seed.resize(numLocal);
-			part.moved.resize(numLocal);
-			part.frozen.resize(numLocal);
-			if (!stage.chains.empty())
-				part.chainHead.assign(numLocal, NO_ID);
-			for (size_t i = 0; i < numLocal; ++i) {
-				const VIndex v = part.vertexId[i];
-				part.vertices[i] = stage.vertices[v];
-				part.bound[i] = stage.bound[v];
-				part.quadrics[i] = stage.quadrics[v];
-				if (!part.lines.empty())
-					part.lines[i] = stage.lines[v];
-				part.seed[i] = stage.seed[v];
-				part.moved[i] = stage.origin[v] == NO_ID;
-				part.frozen[i] = outline[v];
-				const auto chain = stage.chains.find(v);
-				if (chain == stage.chains.end())
-					continue;
-				for (size_t n = chain->second.size(); n-- > 0;) {
-					part.chainPool.push_back(chain->second[n]);
-					part.chainPool.back().next = part.chainHead[i];
-					part.chainHead[i] = static_cast<uint32_t>(part.chainPool.size() - 1);
-				}
-			}
-			stage.chains.clear(); // nothing reads them after the last round
-			SetOptions(part);
-			if (distance) {
-				// The reference of the region: the faces of the working input at
-				// the vertices its faces stand for or still sit on, and two more
-				// rings, since a face is measured against what lies next to it too.
-				std::vector<VIndex> refLocal(numVertices, NO_ID);
-				for (size_t i = 0; i < numLocal; ++i)
-					if (stage.origin[part.vertexId[i]] != NO_ID)
-						refLocal[stage.origin[part.vertexId[i]]] = kMarked;
-				for (const FIndex f : part.faceId)
-					for (VIndex r = stage.ownedHead[f]; r != NO_ID; r = ownedNext[r]) {
-						if (r < numVertices) {
-							refLocal[r] = kMarked;
-							continue;
+			// The region is decimated in chunks, in parallel, with the vertices two
+			// chunks share frozen. A cut along a border would freeze what this
+			// round is for, so the chunks of the first pass follow the borders:
+			// the band along the border of two parts is named by the pair, and a
+			// chunk is a run of whole bands. A border vertex takes the two lowest
+			// parts of its faces, and the name spreads ring by ring from the
+			// border. The last pass has islands around the shared vertices, and a
+			// chunk is a run of islands that share no free vertex. It all depends
+			// on the stage alone, so on no thread count.
+			std::vector<std::vector<FIndex>> chunks(1);
+			for (size_t f = 0; f < numStageFaces; ++f)
+				if (inRegion[f])
+					chunks[0].push_back(static_cast<FIndex>(f));
+			const size_t numPassFaces = chunks[0].size();
+			numRegionFaces += numPassFaces;
+			const size_t chunkFaces = std::max(partFaces / kChunkShare, kMinChunkFaces);
+			std::vector<uint8_t> joint;
+			if (numPassFaces >= 2 * chunkFaces) {
+				const uint64_t unnamed = std::numeric_limits<uint64_t>::max();
+				std::vector<uint64_t> faceName(numStageFaces, unnamed);
+				if (first) {
+					std::vector<uint32_t> low(numBorder, NO_ID), high(numBorder, NO_ID);
+					for (size_t p = 0; p < numParts; ++p)
+						for (size_t f = faceBase[p]; f < faceBase[p + 1]; ++f)
+							for (int c = 0; c < 3; ++c) {
+								const VIndex v = stage.faces[f][c];
+								if (v >= numBorder || p == low[v] || p == high[v])
+									continue;
+								if (p < low[v]) {
+									high[v] = low[v];
+									low[v] = static_cast<uint32_t>(p);
+								} else if (p < high[v]) {
+									high[v] = static_cast<uint32_t>(p);
+								}
+							}
+					std::vector<uint64_t> name(numStageVertices, unnamed);
+					for (size_t v = 0; v < numBorder; ++v)
+						if (stage.seed[v] && high[v] != NO_ID)
+							name[v] = (uint64_t(low[v]) << 32) | high[v];
+					std::vector<std::pair<uint64_t, FIndex>> named;
+					std::vector<FIndex> unnamedFaces(chunks[0]);
+					while (!unnamedFaces.empty()) {
+						named.clear();
+						size_t left = 0;
+						for (const FIndex f : unnamedFaces) {
+							const Face& face = stage.faces[f];
+							const uint64_t lowest = std::min({name[face[0]], name[face[1]], name[face[2]]});
+							if (lowest != unnamed)
+								named.emplace_back(lowest, f);
+							else
+								unnamedFaces[left++] = f;
 						}
-						refLocal[ownedEdges[r - numVertices][0]] = refLocal[ownedEdges[r - numVertices][1]] = kMarked;
+						if (named.empty())
+							break;
+						unnamedFaces.resize(left);
+						for (const auto& [lowest, f] : named) {
+							faceName[f] = lowest;
+							for (int c = 0; c < 3; ++c)
+								name[stage.faces[f][c]] = std::min(name[stage.faces[f][c]], lowest);
+						}
 					}
-				std::vector<uint8_t> taken(numFaces, 0);
-				for (int ring = 0; ring < 3; ++ring) {
-					for (size_t f = 0; f < numFaces; ++f)
-						taken[f] = taken[f] || refLocal[faces[f][0]] != NO_ID || refLocal[faces[f][1]] != NO_ID || refLocal[faces[f][2]] != NO_ID;
-					if (ring < 2)
-						for (size_t f = 0; f < numFaces; ++f)
-							if (taken[f])
-								for (int c = 0; c < 3; ++c)
-									if (refLocal[faces[f][c]] == NO_ID)
-										refLocal[faces[f][c]] = kMarked;
+				} else {
+					// an island is named by its first face
+					std::vector<FIndex> island(numStageFaces), faceAt(numStageVertices, NO_ID);
+					std::iota(island.begin(), island.end(), FIndex(0));
+					const auto Find = [&](FIndex f) {
+						while (island[f] != f)
+							f = island[f] = island[island[f]];
+						return f;
+					};
+					for (const FIndex f : chunks[0])
+						for (int c = 0; c < 3; ++c) {
+							const VIndex v = stage.faces[f][c];
+							if (outline[v])
+								continue;
+							if (faceAt[v] == NO_ID) {
+								faceAt[v] = f;
+								continue;
+							}
+							const FIndex a = Find(f), b = Find(faceAt[v]);
+							island[std::max(a, b)] = std::min(a, b);
+						}
+					for (const FIndex f : chunks[0])
+						faceName[f] = Find(f);
 				}
-				std::vector<VIndex> refGlobal;
-				for (size_t f = 0; f < numFaces; ++f) {
-					if (!taken[f])
+				std::vector<std::pair<uint64_t, FIndex>> ordered(numPassFaces);
+				for (size_t i = 0; i < numPassFaces; ++i)
+					ordered[i] = {faceName[chunks[0][i]], chunks[0][i]};
+				std::sort(ordered.begin(), ordered.end());
+				chunks.assign(1, {});
+				for (size_t i = 0; i < numPassFaces; ++i) {
+					if (chunks.back().size() >= chunkFaces && ordered[i].first != ordered[i - 1].first)
+						chunks.emplace_back();
+					chunks.back().push_back(ordered[i].second);
+				}
+				for (std::vector<FIndex>& chunk : chunks)
+					std::sort(chunk.begin(), chunk.end());
+				// a vertex of two chunks is on the outline of both, and a seed of
+				// the next pass unless it is on the outline of the region too
+				joint.assign(numStageVertices, 0);
+				std::vector<uint32_t> chunkOf(numStageVertices, NO_ID);
+				for (size_t k = 0; k < chunks.size(); ++k)
+					for (const FIndex f : chunks[k])
+						for (int c = 0; c < 3; ++c) {
+							const VIndex v = stage.faces[f][c];
+							if (chunkOf[v] == NO_ID)
+								chunkOf[v] = static_cast<uint32_t>(k);
+							else if (chunkOf[v] != k && !outline[v])
+								joint[v] = outline[v] = 1;
+						}
+			}
+			// only the first pass leaves shared vertices to come back to
+			const bool chunked = first && chunks.size() > 1;
+#ifdef HALFMESH_TEST_HOOKS
+			(first ? result.numChunks : result.numJointChunks) = static_cast<unsigned>(chunks.size());
+#endif
+			const size_t numChunks = chunks.size();
+			std::vector<DecimatorPart> regionParts(numChunks);
+			std::vector<uint8_t> regionOk(numChunks, 0);
+			ParallelForPool(pool, numChunks, [&](size_t k) {
+				DecimatorPart& part = regionParts[k];
+				{
+					std::unordered_map<VIndex, VIndex> local;
+					for (const FIndex f : chunks[k]) {
+						Face face = stage.faces[f];
+						for (int c = 0; c < 3; ++c) {
+							const auto [it, added] = local.try_emplace(face[c], static_cast<VIndex>(part.vertexId.size()));
+							if (added)
+								part.vertexId.push_back(face[c]);
+							face[c] = it->second;
+						}
+						part.faces.push_back(face);
+						part.faceId.push_back(f);
+					}
+				}
+				const size_t numLocal = part.vertexId.size();
+				part.vertices.resize(numLocal);
+				part.bound.resize(numLocal);
+				part.quadrics.resize(numLocal);
+				part.lines.resize(stage.lines.empty() ? 0 : numLocal);
+				part.seed.resize(numLocal);
+				part.moved.resize(numLocal);
+				part.frozen.resize(numLocal);
+				if (!stage.chains.empty())
+					part.chainHead.assign(numLocal, NO_ID);
+				for (size_t i = 0; i < numLocal; ++i) {
+					const VIndex v = part.vertexId[i];
+					part.vertices[i] = stage.vertices[v];
+					part.bound[i] = stage.bound[v];
+					part.quadrics[i] = stage.quadrics[v];
+					if (!part.lines.empty())
+						part.lines[i] = stage.lines[v];
+					part.seed[i] = stage.seed[v];
+					part.moved[i] = stage.origin[v] == NO_ID;
+					part.frozen[i] = outline[v];
+					const auto chain = stage.chains.find(v);
+					if (chain == stage.chains.end())
 						continue;
-					Face face = faces[f];
-					for (int c = 0; c < 3; ++c) {
-						VIndex& index = refLocal[face[c]];
-						if (index >= kMarked) {
-							index = static_cast<VIndex>(refGlobal.size());
-							refGlobal.push_back(face[c]);
-						}
-						face[c] = index;
+					for (size_t n = chain->second.size(); n-- > 0;) {
+						part.chainPool.push_back(chain->second[n]);
+						part.chainPool.back().next = part.chainHead[i];
+						part.chainHead[i] = static_cast<uint32_t>(part.chainPool.size() - 1);
 					}
-					part.refFaces.push_back(face);
 				}
-				taken = std::vector<uint8_t>();
-				const size_t numRef = refGlobal.size();
-				part.refVertices.resize(numRef);
-				part.refTolerance.resize(numRef);
-				part.refSpent.resize(hasSpent ? numRef : 0);
-				part.ownedNext.assign(numRef, NO_ID);
-				for (size_t r = 0; r < numRef; ++r) {
-					const VIndex v = refGlobal[r];
-					part.refVertices[r] = vertices[v];
-					part.refTolerance[r] = tolerance[v];
-					if (hasSpent)
-						part.refSpent[r] = spent[v];
-				}
-				part.refIndex.resize(numLocal);
-				for (size_t i = 0; i < numLocal; ++i) {
-					const VIndex origin = stage.origin[part.vertexId[i]];
-					part.refIndex[i] = origin != NO_ID ? refLocal[origin] : NO_ID;
-				}
-				part.ownedHead.resize(part.faceId.size());
-				part.faceError.resize(part.faceId.size());
-				for (size_t i = 0; i < part.faceId.size(); ++i) {
-					// the list of the face, in the indices of this reference
-					uint32_t head = NO_ID;
-					for (VIndex r = stage.ownedHead[part.faceId[i]]; r != NO_ID; r = ownedNext[r]) {
-						uint32_t sample;
-						if (r < numVertices) {
-							sample = refLocal[r];
-						} else {
-							const std::array<VIndex, 3>& ends = ownedEdges[r - numVertices];
-							sample = static_cast<uint32_t>(numRef + part.ownedEdges.size());
-							part.ownedEdges.push_back({refLocal[ends[0]], refLocal[ends[1]], ends[2]});
-							part.ownedNext.push_back(NO_ID);
+				SetOptions(part);
+				if (distance) {
+					// The reference of the chunk: the faces of the working input at
+					// the vertices its faces stand for or still sit on, and two more
+					// rings, since a face is measured against what lies next to it
+					// too; in the order of the working input.
+					std::unordered_map<VIndex, VIndex> refLocal;
+					std::vector<VIndex> frontier;
+					const auto Mark = [&](VIndex v) {
+						if (refLocal.try_emplace(v, kMarked).second)
+							frontier.push_back(v);
+					};
+					for (size_t i = 0; i < numLocal; ++i)
+						if (stage.origin[part.vertexId[i]] != NO_ID)
+							Mark(stage.origin[part.vertexId[i]]);
+					for (const FIndex f : part.faceId)
+						for (VIndex r = stage.ownedHead[f]; r != NO_ID; r = ownedNext[r]) {
+							if (r < numVertices) {
+								Mark(r);
+								continue;
+							}
+							Mark(ownedEdges[r - numVertices][0]);
+							Mark(ownedEdges[r - numVertices][1]);
 						}
-						part.ownedNext[sample] = head;
-						head = sample;
+					std::vector<FIndex> taken;
+					for (int ring = 0; ring < 3; ++ring) {
+						for (const VIndex v : frontier)
+							taken.insert(taken.end(), atFaces.begin() + atStart[v], atFaces.begin() + atStart[v + 1]);
+						frontier.clear();
+						std::sort(taken.begin(), taken.end());
+						taken.erase(std::unique(taken.begin(), taken.end()), taken.end());
+						if (ring < 2)
+							for (const FIndex f : taken)
+								for (int c = 0; c < 3; ++c)
+									Mark(faces[f][c]);
 					}
-					part.ownedHead[i] = head;
-					part.faceError[i] = stage.faceError[part.faceId[i]];
+					std::vector<VIndex> refGlobal;
+					for (const FIndex f : taken) {
+						Face face = faces[f];
+						for (int c = 0; c < 3; ++c) {
+							// (a vertex of the last ring is met here first)
+							VIndex& index = refLocal.try_emplace(face[c], kMarked).first->second;
+							if (index == kMarked) {
+								index = static_cast<VIndex>(refGlobal.size());
+								refGlobal.push_back(face[c]);
+							}
+							face[c] = index;
+						}
+						part.refFaces.push_back(face);
+					}
+					taken = std::vector<FIndex>();
+					const size_t numRef = refGlobal.size();
+					part.refId = refGlobal;
+					part.refVertices.resize(numRef);
+					part.refTolerance.resize(numRef);
+					part.refSpent.resize(hasSpent ? numRef : 0);
+					part.ownedNext.assign(numRef, NO_ID);
+					for (size_t r = 0; r < numRef; ++r) {
+						const VIndex v = refGlobal[r];
+						part.refVertices[r] = vertices[v];
+						part.refTolerance[r] = tolerance[v];
+						if (hasSpent)
+							part.refSpent[r] = spent[v];
+					}
+					part.refIndex.resize(numLocal);
+					for (size_t i = 0; i < numLocal; ++i) {
+						const VIndex origin = stage.origin[part.vertexId[i]];
+						part.refIndex[i] = origin != NO_ID ? refLocal.at(origin) : NO_ID;
+					}
+					part.ownedHead.resize(part.faceId.size());
+					part.faceError.resize(part.faceId.size());
+					for (size_t i = 0; i < part.faceId.size(); ++i) {
+						// the list of the face, in the indices of this reference
+						uint32_t head = NO_ID;
+						for (VIndex r = stage.ownedHead[part.faceId[i]]; r != NO_ID; r = ownedNext[r]) {
+							uint32_t sample;
+							if (r < numVertices) {
+								sample = refLocal.at(r);
+							} else {
+								const std::array<VIndex, 3>& ends = ownedEdges[r - numVertices];
+								sample = static_cast<uint32_t>(numRef + part.ownedEdges.size());
+								part.ownedEdges.push_back({refLocal.at(ends[0]), refLocal.at(ends[1]), ends[2]});
+								part.ownedNext.push_back(NO_ID);
+							}
+							part.ownedNext[sample] = head;
+							head = sample;
+						}
+						part.ownedHead[i] = head;
+						part.faceError[i] = stage.faceError[part.faceId[i]];
+					}
+				} else if (hasSpent) {
+					part.tolerance.resize(numLocal);
+					part.spent.resize(numLocal);
+					// a survivor of round 1 holds what it merged; the rows are those of the stage
+					for (size_t i = 0; i < numLocal; ++i) {
+						part.tolerance[i] = stage.tolerance[part.vertexId[i]];
+						part.spent[i] = stage.spent[part.vertexId[i]];
+					}
 				}
-			} else if (hasSpent) {
-				part.tolerance.resize(numLocal);
-				part.spent.resize(numLocal);
-				// a survivor of round 1 holds what it merged; the rows are those of the stage
-				for (size_t i = 0; i < numLocal; ++i) {
-					part.tolerance[i] = stage.tolerance[part.vertexId[i]];
-					part.spent[i] = stage.spent[part.vertexId[i]];
+				regionOk[k] = DecimatePart(part);
+			});
+			// What the chunks leave, in their order; a chunk the structure refused
+			// stays as it was. A pass that ran in chunks is followed by another,
+			// which continues from what each vertex and face holds now.
+			std::vector<Face> regionFaces;
+			std::vector<FIndex> regionOrigin;
+			std::vector<float> regionError;
+			std::vector<VIndex> regionOwned;
+			std::vector<DecimatorPart::ChainPoint> chain;
+			size_t numRefused = 0;
+			for (size_t k = 0; k < numChunks; ++k) {
+				DecimatorPart& part = regionParts[k];
+				if (!regionOk[k]) {
+					++numRefused;
+					for (const FIndex f : chunks[k]) {
+						regionFaces.push_back(stage.faces[f]);
+						regionOrigin.push_back(stage.faceOrigin[f]);
+						if (distance) {
+							regionError.push_back(stage.faceError[f]);
+							regionOwned.push_back(stage.ownedHead[f]);
+						}
+					}
+					continue;
 				}
-			}
-			ownedNext = std::vector<VIndex>();
-			ownedEdges = std::vector<std::array<VIndex, 3>>();
-			if (DecimatePart(part)) {
 				maxRatio = std::max(maxRatio, part.maxRatio);
 				// the survivors go back into the slots their ids name; an outline
 				// vertex did not change, and may be there twice
@@ -862,42 +1035,107 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					// an outline vertex has faces on both sides: the larger error holds
 					if (!part.error.empty())
 						stage.error[v] = outline[v] ? std::max(stage.error[v], part.error[i]) : part.error[i];
+					if (chunked && !part.chainHead.empty()) {
+						// The open edge that leaves a vertex has its face in one
+						// chunk, and its list only grows: the longer one is the
+						// one that chunk left.
+						chain.clear();
+						for (uint32_t node = part.chainHead[i]; node != NO_ID; node = part.chainPool[node].next)
+							chain.push_back(part.chainPool[node]);
+						const auto held = stage.chains.find(v);
+						if (chain.size() > (held == stage.chains.end() ? 0 : held->second.size()))
+							stage.chains[v] = chain;
+					}
 					if (outline[v])
 						continue;
 					stage.vertices[v] = part.vertices[i];
 					stage.bound[v] = part.bound[i];
 					if (part.moved[i])
 						stage.origin[v] = NO_ID;
+					if (!chunked)
+						continue;
+					stage.quadrics[v] = part.quadrics[i];
+					if (!stage.lines.empty())
+						stage.lines[v] = part.lines[i];
+					if (!stage.spent.empty()) {
+						stage.tolerance[v] = part.tolerance[i];
+						stage.spent[v] = part.spent[i];
+					}
 				}
+				const size_t numRef = part.refId.size();
+				for (size_t i = 0; i < part.faces.size(); ++i) {
+					const Face& face = part.faces[i];
+					regionFaces.push_back(Face(part.vertexId[face[0]], part.vertexId[face[1]], part.vertexId[face[2]]));
+					regionOrigin.push_back(stage.faceOrigin[part.faceId[i]]);
+					if (!distance)
+						continue;
+					regionError.push_back(part.faceError[i]);
+					// the list of the face, in the indices of the working input again
+					VIndex head = NO_ID;
+					for (uint32_t r = chunked ? part.ownedHead[i] : uint32_t(NO_ID); r != NO_ID; r = part.ownedNext[r]) {
+						VIndex id;
+						if (r < numRef) {
+							id = part.refId[r];
+						} else {
+							const std::array<uint32_t, 3>& ends = part.ownedEdges[r - numRef];
+							id = static_cast<VIndex>(numVertices + ownedEdges.size());
+							ownedEdges.push_back({part.refId[ends[0]], part.refId[ends[1]], ends[2]});
+							ownedNext.push_back(NO_ID);
+						}
+						ownedNext[id] = head;
+						head = id;
+					}
+					regionOwned.push_back(head);
+				}
+			}
+			regionParts = std::vector<DecimatorPart>();
+			if (numRefused > 0)
+				REPORT_WARNING("Simplify: the half-edge structure refused {} of {} pieces of the region around the part borders; they are not decimated", numRefused, numChunks);
+			{
 				// faces: those outside the region, then the region's survivors
-				std::vector<FIndex> regionOrigin(part.faces.size());
-				for (size_t i = 0; i < part.faces.size(); ++i)
-					regionOrigin[i] = stage.faceOrigin[part.faceId[i]];
 				size_t kept = 0;
 				for (size_t f = 0; f < numStageFaces; ++f) {
 					if (inRegion[f])
 						continue;
 					stage.faces[kept] = stage.faces[f];
 					stage.faceOrigin[kept] = stage.faceOrigin[f];
-					if (distance)
+					if (distance) {
 						stage.faceError[kept] = stage.faceError[f];
+						stage.ownedHead[kept] = stage.ownedHead[f];
+					}
 					++kept;
 				}
-				stage.faces.resize(kept + part.faces.size());
-				stage.faceOrigin.resize(kept + part.faces.size());
-				if (distance)
-					stage.faceError.resize(kept + part.faces.size());
-				for (size_t i = 0; i < part.faces.size(); ++i) {
-					const Face& face = part.faces[i];
-					stage.faces[kept + i] = Face(part.vertexId[face[0]], part.vertexId[face[1]], part.vertexId[face[2]]);
-					stage.faceOrigin[kept + i] = regionOrigin[i];
-					if (distance)
-						stage.faceError[kept + i] = part.faceError[i];
+				stage.faces.resize(kept + regionFaces.size());
+				stage.faceOrigin.resize(kept + regionFaces.size());
+				if (distance) {
+					stage.faceError.resize(kept + regionFaces.size());
+					stage.ownedHead.resize(kept + regionFaces.size());
 				}
-			} else {
-				REPORT_WARNING("Simplify: the half-edge structure refused the region around the part borders; it is not decimated");
+				for (size_t i = 0; i < regionFaces.size(); ++i) {
+					stage.faces[kept + i] = regionFaces[i];
+					stage.faceOrigin[kept + i] = regionOrigin[i];
+					if (distance) {
+						stage.faceError[kept + i] = regionError[i];
+						stage.ownedHead[kept + i] = regionOwned[i];
+					}
+				}
 			}
-		}
+			if (!chunked)
+				return false;
+			bool any = false;
+			for (size_t v = 0; v < numStageVertices; ++v) {
+				stage.seed[v] = joint[v] && stage.bound[v] > 0;
+				any = any || stage.seed[v];
+			}
+			return any;
+		};
+		if (numSeeds > 0 && DecimateRegion(true))
+			DecimateRegion(false);
+		stage.chains.clear(); // nothing reads them after the last round
+		atStart = std::vector<FIndex>();
+		atFaces = std::vector<FIndex>();
+		ownedNext = std::vector<VIndex>();
+		ownedEdges = std::vector<std::array<VIndex, 3>>();
 		stage.quadrics = std::vector<Quadric>();
 		stage.lines = std::vector<Quadric>();
 		secondsRound2 = Seconds(round2Start);

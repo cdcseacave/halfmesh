@@ -25,6 +25,43 @@
 namespace halfmesh {
 namespace detail {
 
+// The lowest is concave and linear between the lines where two planes meet,
+// so it peaks at a corner, where such a line crosses a side, or where all
+// three planes meet.
+float HighestOfLowest(const float plane[3][3])
+{
+	const auto Lowest = [&](float w0, float w1, float w2) {
+		return std::min({plane[0][0] * w0 + plane[0][1] * w1 + plane[0][2] * w2, plane[1][0] * w0 + plane[1][1] * w1 + plane[1][2] * w2, plane[2][0] * w0 + plane[2][1] * w1 + plane[2][2] * w2});
+	};
+	float highest = std::max({Lowest(1, 0, 0), Lowest(0, 1, 0), Lowest(0, 0, 1)});
+	for (int from = 0; from < 3; ++from) {
+		const int to = (from + 1) % 3;
+		for (int i = 0; i < 3; ++i) {
+			const int j = (i + 1) % 3;
+			// planes i and j along the side from -> to
+			const float gap = plane[j][from] - plane[i][from];
+			const float closing = (plane[i][to] - plane[i][from]) - (plane[j][to] - plane[j][from]);
+			const float t = closing != 0 ? gap / closing : -1.f;
+			if (!(t > 0 && t < 1))
+				continue;
+			float weights[3] = {0, 0, 0};
+			weights[from] = 1 - t;
+			weights[to] = t;
+			highest = std::max(highest, Lowest(weights[0], weights[1], weights[2]));
+		}
+	}
+	// all three equal: two equations in the weights of corners 1 and 2
+	const float a1 = (plane[0][1] - plane[0][0]) - (plane[1][1] - plane[1][0]), a2 = (plane[0][2] - plane[0][0]) - (plane[1][2] - plane[1][0]), a0 = plane[1][0] - plane[0][0];
+	const float b1 = (plane[0][1] - plane[0][0]) - (plane[2][1] - plane[2][0]), b2 = (plane[0][2] - plane[0][0]) - (plane[2][2] - plane[2][0]), b0 = plane[2][0] - plane[0][0];
+	const float determinant = a1 * b2 - a2 * b1;
+	if (determinant != 0) {
+		const float w1 = (a0 * b2 - a2 * b0) / determinant, w2 = (a1 * b0 - a0 * b1) / determinant;
+		if (w1 > 0 && w2 > 0 && w1 + w2 < 1)
+			highest = std::max(highest, Lowest(1 - w1 - w2, w1, w2));
+	}
+	return highest;
+}
+
 namespace {
 
 typedef HalfMesh::Type Type;
@@ -101,6 +138,13 @@ constexpr float kShortestShare = 1.f / 32;
 // a reference vertex this close to the face that owned it, as a share of its
 // squared tolerance, looks no further for a closer face
 constexpr float kOwnerShare = 0.25f;
+// one new edge is cut no more often than this, and one new face likewise
+constexpr unsigned kMostCuts = 512;
+// a piece of a new face is not cut below this share of the tolerance
+constexpr float kSmallestPiece = 0.25f;
+// a new face at an open edge is tested whole once it is turned further than
+// this against the reference face nearest one of its corners (the cosine)
+constexpr float kCosTurned = 0.9659258f;
 
 // Two lines over [0,1] bound a distance from above: one starts at `from0` and
 // rises by `rise0` to the far end, the other starts at the far end at `from1`
@@ -263,6 +307,23 @@ class DistanceBound
 		const auto DistanceSq = [](const FanFace& face, const Vertex& q) {
 			return math::DistanceBetweenTriangleAndPointSquared<Type>(face.corner[0], face.corner[1], face.corner[2], q, nullptr);
 		};
+		// A point is no nearer to a face than to its plane, or to a sphere around
+		// it: a face that cannot beat the best so far is not measured. A little
+		// under, to stay a lower bound in floats.
+		for (FanFace& face : fan) {
+			if (!face.kept)
+				continue;
+			face.center = (face.corner[0] + face.corner[1] + face.corner[2]) / Type(3);
+			face.radius = std::sqrt(std::max({(face.corner[0] - face.center).squaredNorm(), (face.corner[1] - face.center).squaredNorm(), (face.corner[2] - face.center).squaredNorm()}));
+			const Vertex normal = (face.corner[1] - face.corner[0]).cross(face.corner[2] - face.corner[0]);
+			const Type length = normal.norm();
+			face.normal = length > 0 ? Vertex(normal / length) : Vertex(Vertex::Zero());
+		}
+		const auto NoNearerSq = [](const FanFace& face, const Vertex& q) {
+			const Vertex offset = q - face.center;
+			const Type least = std::max(std::abs(offset.dot(face.normal)), offset.norm() - face.radius);
+			return least > 0 ? least * least * Type(0.999) : Type(0);
+		};
 		for (Point& point : points) {
 			const Vertex q = Position(point.ref);
 			const float tolerance = SampleTolerance(point.ref);
@@ -274,7 +335,7 @@ class DistanceBound
 			}
 			if (owner == math::NO_ID || !(best <= kOwnerShare * tolerance))
 				for (uint32_t i = 0; i < fan.size(); ++i) {
-					if (!fan[i].kept || i == point.owner)
+					if (!fan[i].kept || i == point.owner || NoNearerSq(fan[i], q) >= best)
 						continue;
 					const float distanceSq = DistanceSq(fan[i], q);
 					if (distanceSq < best) {
@@ -310,7 +371,7 @@ class DistanceBound
 					float best = std::numeric_limits<float>::max();
 					uint32_t owner = math::NO_ID;
 					for (uint32_t i = 0; i < fan.size() && (owner == math::NO_ID || !(best <= kOwnerShare * tolerance)); ++i) {
-						if (!fan[i].kept)
+						if (!fan[i].kept || NoNearerSq(fan[i], at) >= best)
 							continue;
 						const float distanceSq = DistanceSq(fan[i], at);
 						if (distanceSq < best) {
@@ -333,33 +394,11 @@ class DistanceBound
 		// nearest the same reference face, or within the tolerance of one face,
 		// or close enough for their distances and its length to say so; any
 		// other piece is cut in two, down to a length at which the collapse is
-		// refused. Inside a new face the gap to the reference peaks at a vertex
-		// of one of the two surfaces or where their edges cross, which the edges
-		// and the test above cover.
-		float sampled = 0;
-		const auto Record = [&](float distance, uint32_t face, float toleranceSq) {
-			const Face& corners = reference.faces[face];
-			sampled = std::max(sampled, distance + (refSpent.empty() ? 0.f : std::max({refSpent[corners[0]], refSpent[corners[1]], refSpent[corners[2]]})));
-			if (toleranceSq > 0)
-				ratio = std::max(ratio, distance * distance / toleranceSq);
-		};
-		const auto Query = [&](const Vertex& at, uint32_t face, Hit& hit) {
-			const TriangleBVH::NearestNeighbor nearest = bvh->NearestPoint(at, reach, face);
-			if (!nearest.IsValid())
-				return false;
-			const Face& corners = reference.faces[nearest.idxFace];
-			hit.distance = nearest.dist;
-			hit.face = nearest.idxFace;
-			hit.toleranceSq = std::min({refTolerance[corners[0]], refTolerance[corners[1]], refTolerance[corners[2]]});
-			if (!(hit.distance * hit.distance <= hit.toleranceSq))
-				return false;
-			Record(hit.distance, hit.face, hit.toleranceSq);
-			return true;
-		};
-		const auto ToFaceSq = [&](uint32_t face, const Vertex& at) {
-			const Face& corners = reference.faces[face];
-			return math::DistanceBetweenTriangleAndPointSquared<Type>(reference.vertices[corners[0]], reference.vertices[corners[1]], reference.vertices[corners[2]], at, nullptr);
-		};
+		// refused. Inside a new face the gap to a reference that continues under
+		// it peaks at a vertex of one of the two surfaces or where their edges
+		// cross, which the edges and the test above cover; where the reference
+		// ends, a face may be tested itself, below.
+		sampled = 0;
 		// what is known about a vertex that stays where it is
 		const auto VertexHit = [&](VIndex v, Hit& hit) {
 			if (near[v] < 0) {
@@ -378,6 +417,7 @@ class DistanceBound
 		const auto SegmentWithin = [&](const Vertex& from, const Hit& hitFrom, const Vertex& to, const Hit& hitTo) {
 			segments.clear();
 			segments.push_back({from, to, hitFrom, hitTo});
+			unsigned cuts = 0;
 			while (!segments.empty()) {
 				const Segment segment = segments.back();
 				segments.pop_back();
@@ -405,7 +445,9 @@ class DistanceBound
 					Record(highest, hit1.face, toleranceSq);
 					continue;
 				}
-				if (!(length > shortest))
+				// a tolerance below the shortest piece is worth cutting down to; no
+				// cut proves anything about a tolerance of zero
+				if (!(length > (toleranceSq > 0 ? std::min(shortest, std::sqrt(toleranceSq)) : shortest)) || ++cuts > kMostCuts)
 					return false;
 				// cut where the bound is weakest, away from the ends
 				const Vertex middle = segment.x0 + (segment.x1 - segment.x0) * std::clamp(at, 0.25f, 0.75f);
@@ -439,6 +481,42 @@ class DistanceBound
 					return false;
 			}
 		}
+		// Along an open edge the reference ends, and a new face there that is
+		// turned against it may reach over the gap beyond, where nothing of the
+		// reference is close and no sample of it speaks: such a face is tested
+		// whole. The distance to one triangle is convex over a piece of the
+		// face, so it lies under the plane through its values at the corners,
+		// and the reference is no further than the lowest of the three planes
+		// the corners' faces give. A piece is within the tolerance once that
+		// says so, or once it is small enough for the distances at its corners
+		// to; any other piece is cut in two.
+		const bool survivorOpen = halfMesh.VIsBoundary(v0) || halfMesh.VIsBoundary(v1);
+		const auto FaceWithin = [&](const FanFace& entry) {
+			bool open = survivorOpen, turned = false;
+			for (int c = 0; c < 3; ++c)
+				open = open || (entry.ids[c] != math::NO_ID && halfMesh.VIsBoundary(entry.ids[c]));
+			if (!open)
+				return true;
+			pieces.clear();
+			pieces.emplace_back();
+			for (int c = 0; c < 3; ++c) {
+				Hit& hit = pieces[0].hit[c];
+				pieces[0].x[c] = entry.corner[c];
+				if (entry.ids[c] == math::NO_ID)
+					hit = hitSurvivor;
+				else if (!VertexHit(entry.ids[c], hit))
+					return false;
+				const Face& corners = reference.faces[hit.face];
+				const Vertex normal = (reference.vertices[corners[1]] - reference.vertices[corners[0]]).cross(reference.vertices[corners[2]] - reference.vertices[corners[0]]);
+				turned = turned || !(std::abs(normal.dot(entry.normal)) >= kCosTurned * normal.norm());
+			}
+			if (!turned)
+				return true;
+			return PiecesWithin();
+		};
+		for (const FanFace& entry : fan)
+			if (entry.kept && !FaceWithin(entry))
+				return false;
 		for (FanFace& entry : fan)
 			entry.error = std::max(entry.error, sampled);
 		survivorRef = source != math::NO_ID ? refIndex[source] : uint32_t(math::NO_ID);
@@ -497,6 +575,21 @@ class DistanceBound
 		part.faceId = std::move(ids);
 	}
 
+#ifdef HALFMESH_TEST_HOOKS
+	bool TriangleWithinForTest(const Vertex corners[3])
+	{
+		sampled = ratio = 0;
+		pieces.clear();
+		pieces.emplace_back();
+		for (int c = 0; c < 3; ++c) {
+			pieces[0].x[c] = corners[c];
+			if (!Query(corners[c], math::NO_ID, pieces[0].hit[c]))
+				return false;
+		}
+		return PiecesWithin();
+	}
+#endif
+
 	private:
 	struct FanFace
 	{
@@ -505,6 +598,9 @@ class DistanceBound
 		VIndex ids[3]; // NO_ID at the corner that moves
 		Vertex corner[3]; // after the collapse
 		float error;
+		// its plane and a sphere around it, after the collapse
+		Vertex normal, center;
+		Type radius;
 	};
 	struct Point
 	{
@@ -547,11 +643,96 @@ class DistanceBound
 		uint32_t face;
 		float toleranceSq; // the smallest of the face's vertices
 	};
+	// a distance measured from the output to a reference face
+	void Record(float distance, uint32_t face, float toleranceSq)
+	{
+		const Face& corners = reference.faces[face];
+		sampled = std::max(sampled, distance + (refSpent.empty() ? 0.f : std::max({refSpent[corners[0]], refSpent[corners[1]], refSpent[corners[2]]})));
+		if (toleranceSq > 0)
+			ratio = std::max(ratio, distance * distance / toleranceSq);
+	}
+	// the reference at a point, starting at `face`; false beyond the tolerance
+	bool Query(const Vertex& at, uint32_t face, Hit& hit)
+	{
+		const TriangleBVH::NearestNeighbor nearest = bvh->NearestPoint(at, reach, face);
+		if (!nearest.IsValid())
+			return false;
+		const Face& corners = reference.faces[nearest.idxFace];
+		hit.distance = nearest.dist;
+		hit.face = nearest.idxFace;
+		hit.toleranceSq = std::min({refTolerance[corners[0]], refTolerance[corners[1]], refTolerance[corners[2]]});
+		if (!(hit.distance * hit.distance <= hit.toleranceSq))
+			return false;
+		Record(hit.distance, hit.face, hit.toleranceSq);
+		return true;
+	}
+	float ToFaceSq(uint32_t face, const Vertex& at) const
+	{
+		const Face& corners = reference.faces[face];
+		return math::DistanceBetweenTriangleAndPointSquared<Type>(reference.vertices[corners[0]], reference.vertices[corners[1]], reference.vertices[corners[2]], at, nullptr);
+	}
 	struct Segment
 	{
 		Vertex x0, x1;
 		Hit hit0, hit1;
 	};
+	struct Piece
+	{
+		Vertex x[3];
+		Hit hit[3];
+	};
+	// whether every piece in `pieces`, a triangle with the reference known at
+	// its corners, lies within the tolerance of the reference
+	bool PiecesWithin()
+	{
+		unsigned cuts = 0;
+		while (!pieces.empty()) {
+			const Piece piece = pieces.back();
+			pieces.pop_back();
+			const Hit* hit = piece.hit;
+			if (hit[0].face == hit[1].face && hit[1].face == hit[2].face)
+				continue;
+			const float toleranceSq = std::min({hit[0].toleranceSq, hit[1].toleranceSq, hit[2].toleranceSq});
+			// the side opposite each corner; no point of a triangle is further
+			// from its nearest corner than the radius of the circle through
+			// the three, or than half its longest side when that one faces an
+			// obtuse corner
+			const float sideSq[3] = {(piece.x[2] - piece.x[1]).squaredNorm(), (piece.x[0] - piece.x[2]).squaredNorm(), (piece.x[1] - piece.x[0]).squaredNorm()};
+			const int longest = sideSq[0] >= sideSq[1] ? (sideSq[0] >= sideSq[2] ? 0 : 2) : (sideSq[1] >= sideSq[2] ? 1 : 2);
+			float away = std::sqrt(sideSq[longest]) / 2;
+			if (sideSq[longest] < sideSq[(longest + 1) % 3] + sideSq[(longest + 2) % 3]) {
+				const float areaSq = (piece.x[1] - piece.x[0]).cross(piece.x[2] - piece.x[0]).squaredNorm() / 4;
+				if (areaSq > 0)
+					away = std::sqrt(sideSq[0] * sideSq[1] * sideSq[2] / (16 * areaSq));
+			}
+			const float reachable = std::max({hit[0].distance, hit[1].distance, hit[2].distance}) + away;
+			if (reachable * reachable <= toleranceSq) {
+				for (int c = 0; c < 3; ++c)
+					Record(reachable, hit[c].face, toleranceSq);
+				continue;
+			}
+			float across[3][3];
+			for (int c = 0; c < 3; ++c)
+				for (int at = 0; at < 3; ++at)
+					across[c][at] = at == c ? hit[c].distance : std::sqrt(ToFaceSq(hit[c].face, piece.x[at]));
+			const float highest = HighestOfLowest(across);
+			if (highest * highest <= toleranceSq) {
+				for (int c = 0; c < 3; ++c)
+					Record(highest, hit[c].face, toleranceSq);
+				continue;
+			}
+			if (!(sideSq[longest] > kSmallestPiece * kSmallestPiece * toleranceSq) || ++cuts > kMostCuts)
+				return false;
+			const int from = (longest + 1) % 3, to = (longest + 2) % 3;
+			const Vertex middle = (piece.x[from] + piece.x[to]) / Type(2);
+			Hit hitMiddle;
+			if (!Query(middle, hit[from].face, hitMiddle))
+				return false;
+			pieces.push_back({{piece.x[longest], piece.x[from], middle}, {hit[longest], hit[from], hitMiddle}});
+			pieces.push_back({{piece.x[longest], middle, piece.x[to]}, {hit[longest], hitMiddle, hit[to]}});
+		}
+		return true;
+	}
 	DecimatorPart& part;
 	const HalfMesh& halfMesh;
 	std::vector<uint32_t>& faceSlot;
@@ -580,13 +761,32 @@ class DistanceBound
 	uint32_t leaving[2]{math::NO_ID, math::NO_ID};
 	std::vector<VIndex> wings, neighbors;
 	std::vector<Segment> segments;
+	std::vector<Piece> pieces;
 	std::vector<uint32_t> refStart, refNeighbors; // the neighbors of each reference vertex
 	float ratio{0};
+	float sampled{0}; // the largest distance the last Check() measured from the output
 	uint32_t survivorRef{math::NO_ID}, survivorHint{math::NO_ID};
 	float survivorNear{0};
 };
 
 } // namespace
+
+#ifdef HALFMESH_TEST_HOOKS
+bool TriangleWithinForTest(const std::vector<Vertex>& vertices, const std::vector<Face>& faces, float tolerance, const Vertex corners[3])
+{
+	DecimatorPart part;
+	part.vertices = vertices;
+	part.faces = faces;
+	part.vertexId.resize(vertices.size());
+	std::iota(part.vertexId.begin(), part.vertexId.end(), 0u);
+	part.refTolerance.assign(vertices.size(), tolerance * tolerance);
+	HalfMesh halfMesh;
+	if (!halfMesh.Build(static_cast<VIndex>(vertices.size()), part.faces))
+		return false;
+	std::vector<uint32_t> faceSlot;
+	return DistanceBound(part, halfMesh, faceSlot).TriangleWithinForTest(corners);
+}
+#endif
 
 DecimatorPart::Quadric LineQuadric(const Vertex& position, const Eigen::Matrix<real, 3, 1>& n, real weight)
 {
@@ -996,6 +1196,21 @@ bool Decimate(DecimatorPart& part)
 			else
 				queue.emplace(iEAdj, adjacent.cost);
 		}
+		if (!distanceBound)
+			continue;
+		// The faces at the neighbors changed too, and with them what the distance
+		// test of their other edges sees: one that was refused gets another try.
+		for (const VIndex neighbor : halfMesh.VAdjacentVertices(vertexMoved))
+			for (const EIndex iEAdj : halfMesh.VAdjacentEdges(neighbor)) {
+				if (queue.contains(iEAdj))
+					continue;
+				const VIndex jV0 = halfMesh.EFirstVertex(iEAdj), jV1 = halfMesh.ESecondVertex(iEAdj);
+				if (jV0 == vertexMoved || jV1 == vertexMoved)
+					continue;
+				const Candidate adjacent = Evaluate(iEAdj, jV0, jV1, quadrics[jV0] + quadrics[jV1]);
+				if (adjacent.valid)
+					queue.emplace(iEAdj, adjacent.cost);
+			}
 	}
 	part.faces.resize(halfMesh.FSize());
 	for (FIndex iF = 0; iF < halfMesh.FSize(); ++iF)

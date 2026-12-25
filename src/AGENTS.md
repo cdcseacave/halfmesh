@@ -39,9 +39,13 @@ The `Mesh` class is split across several TUs by concern:
   explanatory comments on the QEM math.
 - `Decimator.h` / `.cpp` — internal bounded QEM kernel on one manifold part
   (`detail::Decimate`): quadric and distance bounds, locks, open-boundary rule, shape
-  guards. Single-threaded.
+  guards. The distance bound (`DistanceBound`) samples the input against the new fan,
+  certifies each new edge against the reference BVH, and tests a turned face at an open
+  edge whole. Single-threaded.
 - `MeshSimplifyDriver.cpp` — `SimplifyArrays`: repair, locks and tolerances, one kernel on
-  the whole mesh or spatial parts in parallel plus a second round across their borders.
+  the whole mesh or spatial parts in parallel plus a second round across their borders
+  (`DecimateRegion`: chunks of the border strip in parallel, then the rings around the
+  vertices the chunks shared).
 - `MeshPiece.cpp` — `Mesh::DecimatePiece`: repair, hole closing, component removal and
   bounded `Simplify` as one call, carrying the per-vertex arguments through the stages.
 - `MeshRemesh.cpp` — `RemeshIsotropic` (flip/collapse/relocate/refine + fairing); parallel
