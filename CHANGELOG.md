@@ -11,13 +11,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - **Hole closing with a physical limit and masks:**
   `Mesh::CloseHoles(const CloseHolesParams&, CloseHolesResult*)`. Limits by
-  boundary edges, rim perimeter and rim bounding-box diagonal (a hole stays open
-  when any limit that is set is exceeded), `exclude` / `only` vertex masks,
-  `fill` (triangulate, refine, refine and fair), and per closed hole the added
-  faces and the rim. `CloseHoles(maxHoleEdges, holesFaces)` behaves as before.
+  boundary edges, rim perimeter and rim diameter, the distance of the two rim
+  vertices furthest apart (a hole stays open when any limit that is set is
+  exceeded), `exclude` / `only` vertex masks, `fill` (triangulate, refine,
+  refine and fair), `threads`, and per closed hole the added faces and the rim.
+  `CloseHoles(maxHoleEdges, holesFaces)` behaves as before.
   **Python:** `close_holes()` gained keyword-only `max_perimeter`,
   `max_diameter`, `exclude`, `only`, `fill` and `return_info`, and
-  `max_hole_edges` accepts `None` (no edge limit).
+  `max_hole_edges` accepts `None` (no edge limit); `threads` is set by
+  `decimate_piece()` and `finish_seam()` and not exposed on `close_holes()`.
 - **Component removal by area, with a keep mask:**
   `Mesh::RemoveSmallComponents(const ComponentParams&)` with `minFaces`,
   `minArea` and `keep`. **Python:** `remove_small_components()` gained
@@ -37,7 +39,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `TrackOrigins()` (`TracksOrigins()`, `ClearOrigins()`), name the source
   element of every output element. Every mutator keeps them: new elements are
   `NO_ID` and the pieces of a split face carry its origin. `RemeshIsotropic`
-  clears them and stops the tracking.
+  and `Load` clear them and stop the tracking.
 - **`Mesh::Simplify(const SimplifyParams&, SimplifyResult*)` and
   `SimplifyArrays`** (`Arrays.h`) with `target`, `vertexMaxError`, `locked`,
   `lockBoundary`, `lockBoundaryMask`, the shape guards `maxNormalChange`,
@@ -48,9 +50,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   borders by a second round, which is cut in turn: the pieces of the strip
   around the borders run in parallel with the vertices they share frozen, and a
   last pass goes around those vertices. `threads` changes the time, never the
-  result. **Python:** `simplify()`
+  result. A surviving vertex returns the smallest bound among its own and those
+  merged onto it, also when a mask locked it. **Python:** `simplify()`
   gained keyword-only `min_angle`, `max_normal_change`, `regularize` and
-  `threads`; `partFaces` is not exposed.
+  `threads`, which need a bound or a lock: without one the call raises
+  `ValueError` for a value other than the default, where the C++ warns and
+  ignores it; `partFaces` is not exposed.
 - **Distance bound:** `SimplifyParams::bound = ErrorBound::Distance` measures
   input and output against each other: input vertices and the quarter points of
   input edges against the new faces, and new edges along their whole length
@@ -65,13 +70,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `simplify(bound="distance")`.
 - **Spent error carried across passes:** `SimplifyParams::vertexError` in,
   `SimplifyResult::vertexError` and `maxError` out, so several passes together
-  stay within one bound. **Python:** `simplify(vertex_error=...)`;
+  stay within one bound. Under the distance bound the error returned at a
+  vertex covers every edge at it. **Python:** `simplify(vertex_error=...)`;
   `info["vertex_error"]` and `info["max_error"]`.
 - **`Mesh::DecimatePiece(const PieceParams&, PieceResult*)`:** `Repair`,
   `CloseHoles`, `RemoveSmallComponents` and the bounded `Simplify` in one call,
   with every per-vertex argument indexed by the input. A fill vertex takes the
   smallest positive bound of its hole's rim, and the repair stage does not weld.
-  **Python:** `decimate_piece()`.
+  `threads` bounds every stage. **Python:** `decimate_piece()`.
 - **Seam finish** of pieces decimated with their shared cut locked:
   `DecimatePiece` on the strip around the welded cut. **Python:**
   `finish_seam()`.
@@ -121,8 +127,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Known limits
 
-- **The `Quadric` bound is not a distance guarantee.** A thin fold can vanish
-  within it; `ErrorBound::Distance` is the measured bound.
+- **The `Quadric` bound is not a distance guarantee.** It is the mean squared
+  distance to the planes of the input faces merged at a vertex (the planes that
+  hold an open edge in place steer the collapses and are not part of it). A
+  thin fold can vanish within it; `ErrorBound::Distance` is the measured bound.
 - **The `Distance` bound is measured at samples and edges, not at every
   point.** The inside of an input face and an input edge between its quarter
   points are not measured, and the inside of a new face is tested only at an

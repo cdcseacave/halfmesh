@@ -59,8 +59,12 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 	// per closed hole, the bound of the vertices its fill added: until Simplify
 	// they carry an origin past the input's vertices that names their hole
 	std::vector<float> fillBounds;
-	BeginHalfEdgePipeline();
-	if (params.closeHoles) {
+	const bool removeComponents = params.components.minFaces > 0 || params.components.minArea > 0;
+	// a half-edge build nothing uses is wasted, and there is none without faces
+	const bool pipeline = !faces.empty() && (params.closeHoles || removeComponents);
+	if (pipeline)
+		BeginHalfEdgePipeline();
+	if (pipeline && params.closeHoles) {
 		CloseHolesParams holes = params.holes;
 		const std::vector<uint8_t> exclude = Mask(params.holes.exclude), only = Mask(params.holes.only);
 		holes.exclude = exclude;
@@ -83,13 +87,14 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 			}
 		}
 	}
-	if (params.components.minFaces > 0 || params.components.minArea > 0) {
+	if (pipeline && removeComponents) {
 		ComponentParams components = params.components;
 		const std::vector<uint8_t> keep = Mask(params.components.keep);
 		components.keep = keep;
 		componentsRemoved = RemoveSmallComponents(components);
 	}
-	EndHalfEdgePipeline();
+	if (pipeline)
+		EndHalfEdgePipeline();
 	SimplifyParams staged = simplify;
 	const auto Values = [this, numInput, &fillBounds](std::span<const float> input, bool bound) {
 		std::vector<float> values;

@@ -29,22 +29,27 @@ struct DecimatorPart
 	std::vector<HalfMesh::Vertex> vertices;
 	std::vector<HalfMesh::Face> faces;
 	// collapse bound per vertex, a squared distance; zero, negative or NaN locks.
-	// A survivor takes the smaller bound of the two vertices it merges.
+	// A survivor takes the smaller bound of the two vertices it merges. A locked
+	// vertex given a negative bound stands for its opposite: it stays locked and
+	// ends at minus the smallest bound among its own and what merged onto it.
 	std::vector<float> bound;
-	// plane quadric per vertex. Empty: built here from the faces, open edges
-	// included. Given: used as they are, which continues an earlier run exactly.
+	// plane quadric per vertex, what the bound reads. Empty: built here from the
+	// faces. Given: used as they are, which continues an earlier run exactly.
 	std::vector<Quadric> quadrics;
-	// regularizer per vertex, built and continued with `quadrics`: the squared
+	// What orders the collapses and places the new vertex without being part of
+	// the bound, per vertex, built and continued with `quadrics`. The plane
+	// through each open edge across its face, which keeps the edge from sliding
+	// inward: where that edge may go is the open-boundary rule's to say, and in
+	// the bound it would outweigh the faces. And the regularizer, the squared
 	// distance to the line through the vertex along its normal, which prices the
-	// motion inside the surface that the plane quadrics leave free. It orders the
-	// collapses and places the new vertex; the bound never reads it.
+	// motion inside the surface that the plane quadrics leave free.
 	std::vector<Quadric> lines;
 	// when not empty, only the edges with a marked endpoint start as candidates;
 	// the edges a collapse changes join them as usual. Input only.
 	std::vector<uint8_t> seed;
 	// caller's id per vertex. A survivor that ends exactly where one of its two
 	// vertices was takes that vertex's id and `moved`; any other survivor keeps
-	// one of the two ids and is marked moved.
+	// one of the two ids and is marked moved. `moved` empty on input: none has.
 	std::vector<uint32_t> vertexId;
 	std::vector<uint8_t> moved;
 	// caller's id per face; a collapse only removes faces
@@ -121,7 +126,7 @@ struct DecimatorPart
 };
 
 // Collapse edges in order of quadric error while the mean squared distance of
-// the new position to the planes of the merged quadric stays within the edge's
+// the new position to the planes of the merged faces stays within the edge's
 // bound, or with `distance` while both surfaces stay within the tolerance of
 // each other. Two interior vertices merge at the optimal point of their quadric; a
 // locked or open-edge vertex keeps its place and takes the other. Single-threaded. Returns false, with the part untouched, when the
@@ -131,6 +136,14 @@ bool Decimate(DecimatorPart& part);
 // The regularizer of one vertex: `weight` times the squared distance to the line
 // through `position` along the unit vector `normal`.
 DecimatorPart::Quadric LineQuadric(const HalfMesh::Vertex& position, const Eigen::Matrix<real, 3, 1>& normal, real weight);
+
+// The plane of a face, and in `normal` its normal with the length of twice its
+// area; a face without area gives nothing.
+DecimatorPart::Quadric PlaneQuadric(const HalfMesh::Vertex& a, const HalfMesh::Vertex& b, const HalfMesh::Vertex& c, Eigen::Matrix<real, 3, 1>& normal);
+
+// The weighted plane through the open edge tail -> head, perpendicular to its
+// face, whose normal is given at any length.
+DecimatorPart::Quadric OpenEdgeQuadric(const HalfMesh::Vertex& tail, const HalfMesh::Vertex& head, const Eigen::Matrix<real, 3, 1>& faceNormal);
 
 // Three planes over a triangle, each given by its values at the three corners:
 // `plane[i][c]` is plane i at corner c. Returns the largest value the lowest of

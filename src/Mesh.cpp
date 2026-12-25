@@ -49,6 +49,7 @@ void Mesh::ReleaseOptional()
 	faceTexblobs = std::vector<TexIndex>();
 	texturesDiffuse = std::vector<Image3u>();
 	vertexFaces = std::vector<VertexFaces>();
+	ClearOrigins();
 }
 
 Mesh::TexLayout Mesh::ClassifyTexLayout() const

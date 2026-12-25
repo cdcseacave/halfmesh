@@ -74,7 +74,8 @@ The `Mesh` class is split across several TUs by concern:
 - `TriangleBVH.cpp` — binned-SAH BVH build with a bounded traversal stack; nearest-point/ray
   queries take an optional `max_dist` bound and `NearestPoint` a `hint_face` warm start.
 - `ParallelFor.h` — internal shared parallel-for pool helper (`ParallelForPool`) used by the
-  parallel phases above.
+  parallel phases above, and `ParallelForEach` for items of uneven cost (one index at a
+  time, so a long item does not hold back the rest of a block).
 - `ChartFlattenCache.h` — internal flip-repair→`ParametrizeCharts` flatten-artifact
   bridge (cache keyed by chart face-identity); consumed inside `GenerateAtlas` /
   `Parametrize` only.

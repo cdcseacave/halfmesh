@@ -1808,6 +1808,77 @@ TEST(SimplifyDistance, ABoundFarBelowTheEdgeLengthFlattensAPlane)
 	EXPECT_LE(DeviationFrom(mesh, input).edges, 1e-3 * 1.001);
 }
 
+// What a run reports as spent at a vertex covers how far the edges at it are
+// from the input, whatever happened to their faces since they were measured:
+// the next pass takes it from the bound of what it finds there.
+TEST(SimplifyDistance, TheErrorReportedCoversTheEdgesOfTheVertex)
+{
+	// under a bound this short most faces outlive several collapses around them
+	const Mesh input = BumpySphere(7);
+	const std::vector<float> bound(input.vertices.size(), 1e-7f);
+	for (const bool parts : {false, true}) {
+		SCOPED_TRACE(parts);
+		Mesh::SimplifyParams params = PartitionedParams(bound, 1);
+		params.bound = ErrorBound::Distance;
+		if (!parts)
+			params.partFaces = 1u << 30;
+		const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		ASSERT_LT(output.faces.size(), input.faces.size() / 2);
+		const TriangleBVH bvh(input);
+		size_t numShort = 0;
+		double worst = 0;
+		for (const Mesh::Face& face : output.faces)
+			for (int c = 0; c < 3; ++c) {
+				const Mesh::VIndex from = face[c], to = face[(c + 1) % 3];
+				const double reported = std::sqrt(std::min(output.vertexError[from], output.vertexError[to]));
+				for (int step = 0; step <= 8; ++step) {
+					const Mesh::Vertex at = output.vertices[from] + (output.vertices[to] - output.vertices[from]) * (step / 8.f);
+					const double away = bvh.NearestPoint(at).dist;
+					if (away > reported * 1.001 + 1e-7) {
+						++numShort;
+						worst = std::max(worst, away - reported);
+					}
+				}
+			}
+		EXPECT_EQ(numShort, 0u) << "short by up to " << worst;
+	}
+}
+
+// A vertex locked by a mask stands for what merged onto it like any survivor,
+// and is no longer locked in a pass that follows: it reports the tightest
+// bound. One locked by its own bound reports that.
+TEST(SimplifyParams, ALockedVertexReportsTheTightestBoundMergedOntoIt)
+{
+	const unsigned n = 8;
+	const Mesh input = corpus::GridPlane(n);
+	const Mesh::VIndex middle = (n / 2) * (n + 1) + n / 2, corner = 0;
+	std::vector<float> bound(input.vertices.size(), 1.f);
+	bound[middle] = 4.f;
+	bound[corner] = 0.f;
+	std::vector<uint8_t> locked(input.vertices.size(), 0);
+	locked[middle] = 1;
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.locked = locked;
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	ASSERT_LT(output.faces.size(), input.faces.size() / 4);
+	bool foundMiddle = false, foundCorner = false;
+	for (size_t v = 0; v < output.vertices.size(); ++v) {
+		if (output.vertexOrigins[v] == middle) {
+			foundMiddle = true;
+			EXPECT_EQ(output.vertices[v], input.vertices[middle]);
+			EXPECT_EQ(output.vertexMaxError[v], 1.f);
+		} else if (output.vertexOrigins[v] == corner) {
+			foundCorner = true;
+			EXPECT_EQ(output.vertexMaxError[v], 0.f);
+		} else {
+			EXPECT_EQ(output.vertexMaxError[v], 1.f);
+		}
+	}
+	EXPECT_TRUE(foundMiddle);
+	EXPECT_TRUE(foundCorner);
+}
+
 // The second round runs in chunks and comes back for the vertices they shared:
 // an open outline that crosses parts and chunks is held as in one piece, for
 // any thread count, and the cut costs next to nothing in faces.
@@ -2130,6 +2201,43 @@ TEST(DecimatePiece, FinishesTheSeamOfTwoPieces)
 		EXPECT_LE(value, boundSq * 1.001f);
 	EXPECT_TRUE(joined.BuildHalfEdges());
 	EXPECT_TRUE(joined.ValidateHalfMesh());
+}
+
+TEST(DecimatePiece, WithoutHolesAndComponentsEqualsSimplify)
+{
+	const Mesh input = PieceWithDefects(40, 9);
+	const std::vector<float> bound(input.vertices.size(), 4e-6f);
+	Mesh::PieceParams params;
+	params.closeHoles = false;
+	params.simplify.vertexMaxError = bound;
+	Mesh piece = input, simplified = input;
+	piece.DecimatePiece(params);
+	// the piece's repair drops the vertices no face uses, as Simplify does
+	simplified.Simplify(params.simplify);
+	EXPECT_LT(piece.faces.size(), input.faces.size());
+	ExpectSameMesh(piece, simplified);
+	EXPECT_TRUE(piece.BuildHalfEdges());
+	EXPECT_TRUE(piece.ValidateHalfMesh());
+}
+
+TEST(DecimatePiece, AcceptsAMeshWithoutFaces)
+{
+	for (const bool drop : {true, false}) {
+		SCOPED_TRACE(drop);
+		Mesh piece;
+		piece.vertices = {Mesh::Vertex(0, 0, 0), Mesh::Vertex(1, 0, 0), Mesh::Vertex(0, 1, 0)};
+		const std::vector<float> bound(piece.vertices.size(), 4e-6f);
+		Mesh::PieceParams params;
+		params.repair.dropUnreferencedVertices = drop;
+		params.components.minFaces = 8;
+		params.simplify.vertexMaxError = bound;
+		Mesh::PieceResult result;
+		piece.DecimatePiece(params, &result);
+		EXPECT_TRUE(piece.faces.empty());
+		EXPECT_EQ(piece.vertices.size(), drop ? 0u : 3u);
+		EXPECT_EQ(result.holesClosed, 0u);
+		EXPECT_EQ(result.componentsRemoved, 0u);
+	}
 }
 
 } // namespace

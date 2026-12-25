@@ -121,6 +121,39 @@ def test_simplify_rejects_bad_bound_arguments(kwargs, match):
         hm.simplify(v, f, 0.5 if "vertex_max_error" not in kwargs else 1.0, **kwargs)
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [dict(min_angle=10.0), dict(max_normal_change=30.0), dict(regularize=0.0), dict(threads=2)],
+)
+def test_simplify_rejects_guard_arguments_without_a_bound_or_lock(kwargs):
+    v, f = _wavy_grid(16)
+    with pytest.raises(ValueError, match="apply only to a call with vertex_max_error or a lock"):
+        hm.simplify(v, f, 0.5, **kwargs)
+    # spelled out at their defaults they say nothing
+    assert len(hm.simplify(v, f, 0.5, min_angle=5.0, max_normal_change=75.0, regularize=1e-3, threads=0)[1]) < len(f)
+
+
+def test_simplify_locked_vertex_returns_the_tightest_bound_merged_onto_it():
+    # a flat 9 x 9 grid: everything collapses onto the corners and the locked middle
+    n = 9
+    xs, ys = np.meshgrid(np.arange(n), np.arange(n))
+    v = np.stack([xs, ys, np.zeros_like(xs)], axis=-1).reshape(-1, 3).astype(np.float32)
+    i = (np.arange(n - 1)[:, None] * n + np.arange(n - 1)[None, :]).ravel()
+    f = np.concatenate([np.stack([i, i + 1, i + n], 1), np.stack([i + 1, i + n + 1, i + n], 1)]).astype(np.uint32)
+    middle = (n // 2) * n + n // 2
+    bound = np.ones(len(v), np.float32)
+    bound[middle] = 4.0
+    bound[0] = 0.0  # locked by its own bound
+    locked = np.zeros(len(v), bool)
+    locked[middle] = True
+    ov, of, info = hm.simplify(v, f, vertex_max_error=bound, locked=locked, return_info=True)
+    assert len(of) < len(f) // 4
+    out = {int(origin): k for k, origin in enumerate(info["vertex_map"])}
+    assert np.array_equal(ov[out[middle]], v[middle])
+    assert info["vertex_max_error"][out[middle]] == 1.0
+    assert info["vertex_max_error"][out[0]] == 0.0
+
+
 def _smallest_angle(v, f):
     p = v[f].astype(np.float64)
     worst = 180.0

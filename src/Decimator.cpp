@@ -30,36 +30,66 @@ namespace detail {
 // three planes meet.
 float HighestOfLowest(const float plane[3][3])
 {
-	const auto Lowest = [&](float w0, float w1, float w2) {
+	// in doubles: the crossings divide by differences of nearly equal values
+	const auto Lowest = [&](double w0, double w1, double w2) {
 		return std::min({plane[0][0] * w0 + plane[0][1] * w1 + plane[0][2] * w2, plane[1][0] * w0 + plane[1][1] * w1 + plane[1][2] * w2, plane[2][0] * w0 + plane[2][1] * w1 + plane[2][2] * w2});
 	};
-	float highest = std::max({Lowest(1, 0, 0), Lowest(0, 1, 0), Lowest(0, 0, 1)});
+	double highest = std::max({Lowest(1, 0, 0), Lowest(0, 1, 0), Lowest(0, 0, 1)});
 	for (int from = 0; from < 3; ++from) {
 		const int to = (from + 1) % 3;
 		for (int i = 0; i < 3; ++i) {
 			const int j = (i + 1) % 3;
 			// planes i and j along the side from -> to
-			const float gap = plane[j][from] - plane[i][from];
-			const float closing = (plane[i][to] - plane[i][from]) - (plane[j][to] - plane[j][from]);
-			const float t = closing != 0 ? gap / closing : -1.f;
+			const double gap = double(plane[j][from]) - plane[i][from];
+			const double closing = (double(plane[i][to]) - plane[i][from]) - (double(plane[j][to]) - plane[j][from]);
+			const double t = closing != 0 ? gap / closing : -1.0;
 			if (!(t > 0 && t < 1))
 				continue;
-			float weights[3] = {0, 0, 0};
+			double weights[3] = {0, 0, 0};
 			weights[from] = 1 - t;
 			weights[to] = t;
 			highest = std::max(highest, Lowest(weights[0], weights[1], weights[2]));
 		}
 	}
 	// all three equal: two equations in the weights of corners 1 and 2
-	const float a1 = (plane[0][1] - plane[0][0]) - (plane[1][1] - plane[1][0]), a2 = (plane[0][2] - plane[0][0]) - (plane[1][2] - plane[1][0]), a0 = plane[1][0] - plane[0][0];
-	const float b1 = (plane[0][1] - plane[0][0]) - (plane[2][1] - plane[2][0]), b2 = (plane[0][2] - plane[0][0]) - (plane[2][2] - plane[2][0]), b0 = plane[2][0] - plane[0][0];
-	const float determinant = a1 * b2 - a2 * b1;
+	const auto Rise = [&](int i, int c) { return double(plane[i][c]) - plane[i][0]; };
+	const double a1 = Rise(0, 1) - Rise(1, 1), a2 = Rise(0, 2) - Rise(1, 2), a0 = double(plane[1][0]) - plane[0][0];
+	const double b1 = Rise(0, 1) - Rise(2, 1), b2 = Rise(0, 2) - Rise(2, 2), b0 = double(plane[2][0]) - plane[0][0];
+	const double determinant = a1 * b2 - a2 * b1;
 	if (determinant != 0) {
-		const float w1 = (a0 * b2 - a2 * b0) / determinant, w2 = (a1 * b0 - a0 * b1) / determinant;
+		const double w1 = (a0 * b2 - a2 * b0) / determinant, w2 = (a1 * b0 - a0 * b1) / determinant;
 		if (w1 > 0 && w2 > 0 && w1 + w2 < 1)
 			highest = std::max(highest, Lowest(1 - w1 - w2, w1, w2));
 	}
-	return highest;
+	return static_cast<float>(highest);
+}
+
+// The planes are set up in doubles: the offset of a plane is as large as the
+// mesh is far from the origin, and squared in the quadric.
+DecimatorPart::Quadric PlaneQuadric(const HalfMesh::Vertex& a, const HalfMesh::Vertex& b, const HalfMesh::Vertex& c, Eigen::Matrix<real, 3, 1>& normal)
+{
+	typedef Eigen::Matrix<real, 3, 1> Vector;
+	const Vector origin = a.cast<real>();
+	normal = (b.cast<real>() - origin).cross(c.cast<real>() - origin);
+	const real lenSq = normal.squaredNorm();
+	if (!(lenSq > 0))
+		return DecimatorPart::Quadric(0, 0, 0, 0);
+	const Vector unit = normal / std::sqrt(lenSq);
+	return DecimatorPart::Quadric(unit.x(), unit.y(), unit.z(), -unit.dot(origin));
+}
+
+DecimatorPart::Quadric OpenEdgeQuadric(const HalfMesh::Vertex& tail, const HalfMesh::Vertex& head, const Eigen::Matrix<real, 3, 1>& faceNormal)
+{
+	// weight of the plane against one face plane, as a factor on its normal
+	constexpr real kOpenEdgeMultiplier = 3;
+	typedef Eigen::Matrix<real, 3, 1> Vector;
+	const Vector at = head.cast<real>();
+	const Vector across = (at - tail.cast<real>()).cross(faceNormal);
+	const real lenSq = across.squaredNorm();
+	if (!(lenSq > 0))
+		return DecimatorPart::Quadric(0, 0, 0, 0);
+	const Vector normal = across * (kOpenEdgeMultiplier / std::sqrt(lenSq));
+	return DecimatorPart::Quadric(normal.x(), normal.y(), normal.z(), -normal.dot(at));
 }
 
 namespace {
@@ -72,56 +102,43 @@ typedef HalfMesh::FIndex FIndex;
 typedef HalfMesh::EIndex EIndex;
 typedef HalfMesh::HIndex HIndex;
 typedef DecimatorPart::Quadric Quadric;
-typedef Mesh::Normal Normal;
 
-// weight of the virtual plane that keeps an open edge from sliding inward
-constexpr float kDiscontinuityMultiplier = 3;
-
-// The sum of the plane quadrics of every incident face, plus one weighted plane
-// through each open edge, perpendicular to its face. Faces and half-edges are
-// visited in index order: the summation order is part of the result.
+// `quadrics`: the sum of the plane quadrics of every incident face. `lines`:
+// what orders and places without being part of the bound, the plane through
+// each open edge and the regularizer. Faces and half-edges are visited in
+// index order: the summation order is part of the result.
 void BuildQuadrics(const HalfMesh& halfMesh, const std::vector<Vertex>& vertices, std::vector<Quadric>& quadrics, std::vector<Quadric>& lines, float regularize)
 {
+	typedef Eigen::Matrix<real, 3, 1> Vector;
 	quadrics.assign(vertices.size(), Quadric(0, 0, 0, 0));
+	lines.assign(vertices.size(), Quadric(0, 0, 0, 0));
 	// area-weighted normal and face count per vertex, for the regularizer
-	std::vector<Eigen::Matrix<real, 3, 1>> normals(regularize > 0 ? vertices.size() : 0, Eigen::Matrix<real, 3, 1>::Zero());
+	std::vector<Vector> normals(regularize > 0 ? vertices.size() : 0, Vector::Zero());
 	std::vector<uint32_t> degrees(normals.size(), 0);
 	const FIndex numFaces = halfMesh.FSize();
 	for (FIndex iF = 0; iF < numFaces; ++iF) {
 		const Face face = halfMesh.F(iF);
-		const Normal rawNormal = Mesh::ComputeTriangleNormal(vertices[face[0]], vertices[face[1]], vertices[face[2]]);
-		const Type lenSq = rawNormal.squaredNorm();
-		Normal normal = Normal::Zero();
-		Quadric q(0, 0, 0, 0);
-		if (lenSq > 0) {
-			normal = rawNormal / std::sqrt(lenSq);
-			q = Quadric(normal.x(), normal.y(), normal.z(), -normal.dot(vertices[face(0)]));
-		}
+		Vector normal;
+		const Quadric q = PlaneQuadric(vertices[face[0]], vertices[face[1]], vertices[face[2]], normal);
 		for (HIndex iHe : halfMesh.FAdjacentHalfedges(iF)) {
 			const VIndex iV0 = halfMesh.HeTailVertex(iHe);
 			quadrics[iV0] += q;
 			if (!normals.empty()) {
-				normals[iV0] += rawNormal.cast<real>();
+				normals[iV0] += normal;
 				++degrees[iV0];
 			}
 			if (!halfMesh.EHeIsBoundary(iHe))
 				continue;
 			const VIndex iV1 = halfMesh.HeHeadVertex(iHe);
-			const Normal rawDisc = (vertices[iV1] - vertices[iV0]).cross(normal);
-			const Type discLenSq = rawDisc.squaredNorm();
-			if (!(discLenSq > 0))
-				continue;
-			const Normal discNormal = (rawDisc / std::sqrt(discLenSq)) * kDiscontinuityMultiplier;
-			const Quadric qDiscontinuity(discNormal.x(), discNormal.y(), discNormal.z(), -discNormal.dot(vertices[iV1]));
-			quadrics[iV0] += qDiscontinuity;
-			quadrics[iV1] += qDiscontinuity;
+			const Quadric open = OpenEdgeQuadric(vertices[iV0], vertices[iV1], normal);
+			lines[iV0] += open;
+			lines[iV1] += open;
 		}
 	}
-	lines.assign(normals.size(), Quadric(0, 0, 0, 0));
 	for (size_t v = 0; v < normals.size(); ++v) {
 		const real length = normals[v].norm();
 		if (length > 0)
-			lines[v] = LineQuadric(vertices[v], normals[v] / length, real(regularize) * degrees[v]);
+			lines[v] += LineQuadric(vertices[v], normals[v] / length, real(regularize) * degrees[v]);
 	}
 }
 
@@ -412,6 +429,8 @@ class DistanceBound
 			hit.distance = near[v];
 			hit.face = hint[v];
 			hit.toleranceSq = std::min({refTolerance[corners[0]], refTolerance[corners[1]], refTolerance[corners[2]]});
+			// measured before, and still what the faces around it stand at
+			Record(hit.distance, hit.face, hit.toleranceSq);
 			return true;
 		};
 		const auto SegmentWithin = [&](const Vertex& from, const Hit& hitFrom, const Vertex& to, const Hit& hitTo) {
@@ -445,12 +464,21 @@ class DistanceBound
 					Record(highest, hit1.face, toleranceSq);
 					continue;
 				}
+				// cut where the bound is weakest, away from the ends
+				const Vertex middle = segment.x0 + (segment.x1 - segment.x0) * std::clamp(at, 0.25f, 0.75f);
+				// Up to the cut the piece is as near the first end's face as its two
+				// ends are, and beyond it as near the other's: with the cut within
+				// the tolerance of both there is nothing left to ask.
+				const float to0 = std::max(hit0.distance, std::sqrt(ToFaceSq(hit0.face, middle))), to1 = std::max(hit1.distance, std::sqrt(ToFaceSq(hit1.face, middle)));
+				if (to0 * to0 <= toleranceSq && to1 * to1 <= toleranceSq) {
+					Record(to0, hit0.face, toleranceSq);
+					Record(to1, hit1.face, toleranceSq);
+					continue;
+				}
 				// a tolerance below the shortest piece is worth cutting down to; no
 				// cut proves anything about a tolerance of zero
 				if (!(length > (toleranceSq > 0 ? std::min(shortest, std::sqrt(toleranceSq)) : shortest)) || ++cuts > kMostCuts)
 					return false;
-				// cut where the bound is weakest, away from the ends
-				const Vertex middle = segment.x0 + (segment.x1 - segment.x0) * std::clamp(at, 0.25f, 0.75f);
 				Hit hitMiddle;
 				if (!Query(middle, hit0.face, hitMiddle))
 					return false;
@@ -542,9 +570,16 @@ class DistanceBound
 		for (const uint32_t r : leaving)
 			if (r != math::NO_ID)
 				present[r] = 0;
+		// A face keeps what it held: its third edge is where it was and is not
+		// measured again. The faces that go leave theirs to the faces that
+		// stay, which take over their edges.
+		float left = 0;
+		for (const FanFace& entry : fan)
+			if (!entry.kept)
+				left = std::max(left, faceError[entry.slot]);
 		for (const FanFace& entry : fan)
 			if (entry.kept)
-				faceError[entry.slot] = entry.error;
+				faceError[entry.slot] = std::max({faceError[entry.slot], entry.error, left});
 		part.maxRatio = std::max(part.maxRatio, ratio);
 	}
 
@@ -699,11 +734,14 @@ class DistanceBound
 			// obtuse corner
 			const float sideSq[3] = {(piece.x[2] - piece.x[1]).squaredNorm(), (piece.x[0] - piece.x[2]).squaredNorm(), (piece.x[1] - piece.x[0]).squaredNorm()};
 			const int longest = sideSq[0] >= sideSq[1] ? (sideSq[0] >= sideSq[2] ? 0 : 2) : (sideSq[1] >= sideSq[2] ? 1 : 2);
-			float away = std::sqrt(sideSq[longest]) / 2;
+			const float half = std::sqrt(sideSq[longest]) / 2;
+			float away = half;
 			if (sideSq[longest] < sideSq[(longest + 1) % 3] + sideSq[(longest + 2) % 3]) {
-				const float areaSq = (piece.x[1] - piece.x[0]).cross(piece.x[2] - piece.x[0]).squaredNorm() / 4;
+				// in doubles: the product of the three sides leaves the range of a
+				// float for a small or a large triangle; never below half the side
+				const double areaSq = (piece.x[1] - piece.x[0]).cast<double>().cross((piece.x[2] - piece.x[0]).cast<double>()).squaredNorm() / 4;
 				if (areaSq > 0)
-					away = std::sqrt(sideSq[0] * sideSq[1] * sideSq[2] / (16 * areaSq));
+					away = std::max(half, static_cast<float>(std::sqrt(double(sideSq[0]) * sideSq[1] * sideSq[2] / (16 * areaSq))));
 			}
 			const float reachable = std::max({hit[0].distance, hit[1].distance, hit[2].distance}) + away;
 			if (reachable * reachable <= toleranceSq) {
@@ -810,7 +848,8 @@ bool Decimate(DecimatorPart& part)
 	ASSERT(part.frozen.empty() || part.frozen.size() == numVertices);
 	ASSERT(part.chainHead.empty() || part.chainHead.size() == numVertices);
 	ASSERT(part.faceId.size() == part.faces.size());
-	part.moved.assign(numVertices, 0);
+	if (part.moved.empty())
+		part.moved.assign(numVertices, 0);
 	if (part.faces.empty())
 		return true;
 	HalfMesh halfMesh;
@@ -1131,10 +1170,13 @@ bool Decimate(DecimatorPart& part)
 			chainKept = candidate.keep != math::NO_ID ? chainHead[candidate.keep] : uint32_t(math::NO_ID);
 		if (distanceBound)
 			distanceBound->Commit();
-		// A locked survivor stays locked; any other holds the tighter of the two,
-		// also when it stays in place, since it stands for both from here on.
+		// A survivor holds the tighter of the two bounds, also when it stays in
+		// place, since it stands for both from here on. A locked one stays
+		// locked, and holds it below zero when it holds one.
 		const bool keptLocked = candidate.keep != math::NO_ID && !(bounds[candidate.keep] > 0);
-		const float boundMerged = keptLocked ? bounds[candidate.keep] : std::min(bounds[iV0], bounds[iV1]);
+		const float boundMerged = !keptLocked                  ? std::min(bounds[iV0], bounds[iV1])
+		                          : bounds[candidate.keep] < 0 ? std::max(bounds[candidate.keep], -bounds[candidate.removed])
+		                                                       : bounds[candidate.keep];
 		const float toleranceMerged = keptLocked ? tolerances[candidate.keep] : std::min(tolerances[iV0], tolerances[iV1]);
 		const float spentMerged = spent.empty() ? 0.f : std::max(spent[iV0], spent[iV1]);
 		const uint32_t id = part.vertexId[source != math::NO_ID ? source : iV0];

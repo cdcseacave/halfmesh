@@ -96,7 +96,9 @@ enum class ErrorBound : uint8_t {
 
 // What Simplify may collapse and when it stops. The per-vertex arrays have one
 // entry per input vertex; on input that needs the implicit repair a copy of a
-// split vertex takes its source's entries.
+// split vertex takes its source's entries. Through Mesh::Simplify,
+// maxNormalChange, minAngle, regularize and threads apply only with a bound or
+// a lock.
 struct SimplifyParams
 {
 	// faces to keep: in (0,1) a fraction of the input, > 1 a count, 1 no face
@@ -104,7 +106,7 @@ struct SimplifyParams
 	float target{1};
 	// bound on the collapse error per vertex, a SQUARED distance: an edge
 	// collapses only while the mean squared distance of its optimal point to the
-	// planes of its merged quadric stays within the smaller bound of its
+	// planes of the faces merged at it stays within the smaller bound of its
 	// endpoints. Zero, negative or NaN locks the vertex. Empty: no bound.
 	std::span<const float> vertexMaxError;
 	// what vertexMaxError bounds; Distance needs a bound
@@ -165,7 +167,7 @@ struct SimplifyArraysResult
 	// input face of each output face
 	std::vector<HalfMesh::FIndex> faceOrigins;
 	// with a bound given: the bound of each output vertex (a merged vertex holds
-	// the smaller of the two it replaced)
+	// the smaller of the two it replaced, also when a mask locked it)
 	std::vector<float> vertexMaxError;
 	// With a bound given: the error spent at each output vertex, a SQUARED
 	// distance that includes SimplifyParams::vertexError. Distance bound: the

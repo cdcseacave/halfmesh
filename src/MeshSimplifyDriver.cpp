@@ -33,6 +33,7 @@ namespace halfmesh {
 namespace {
 
 using detail::DecimatorPart;
+using detail::ParallelForEach;
 using detail::ParallelForPool;
 using math::NO_ID;
 typedef HalfMesh::Type Type;
@@ -41,7 +42,6 @@ typedef HalfMesh::Face Face;
 typedef HalfMesh::VIndex VIndex;
 typedef HalfMesh::FIndex FIndex;
 typedef DecimatorPart::Quadric Quadric;
-typedef Mesh::Normal Normal;
 
 // faces per part of a partitioned run: small enough that one part's working
 // set stays in the cache, which is where most of the speed comes from
@@ -62,7 +62,6 @@ constexpr unsigned kJointRings = 2;
 constexpr VIndex kBorder = NO_ID - 1;
 // a vertex chosen for a reference before it has its index there
 constexpr VIndex kMarked = NO_ID - 1;
-constexpr float kDiscontinuityMultiplier = 3;
 
 double Seconds(std::chrono::steady_clock::time_point since)
 {
@@ -132,13 +131,16 @@ bool DecimatePart(DecimatorPart& part)
 	return false;
 }
 
-// The plane quadric of each marked vertex over the whole mesh: its incident
-// faces and, for an open edge, the weighted plane the kernel adds too.
-// `slot` gives the index of a marked vertex in the output.
+// The plane quadric of each marked vertex over the whole mesh, from its
+// incident faces, and in `lines` what the kernel keeps beside it: the plane of
+// each open edge and the regularizer. `slot` gives the index of a marked
+// vertex in the output.
 std::vector<Quadric> QuadricsOfMarked(std::span<const Vertex> vertices, std::span<const Face> faces, const std::vector<VIndex>& part, const std::vector<VIndex>& slot, size_t numMarked, float regularize, std::vector<Quadric>& lines)
 {
+	typedef Eigen::Matrix<real, 3, 1> Vector;
 	std::vector<Quadric> quadrics(numMarked, Quadric(0, 0, 0, 0));
-	std::vector<Eigen::Matrix<real, 3, 1>> normals(regularize > 0 ? numMarked : 0, Eigen::Matrix<real, 3, 1>::Zero());
+	lines.assign(numMarked, Quadric(0, 0, 0, 0));
+	std::vector<Vector> normals(regularize > 0 ? numMarked : 0, Vector::Zero());
 	std::vector<uint32_t> degrees(normals.size(), 0);
 	struct HalfEdge
 	{
@@ -147,19 +149,13 @@ std::vector<Quadric> QuadricsOfMarked(std::span<const Vertex> vertices, std::spa
 		uint8_t corner;
 	};
 	std::vector<HalfEdge> halfEdges;
-	const auto FaceNormal = [&vertices](const Face& face) {
-		const Normal raw = Mesh::ComputeTriangleNormal(vertices[face[0]], vertices[face[1]], vertices[face[2]]);
-		const Type lenSq = raw.squaredNorm();
-		return lenSq > 0 ? Normal(raw / std::sqrt(lenSq)) : Normal(Normal::Zero());
-	};
 	for (size_t f = 0; f < faces.size(); ++f) {
 		const Face& face = faces[f];
 		const bool marked[3] = {part[face[0]] == kBorder, part[face[1]] == kBorder, part[face[2]] == kBorder};
 		if (!marked[0] && !marked[1] && !marked[2])
 			continue;
-		const Normal normal = FaceNormal(face);
-		const Quadric q = normal.squaredNorm() > 0 ? Quadric(normal.x(), normal.y(), normal.z(), -normal.dot(vertices[face[0]])) : Quadric(0, 0, 0, 0);
-		const Eigen::Matrix<real, 3, 1> rawNormal = Mesh::ComputeTriangleNormal(vertices[face[0]], vertices[face[1]], vertices[face[2]]).cast<real>();
+		Vector rawNormal;
+		const Quadric q = detail::PlaneQuadric(vertices[face[0]], vertices[face[1]], vertices[face[2]], rawNormal);
 		for (int c = 0; c < 3; ++c) {
 			if (marked[c])
 				quadrics[slot[face[c]]] += q;
@@ -185,20 +181,16 @@ std::vector<Quadric> QuadricsOfMarked(std::span<const Vertex> vertices, std::spa
 			// an open edge of the whole mesh
 			const Face& face = faces[halfEdges[i].face];
 			const VIndex v0 = face[halfEdges[i].corner], v1 = face[(halfEdges[i].corner + 1) % 3];
-			const Normal rawDisc = (vertices[v1] - vertices[v0]).cross(FaceNormal(face));
-			const Type discLenSq = rawDisc.squaredNorm();
-			if (discLenSq > 0) {
-				const Normal discNormal = (rawDisc / std::sqrt(discLenSq)) * kDiscontinuityMultiplier;
-				const Quadric qDiscontinuity(discNormal.x(), discNormal.y(), discNormal.z(), -discNormal.dot(vertices[v1]));
-				if (part[v0] == kBorder)
-					quadrics[slot[v0]] += qDiscontinuity;
-				if (part[v1] == kBorder)
-					quadrics[slot[v1]] += qDiscontinuity;
-			}
+			Vector normal;
+			detail::PlaneQuadric(vertices[face[0]], vertices[face[1]], vertices[face[2]], normal);
+			const Quadric open = detail::OpenEdgeQuadric(vertices[v0], vertices[v1], normal);
+			if (part[v0] == kBorder)
+				lines[slot[v0]] += open;
+			if (part[v1] == kBorder)
+				lines[slot[v1]] += open;
 		}
 		i = end;
 	}
-	lines.assign(normals.size(), Quadric(0, 0, 0, 0));
 	for (size_t f = 0; f < faces.size() && !normals.empty(); ++f)
 		for (int c = 0; c < 3; ++c) {
 			const VIndex v = faces[f][c];
@@ -206,7 +198,7 @@ std::vector<Quadric> QuadricsOfMarked(std::span<const Vertex> vertices, std::spa
 				continue;
 			const real length = normals[slot[v]].norm();
 			if (length > 0)
-				lines[slot[v]] = detail::LineQuadric(vertices[v], normals[slot[v]] / length, real(regularize) * degrees[slot[v]]);
+				lines[slot[v]] += detail::LineQuadric(vertices[v], normals[slot[v]] / length, real(regularize) * degrees[slot[v]]);
 			degrees[slot[v]] = 0; // once per vertex
 		}
 	return quadrics;
@@ -217,9 +209,9 @@ struct Stage
 {
 	std::vector<Vertex> vertices;
 	std::vector<Face> faces;
-	std::vector<float> bound; // as the kernel reads it: 0 when locked
+	std::vector<float> bound; // as the kernel reads it: not above 0 when locked
 	std::vector<Quadric> quadrics; // empty after a single-part run
-	std::vector<Quadric> lines; // the regularizer, when it is on
+	std::vector<Quadric> lines; // what orders and places beside them
 	std::vector<VIndex> origin; // vertex of the working input, NO_ID once moved
 	std::vector<FIndex> faceOrigin;
 	std::vector<uint8_t> seed; // held only by a part border in the round before
@@ -291,7 +283,14 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		}
 	}
 	const auto CallerBound = [&](VIndex v) { return hasBound ? params.vertexMaxError[Source(v)] : std::numeric_limits<float>::max(); };
-	const auto KernelBound = [&](VIndex v) { return !locked.empty() && locked[v] ? 0.f : CallerBound(v); };
+	// as the kernel reads it: zero for a vertex its own bound locks, and below
+	// zero for one a mask locks, which then ends at the smallest bound among
+	// its own and what merged onto it
+	const auto KernelBound = [&](VIndex v) {
+		const float bound = CallerBound(v);
+		return !(bound > 0) ? 0.f : !locked.empty() && locked[v] ? -bound
+		                                                         : bound;
+	};
 
 	// what the error spent before leaves of each bound: distances add up, so the
 	// roots are subtracted. `spent` is a distance, `tolerance` squared again.
@@ -516,7 +515,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		// 4. round 1: every part on its own, its border vertices frozen
 		std::vector<DecimatorPart> parts(numParts);
 		std::vector<uint8_t> partFailed(numParts, 0);
-		ParallelForPool(pool, numParts, [&](size_t p) {
+		ParallelForEach(pool, numParts, [&](size_t p) {
 			DecimatorPart& part = parts[p];
 			const size_t numInterior = partVertices[p];
 			const size_t count = partStart[p + 1] - partStart[p];
@@ -564,7 +563,6 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		const auto round2Start = std::chrono::steady_clock::now();
 		std::vector<Quadric> borderLines;
 		std::vector<Quadric> borderQuadrics = QuadricsOfMarked(vertices, faces, vertexPart, vertexSlot, numBorder, params.regularize, borderLines);
-		const bool regularized = !borderLines.empty();
 		std::vector<size_t> vertexBase(numParts + 1, numBorder), faceBase(numParts + 1, 0);
 		for (size_t p = 0; p < numParts; ++p) {
 			size_t survivors = 0;
@@ -576,7 +574,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		stage.vertices.resize(vertexBase[numParts]);
 		stage.bound.resize(vertexBase[numParts]);
 		stage.quadrics.resize(vertexBase[numParts]);
-		stage.lines.resize(regularized ? vertexBase[numParts] : 0);
+		stage.lines.resize(vertexBase[numParts]);
 		stage.origin.resize(vertexBase[numParts]);
 		stage.seed.assign(vertexBase[numParts], 0);
 		stage.faces.resize(faceBase[numParts]);
@@ -607,8 +605,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			stage.vertices[b] = vertices[v];
 			stage.bound[b] = KernelBound(v);
 			stage.quadrics[b] = borderQuadrics[b];
-			if (regularized)
-				stage.lines[b] = borderLines[b];
+			stage.lines[b] = borderLines[b];
 			stage.origin[b] = v;
 			if (!distance && hasSpent) {
 				stage.error[b] = stage.spent[b] = spent[v];
@@ -635,8 +632,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				// a part the structure refused has no quadrics: its vertices stay
 				stage.bound[next] = partFailed[p] ? 0.f : part.bound[i];
 				stage.quadrics[next] = partFailed[p] ? Quadric() : part.quadrics[i];
-				if (regularized)
-					stage.lines[next] = partFailed[p] ? Quadric() : part.lines[i];
+				stage.lines[next] = partFailed[p] ? Quadric() : part.lines[i];
 				stage.origin[next] = part.moved[i] ? NO_ID : id;
 				if (!distance && !part.error.empty())
 					stage.error[next] = part.error[i];
@@ -858,7 +854,12 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			const size_t numChunks = chunks.size();
 			std::vector<DecimatorPart> regionParts(numChunks);
 			std::vector<uint8_t> regionOk(numChunks, 0);
-			ParallelForPool(pool, numChunks, [&](size_t k) {
+			// the largest first: one long chunk started last would run alone
+			std::vector<size_t> bySize(numChunks);
+			std::iota(bySize.begin(), bySize.end(), size_t(0));
+			std::stable_sort(bySize.begin(), bySize.end(), [&chunks](size_t a, size_t b) { return chunks[a].size() > chunks[b].size(); });
+			ParallelForEach(pool, numChunks, [&](size_t turn) {
+				const size_t k = bySize[turn];
 				DecimatorPart& part = regionParts[k];
 				{
 					std::unordered_map<VIndex, VIndex> local;
@@ -906,9 +907,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				SetOptions(part);
 				if (distance) {
 					// The reference of the chunk: the faces of the working input at
-					// the vertices its faces stand for or still sit on, and two more
-					// rings, since a face is measured against what lies next to it
-					// too; in the order of the working input.
+					// the vertices its faces stand for or still sit on, and at the
+					// face each descends from, which lies near it also when it holds
+					// no sample; then two more rings, since a face is measured against
+					// what lies next to it too. In the order of the working input.
 					std::unordered_map<VIndex, VIndex> refLocal;
 					std::vector<VIndex> frontier;
 					const auto Mark = [&](VIndex v) {
@@ -918,7 +920,9 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					for (size_t i = 0; i < numLocal; ++i)
 						if (stage.origin[part.vertexId[i]] != NO_ID)
 							Mark(stage.origin[part.vertexId[i]]);
-					for (const FIndex f : part.faceId)
+					for (const FIndex f : part.faceId) {
+						for (int c = 0; c < 3; ++c)
+							Mark(faces[stage.faceOrigin[f]][c]);
 						for (VIndex r = stage.ownedHead[f]; r != NO_ID; r = ownedNext[r]) {
 							if (r < numVertices) {
 								Mark(r);
@@ -927,18 +931,19 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 							Mark(ownedEdges[r - numVertices][0]);
 							Mark(ownedEdges[r - numVertices][1]);
 						}
+					}
 					std::vector<FIndex> taken;
-					for (int ring = 0; ring < 3; ++ring) {
+					for (size_t ring = 0, known = 0; ring < 3; ++ring) {
 						for (const VIndex v : frontier)
 							taken.insert(taken.end(), atFaces.begin() + atStart[v], atFaces.begin() + atStart[v + 1]);
 						frontier.clear();
-						std::sort(taken.begin(), taken.end());
-						taken.erase(std::unique(taken.begin(), taken.end()), taken.end());
-						if (ring < 2)
-							for (const FIndex f : taken)
-								for (int c = 0; c < 3; ++c)
-									Mark(faces[f][c]);
+						// a face may be listed again by another of its vertices
+						for (; ring < 2 && known < taken.size(); ++known)
+							for (int c = 0; c < 3; ++c)
+								Mark(faces[taken[known]][c]);
 					}
+					std::sort(taken.begin(), taken.end());
+					taken.erase(std::unique(taken.begin(), taken.end()), taken.end());
 					std::vector<VIndex> refGlobal;
 					for (const FIndex f : taken) {
 						Face face = faces[f];
@@ -1160,9 +1165,13 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		const VIndex out = index[v], origin = stage.origin[v];
 		result.vertices[out] = stage.vertices[v];
 		result.vertexOrigins[out] = origin == NO_ID ? NO_ID : Source(origin);
-		// a vertex locked by a mask keeps the bound the caller gave it
-		if (hasBound)
-			result.vertexMaxError[out] = origin != NO_ID && !locked.empty() && locked[origin] ? CallerBound(origin) : stage.bound[v];
+		// a vertex a mask locked holds its bound below zero; one that holds none
+		// is where it was and takes back what the caller gave it
+		if (hasBound) {
+			const float held = stage.bound[v];
+			result.vertexMaxError[out] = held < 0 ? -held : held > 0 || origin == NO_ID ? held
+			                                                                            : CallerBound(origin);
+		}
 	}
 	result.faces = std::move(stage.faces);
 	for (Face& face : result.faces)

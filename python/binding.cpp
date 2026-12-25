@@ -354,6 +354,7 @@ py::object RunPiece(const char* name, const VertArray& v, const FaceArray& f, co
 	params.simplify.regularize = args.regularize;
 	params.simplify.threads = args.threads;
 	params.repair.threads = args.threads;
+	params.holes.threads = args.threads;
 	Mesh mesh = MeshFromArrays(v, f);
 	Mesh::PieceResult result;
 	{
@@ -436,7 +437,7 @@ PYBIND11_MODULE(_halfmesh, m)
 		py::dict maps;
 		maps["vertex_map"] = MapArray(result.vertexOrigins);
 		maps["face_map"] = MapArray(result.faceOrigins);
-		return py::make_tuple(std::move(outV), std::move(outF), std::move(maps)); }, py::arg("vertices"), py::arg("faces"), py::kw_only(), py::arg("weld") = true, py::arg("weld_epsilon") = 0.f, py::arg("drop_degenerate") = true, py::arg("drop_duplicate_faces") = true, py::arg("split_non_manifold") = true, py::arg("drop_unreferenced") = true, py::arg("displace") = 0.f, py::arg("return_maps") = false, "Make a triangle soup manifold without moving a vertex: weld coincident vertices (bit-equal, or within weld_epsilon), drop faces that repeat an index and duplicate faces (the first copy stays), give every fan of a non-manifold vertex its own copy AT THE SAME POSITION, and drop unreferenced vertices. Each step has its switch. Surviving vertices and faces keep their relative order; the copies are appended after all surviving vertices. The result is the same for any thread count.\n\ndisplace > 0 moves every split vertex and its copies by that fraction of the way to the mean of their own neighbors (0.01 is what repair did before 0.6.0); the default 0 moves nothing. Coincident copies are separate vertices: welding the result by position makes it non-manifold again.\n\nfloat32 / uint32 C-contiguous input is read in place, without a copy: do not write to it from another thread during the call. return_maps=True returns (vertices, faces, maps), where maps holds vertex_map and face_map: the input index of each output vertex (for a copy, its source) and face, as int64.");
+		return py::make_tuple(std::move(outV), std::move(outF), std::move(maps)); }, py::arg("vertices"), py::arg("faces"), py::kw_only(), py::arg("weld") = true, py::arg("weld_epsilon") = 0.f, py::arg("drop_degenerate") = true, py::arg("drop_duplicate_faces") = true, py::arg("split_non_manifold") = true, py::arg("drop_unreferenced") = true, py::arg("displace") = 0.f, py::arg("return_maps") = false, "Make a triangle soup manifold without moving a vertex: weld coincident vertices (bit-equal, or within weld_epsilon), drop faces that repeat an index and duplicate faces (the first copy stays), give every fan of a non-manifold vertex its own copy AT THE SAME POSITION, and drop unreferenced vertices. Each step has its switch. Surviving vertices and faces keep their relative order; the copies are appended after all surviving vertices. The result is the same for any thread count.\n\ndisplace > 0 moves every split vertex and its copies by that fraction of the way to the mean of their own neighbors (0.01 is what repair did before 0.5.3); the default 0 moves nothing. Coincident copies are separate vertices: welding the result by position makes it non-manifold again.\n\nfloat32 / uint32 C-contiguous input is read in place, without a copy: do not write to it from another thread during the call. return_maps=True returns (vertices, faces, maps), where maps holds vertex_map and face_map: the input index of each output vertex (for a copy, its source) and face, as int64.");
 
 	m.def("smooth", [](const VertArray& v, const FaceArray& f, int iterations, const std::string& method) {
 		if (method != "taubin" && method != "hc")
@@ -477,6 +478,10 @@ PYBIND11_MODULE(_halfmesh, m)
 			throw py::value_error("bound='distance' and vertex_error need vertex_max_error");
 		CheckSpentError(vertexError, v.shape(0));
 		if (!constrained) {
+			// the unbounded modes read none of these
+			const halfmesh::SimplifyParams defaults;
+			if (min_angle != defaults.minAngle || max_normal_change != defaults.maxNormalChange || regularize != defaults.regularize || threads != 0)
+				throw py::value_error("simplify min_angle, max_normal_change, regularize and threads apply only to a call with vertex_max_error or a lock: leave them at their defaults");
 			// the unbounded modes run on a Mesh copy
 			Mesh mesh = MeshFromArrays(v, f);
 			if (return_info)
@@ -721,7 +726,7 @@ PYBIND11_MODULE(_halfmesh, m)
 		params.minArea = min_area.value_or(0.f);
 		params.keep = keepMask;
 		Mesh mesh = MeshFromArrays(v, f);
-		return ArraysWithCount(mesh, [=](Mesh& self) {
+		return ArraysWithCount(mesh, [&](Mesh& self) {
 			const unsigned removed = self.RemoveSmallComponents(params);
 			self.RemoveUnreferencedVertices();
 			return removed;

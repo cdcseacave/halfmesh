@@ -32,6 +32,7 @@
 #include <halfmesh/HalfMesh.h>
 #include <halfmesh/TriangleKDTree.h>
 
+#include <Eigen/Geometry>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -1911,7 +1912,7 @@ TEST(MeshHolesTest, PinchWithMirroredEdgeStaysOpen)
 using Params = Mesh::CloseHolesParams;
 
 // A 12 x 6 grid with three holes, told apart by every limit: A, one cell (4
-// edges, perimeter 4, diagonal 1.41); B, two by two cells (8, 8, 2.83); C, a
+// edges, perimeter 4, diameter 1.41); B, two by two cells (8, 8, 2.83); C, a
 // slot of one by three cells (8, 8, 3.16). B leaves its centre vertex
 // unreferenced, so the half-edge build repairs the mesh and renumbers the
 // vertices behind it; masks still speak of the vertices as built here.
@@ -1956,6 +1957,27 @@ TEST(MeshHolesTest, EachLimitAlone)
 	EXPECT_EQ(CloseThreeHoles({.maxPerimeter = 8.f}), "ABC"); // a limit met is not exceeded
 	EXPECT_EQ(CloseThreeHoles({.maxDiameter = 3.f}), "AB");
 	EXPECT_EQ(CloseThreeHoles({.maxDiameter = 1.f}), "");
+}
+
+// The diameter is that of the rim, not of its box: turning the mesh closes
+// the same holes.
+TEST(MeshHolesTest, TheDiameterLimitDoesNotDependOnTheOrientation)
+{
+	const Eigen::Vector3f axes[] = {{0, 0, 1}, {1, 1, 0}, {1, 2, 3}};
+	for (const Eigen::Vector3f& axis : axes)
+		for (const float angle : {0.f, 0.4f, 0.785398f, 2.f}) {
+			SCOPED_TRACE(angle);
+			const Eigen::Matrix3f turn = Eigen::AngleAxisf(angle, axis.normalized()).toRotationMatrix();
+			// the diameters are 1.41, 2.83 and 3.16
+			const std::pair<float, unsigned> limits[] = {{1.f, 0u}, {1.5f, 1u}, {2.9f, 2u}, {3.1f, 2u}, {3.2f, 3u}};
+			for (const auto& [limit, expected] : limits) {
+				Mesh m = MakeThreeHoles();
+				for (Mesh::Vertex& vertex : m.vertices)
+					vertex = turn * vertex;
+				EXPECT_EQ(m.CloseHoles({.maxDiameter = limit}), expected) << limit;
+				EXPECT_TRUE(m.ValidateHalfMesh());
+			}
+		}
 }
 
 TEST(MeshHolesTest, AnyExceededLimitKeepsAHoleOpen)
@@ -2080,6 +2102,17 @@ TEST(MeshHolesTest, ResultListsTheAddedFacesAndRims)
 				EXPECT_TRUE(m.faces[f][k] >= before.vertices.size() || std::find(rim.begin(), rim.end(), m.faces[f][k]) != rim.end());
 	}
 	EXPECT_EQ(static_cast<std::size_t>(std::count(listed.begin(), listed.end(), 1)), m.faces.size() - before.faces.size());
+}
+
+TEST(MeshHolesTest, ThreadCountDoesNotChangeTheResult)
+{
+	Mesh one = MakeThreeHoles(), all = one;
+	ASSERT_EQ(one.CloseHoles(Params{.threads = 1}), 3u);
+	ASSERT_EQ(all.CloseHoles(Params{.threads = 0}), 3u);
+	EXPECT_TRUE(one.ValidateHalfMesh());
+	EXPECT_TRUE(all.ValidateHalfMesh());
+	EXPECT_EQ(one.vertices, all.vertices);
+	EXPECT_EQ(one.faces, all.faces);
 }
 
 TEST(MeshHolesTest, EdgeLimitOverloadMatchesTheParams)

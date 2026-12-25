@@ -96,7 +96,7 @@ after all surviving vertices, and the result is the same for any thread count.
 
 `displace > 0` moves every split vertex and its copies by that fraction of the
 way to the mean of their own neighbors (`0.01` is what `repair` did before
-0.6.0). The default `0` moves nothing. Coincident copies are separate vertices:
+0.5.3). The default `0` moves nothing. Coincident copies are separate vertices:
 welding the result by position makes it non-manifold again. A negative or
 non-finite `weld_epsilon` or `displace` raises `ValueError`.
 
@@ -158,7 +158,9 @@ vertex**; NaN locks it too.
 
 Passing it **returns a 3-tuple** `(v, f, vertex_max_error)`, whose third entry
 is one bound per *surviving* vertex, aligned with the returned `v` (the input
-array is never mutated). This is what lets you chain calls.
+array is never mutated): the smallest among its own and those of the vertices
+merged onto it, also for a vertex `locked` held in place, which a later call
+may free. This is what lets you chain calls.
 
 ```python
 # a 1 mm tolerance, tightened to 0.1 mm over a region of interest
@@ -187,7 +189,8 @@ Notes:
 `ValueError`, as does `"distance"` without `vertex_max_error`.
 
 - `"quadric"`: an edge collapses while the mean squared distance of its new
-  point to the planes of its merged quadric stays within the bound. It is fast
+  point to the planes of the input faces merged at it stays within the bound.
+  It is fast
   and follows the surface closely, but it is not a distance guarantee: a thin
   fold can vanish within it.
 - `"distance"`: input and output are measured against each other. Every input
@@ -212,7 +215,9 @@ a value that is negative or not finite, raises `ValueError`.
 
 #### Guards
 
-A call with a bound or a lock guards its collapses:
+A call with a bound or a lock guards its collapses. Without either,
+`min_angle`, `max_normal_change`, `regularize` and `threads` are not read, and
+passing one of them off its default raises `ValueError`.
 
 - `min_angle` (degrees, `[0, 60)`): reject a collapse whose smallest new angle
   is below it and below the smallest angle of the faces it replaces.
@@ -264,7 +269,9 @@ of a measured distance to its tolerance, never above 1; `0` otherwise).
 
 With a bound and no face target, a large mesh is cut into spatial parts that are
 decimated in parallel and then finished across their borders, again in pieces
-that run in parallel. `threads` (0 = all) changes the time, never the result. A call with a bound or a lock reads
+that run in parallel. `threads` (0 = all) changes the time, never the result; it
+applies to a call with `vertex_max_error` or a lock, and a non-zero value raises
+`ValueError` otherwise. A call with a bound or a lock reads
 `float32` / `uint32` C-contiguous input in place, without a copy: do not write
 to it from another thread during the call. The returned arrays own the result.
 
@@ -282,8 +289,8 @@ vertices through the stages:
 
 - `vertex_max_error`, `vertex_error`, `locked`, `lock_boundary`,
   `lock_boundary_mask`, `bound`, `min_angle`, `max_normal_change`, `regularize`
-  and `threads`: as in `simplify`. `threads` bounds the repair and the
-  decimation; the hole filling runs on its own pool.
+  and `threads`: as in `simplify`. `threads` bounds the repair, the hole
+  filling and the decimation.
 - `exclude`, `only`, `max_hole_edges`, `max_perimeter`, `max_diameter`, `fill`:
   as in `close_holes`. `close_holes=False` skips the stage.
 - `min_component_faces`, `min_component_area`, `keep`: as `min_faces`,
@@ -333,8 +340,8 @@ A hole stays open when **any** limit that is set is exceeded:
   closes nothing. It defaults to 30, so pass `None` to limit by size alone.
 - `max_perimeter`: length of the rim, in world units. `None` (default) is no
   limit.
-- `max_diameter`: diagonal of the rim's bounding box, in world units. `None`
-  (default) is no limit.
+- `max_diameter`: distance of the two rim vertices furthest apart, in world
+  units. `None` (default) is no limit.
 
 Two `[N]` boolean masks over the input vertices select loops by their rim:
 `exclude` leaves open every loop with any rim vertex set, `only` closes a loop
@@ -918,8 +925,10 @@ oversights:
   `ParametrizeParams` and `AtlasParams` fields, Taubin's `lambda`/`mu`, the
   smoothers' vertex lock mask, `Simplify`'s `minEdgeLength`,
   `SimplifyParams::partFaces` and `RepairParams::threads` keep their C++
-  defaults. `decimate_piece` and `finish_seam` also take no face target and no
-  repair switches (`PieceParams::repair`).
+  defaults, and so does `CloseHolesParams::threads` in `close_holes()`
+  (`decimate_piece` and `finish_seam` set it from their `threads`).
+  `decimate_piece` and `finish_seam` also take no face target and no repair
+  switches (`PieceParams::repair`).
 - **`RepairStats`** — `repair()` returns no counts; `return_maps` shows what
   became of each element.
 - **openMVS interop** (`InteropOpenMVS.h`) — a C++-side concern (conversion

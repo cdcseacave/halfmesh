@@ -1421,7 +1421,8 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
                                   const std::vector<BoundaryLoop>& loops, const std::vector<unsigned>& candidates,
                                   std::vector<std::vector<Mesh::FIndex>>* holesFaces,
                                   bool refine = true, bool fair = true,
-                                  std::vector<std::vector<Mesh::VIndex>>* rims = nullptr)
+                                  std::vector<std::vector<Mesh::VIndex>>* rims = nullptr,
+                                  unsigned threads = 0)
 {
 	// Stage 2/3 (refine + fairing) remesh the patch to the surrounding density and
 	// smooth its interior, adding vertices; callers that only want the hole spanned
@@ -1463,7 +1464,7 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 	}
 	firstLobe.emplace_back(hfs.size());
 	std::vector<char> ok(hfs.size(), 0);
-	BS::light_thread_pool pool;
+	BS::light_thread_pool pool(threads);
 	detail::ParallelForPool(pool, hfs.size(), [&](std::size_t j) {
 		ok[j] = hfs[j].Fill(refine, refine && fair);
 	});
@@ -1760,11 +1761,20 @@ unsigned Mesh::CloseHolesImpl(const CloseHolesParams& params, std::vector<std::v
 				return false;
 		}
 		if (params.maxDiameter > 0) {
+			// the two rim vertices furthest apart are no closer than the longest
+			// side of the rim's box and no further than its diagonal: only a rim
+			// between the two is measured pair by pair
 			Eigen::AlignedBox<double, 3> box;
 			for (const VIndex v : verts)
 				box.extend(vertices[v].cast<double>());
-			if (box.diagonal().norm() > params.maxDiameter)
+			const double limit = params.maxDiameter;
+			if (box.sizes().maxCoeff() > limit)
 				return false;
+			if (box.diagonal().norm() > limit)
+				for (std::size_t i = 0; i < verts.size(); ++i)
+					for (std::size_t j = i + 1; j < verts.size(); ++j)
+						if ((vertices[verts[i]].cast<double>() - vertices[verts[j]].cast<double>()).squaredNorm() > limit * limit)
+							return false;
 		}
 		return true;
 	};
@@ -1787,7 +1797,7 @@ unsigned Mesh::CloseHolesImpl(const CloseHolesParams& params, std::vector<std::v
 	}
 	const bool refine = params.fill != CloseHolesParams::Fill::Triangulate;
 	const bool fair = params.fill == CloseHolesParams::Fill::RefineAndFair;
-	const unsigned closed = FillBoundaryLoops(*this, loops, candidates, holesFaces, refine, fair, rims);
+	const unsigned closed = FillBoundaryLoops(*this, loops, candidates, holesFaces, refine, fair, rims, params.threads);
 	SyncFacesOnPublicExit();
 	// cheap contract check only; the O(F log F) ValidateHalfMesh() rebuild-and-compare
 	// is run by the test suite after every native mutator (see tests/AGENTS.md)

@@ -483,8 +483,10 @@ no vertex moved; `repair = false` refuses such input instead).
   locks a vertex. A tolerance stated in image pixels is
   `(tolerance * footprint_v)^2`.
 - `bound`: `ErrorBound::Quadric` (default, fast) holds the mean squared distance
-  of the new point to the planes of the merged quadric within the bound. It is
-  not a distance guarantee: a thin fold can vanish within it.
+  of the new point to the planes of the input faces merged at it within the
+  bound. The planes that hold an open edge in place order and place the
+  collapses and are not part of that mean. It is not a distance guarantee: a
+  thin fold can vanish within it.
   `ErrorBound::Distance` measures input and output against each other: every
   input vertex and the quarter points of every input edge against the faces that
   replace them, and every new edge, along its whole length, against the input.
@@ -522,7 +524,8 @@ Each per-vertex argument is empty or has one entry per vertex of the mesh as
 passed in; on non-manifold input the copies take their sources' entries.
 `Mesh::Simplify` refuses a wrong size with a warning and leaves the mesh
 untouched. `SimplifyResult::vertexMaxError` returns each surviving vertex's
-bound (a vertex locked by a mask keeps the bound it was given), empty without a
+bound, the smallest among its own and those of the vertices that merged onto it
+(also for a vertex a mask locked, which a later pass may free), empty without a
 bound.
 
 A run without a face target on a mesh of at least three parts of `partFaces`
@@ -672,8 +675,8 @@ The Liepa 2003 pipeline (structure follows the pmp-library implementation):
    `SimplicialLDLT`, falling back to a k=1 graph Laplacian.
 
 `CloseHolesParams` sets the limits in world units as well: `maxHoleEdges`,
-`maxPerimeter` (rim length) and `maxDiameter` (diagonal of the rim's bounding
-box). A hole stays open when any limit that is set is exceeded; 0 is not set, so
+`maxPerimeter` (rim length) and `maxDiameter` (the distance of the two rim
+vertices furthest apart, whichever way the hole is turned). A hole stays open when any limit that is set is exceeded; 0 is not set, so
 the default fills every hole. `exclude` (a loop with any rim vertex set stays
 open) and `only` (every rim vertex must be set) are per-vertex masks over the
 mesh as passed in. `fill` stops after step 1 (`Triangulate`) or step 2

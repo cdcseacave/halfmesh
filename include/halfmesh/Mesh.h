@@ -119,6 +119,7 @@ class Mesh
 	// shared across threads must already be face-synced (every public method syncs
 	// on exit, so this only bites inside a BeginHalfEdgePipeline scope).
 	void SyncFacesConst() const { const_cast<Mesh*>(this)->SyncFaces(); }
+	// drop every optional array, the origin maps included (tracking stops)
 	void ReleaseOptional();
 	// start (or restart) the origin maps as the identity over the current mesh
 	void TrackOrigins();
@@ -709,9 +710,9 @@ class Mesh
 	typedef halfmesh::SimplifyParams SimplifyParams; // see Arrays.h
 	struct SimplifyResult
 	{
-		// each surviving vertex's bound: the smaller of the two a collapse merged;
-		// a vertex locked by a mask keeps the bound it was given. Empty when the
-		// call ran without a bound.
+		// each surviving vertex's bound: the smallest among its own and those of
+		// the vertices that merged onto it, also for a vertex a mask locked. Empty
+		// when the call ran without a bound.
 		std::vector<float> vertexMaxError;
 		// with a bound: the error spent at each surviving vertex, a squared
 		// distance; pass it as SimplifyParams::vertexError to a later pass
@@ -757,7 +758,7 @@ class Mesh
 	{
 		unsigned maxHoleEdges{0}; // boundary edges of the loop
 		Type maxPerimeter{0}; // length of the rim, in world units
-		Type maxDiameter{0}; // diagonal of the rim's bounding box, in world units
+		Type maxDiameter{0}; // distance of the two rim vertices furthest apart, in world units
 		// per-vertex masks, empty or one entry per vertex of the mesh as passed in
 		// (when the mesh needs the implicit repair, see ListHalfEdges, a copy of a
 		// split vertex takes its source's entry):
@@ -771,6 +772,8 @@ class Mesh
 			RefineAndFair // and the added vertices faired
 		};
 		Fill fill{Fill::RefineAndFair};
+		// worker threads, 0 = all; the result does not depend on it
+		unsigned threads{0};
 	};
 	// what each closed hole became, entry i of both lists being the same hole
 	struct CloseHolesResult

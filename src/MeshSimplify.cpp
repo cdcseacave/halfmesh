@@ -521,6 +521,9 @@ void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result)
 			REPORT_WARNING("Simplify: the mesh is not manifold as indexed and SimplifyParams::repair is off; nothing done");
 			return;
 		}
+		const SimplifyParams defaults;
+		if (params.maxNormalChange != defaults.maxNormalChange || params.minAngle != defaults.minAngle || params.regularize != defaults.regularize || params.threads != defaults.threads)
+			REPORT_WARNING("Simplify: maxNormalChange, minAngle, regularize and threads apply only with a bound or a lock; ignored");
 		Simplify(params.target);
 		return;
 	}

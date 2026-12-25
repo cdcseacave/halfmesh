@@ -15,6 +15,8 @@
 // API surface, never installed. Namespace halfmesh::detail.
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <exception>
 #include <mutex>
@@ -62,6 +64,44 @@ void ParallelForPool(BS::light_thread_pool& pool, std::size_t n, Fn&& fn)
 					                   firstError = std::current_exception();
 			                   }
 		                   });
+	} catch (...) {
+		pool.wait();
+		throw;
+	}
+	pool.wait();
+	if (firstError != nullptr)
+		std::rethrow_exception(firstError);
+}
+
+// The same contract for items of unequal weight: every thread takes the next
+// index when it is free, so no thread waits behind a block of heavy items.
+// Indices are started in ascending order: put the heaviest first.
+template <class Fn>
+void ParallelForEach(BS::light_thread_pool& pool, std::size_t n, Fn&& fn)
+{
+	if (n == 0)
+		return;
+	if (n == 1) {
+		fn(std::size_t(0));
+		return;
+	}
+	std::atomic<std::size_t> next{0};
+	std::exception_ptr firstError = nullptr;
+	std::mutex errorMutex;
+	const std::size_t numWorkers = std::min(n, pool.get_thread_count());
+	try {
+		for (std::size_t worker = 0; worker < numWorkers; ++worker)
+			pool.detach_task([&] {
+				try {
+					for (std::size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < n;)
+						fn(i);
+				} catch (...) {
+					next.store(n, std::memory_order_relaxed);
+					const std::lock_guard<std::mutex> lock(errorMutex);
+					if (firstError == nullptr)
+						firstError = std::current_exception();
+				}
+			});
 	} catch (...) {
 		pool.wait();
 		throw;

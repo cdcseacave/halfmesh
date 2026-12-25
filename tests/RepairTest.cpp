@@ -668,5 +668,20 @@ TEST(Origins, ACopyOfATrackedMeshTracksItsOwnMaps)
 	EXPECT_TRUE(mesh.ValidateInvariants());
 }
 
+TEST(Origins, LoadStopsTheTracking)
+{
+	if (!std::filesystem::exists(TestMeshPath()))
+		GTEST_SKIP() << "tests/data/mesh.ply not found";
+	Mesh mesh = hmtest::corpus::UVSphere(16, 24);
+	mesh.TrackOrigins();
+	ASSERT_TRUE(mesh.Load(TestMeshPath()));
+	EXPECT_FALSE(mesh.TracksOrigins());
+	EXPECT_TRUE(mesh.faceOrigins.empty());
+	mesh.ListHalfEdges();
+	std::vector<FIndex> removes{1, 2, 3};
+	mesh.RemoveFacesHalfEdge(removes);
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+}
+
 } // namespace
 } // namespace halfmesh
