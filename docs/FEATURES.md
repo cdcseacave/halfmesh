@@ -497,12 +497,15 @@ no vertex moved; `repair = false` refuses such input instead).
   of its corners is tested whole: there the input may end below the face while
   other sheets still cover its edges. The inside of any other new face and the
   inside of an input face are not measured. Each vertex is held to the smallest
-  bound among its own and its neighbours'. It keeps more faces and takes
+  bound among its own and its neighbours'. A collapse is passed without a
+  measurement when the faces before it and after it lie closer together than
+  what the faces before it have left of the bound: both surfaces are then
+  within the bound of the input by that alone. It keeps more faces and takes
   several times longer.
 - `vertexError`: the error an earlier pass spent at each vertex (squared), so
   that the passes together stay within the bound. `SimplifyResult::vertexError`
-  returns it and `maxError` the largest ratio of a measured distance to its
-  tolerance (distance bound only, never above 1). The distance bound and
+  returns it and `maxError` the largest ratio of a distance, measured or bounded
+  from above, to its tolerance (distance bound only, never above 1). The distance bound and
   `vertexError` need `vertexMaxError`.
 - `referenceVertices`, `referenceFaces`, `referenceMaxError` (distance bound
   only, in place of `vertexError`): the surface to measure against instead of

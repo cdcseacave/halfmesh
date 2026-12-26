@@ -43,6 +43,20 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the faces as they are. The same measured bound is then met with a few faces
   in a hundred fewer. The quadric bound is unchanged. **Python:** no change to
   the interface; `bound="distance"` returns fewer faces.
+- **The distance bound passes a collapse it can prove without measuring.**
+  Where the faces before a collapse and the faces after it are two height
+  fields over the same outline, their largest gap bounds the distance between
+  them both ways. Added to what the faces before stood for, it bounds the
+  distance to the input: a collapse that stays within the tolerance by that
+  sum is accepted without the two-sided measurement, which is what takes the
+  time. The bound holds as before. A run is faster, most where the surface is
+  flat; `vertexError` and `maxError` are upper bounds of what was spent where a
+  collapse was passed this way. **Python:** no change to the interface;
+  `bound="distance"` is faster and returns slightly different faces.
+- **The second round of a distance-bounded run in parts sets up faster.** The
+  reference of each chunk is gathered through a flat table, and the last pass
+  runs its islands in parallel from a smaller size on. **Python:** no change
+  to the interface.
 - **A distance-bounded run is cut into smaller parts.** With `partFaces` left
   at 0, a run under `ErrorBound::Distance` takes parts of half the size of a
   quadric run, and is cut into parts from half the mesh size on. Its threads

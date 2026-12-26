@@ -195,13 +195,16 @@ struct SimplifyArraysResult
 	// largest deviation measured on the faces around the vertex. Quadric bound:
 	// the mean squared distance to the planes the vertex merged.
 	std::vector<float> vertexError;
-	// distance bound: the largest ratio of a measured distance to its tolerance
-	// among the collapses done; never above 1
+	// distance bound: the largest ratio of a distance, measured or bounded
+	// from above, to its tolerance among the collapses done; never above 1
 	float maxError{0};
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only: the chunks the second round of a run in parts was cut
 	// into, and those of its last pass
 	unsigned numChunks{0}, numJointChunks{0};
+	// test builds only, distance bound: the collapses passed on the gap between
+	// the faces before and after, without a measurement against the input
+	size_t numShortcuts{0};
 #endif
 };
 

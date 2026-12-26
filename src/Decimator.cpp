@@ -169,6 +169,10 @@ constexpr float kSmallestPiece = 0.25f;
 // a new face at an open edge is tested whole once it is turned further than
 // this against the reference face nearest one of its corners (the cosine)
 constexpr float kCosTurned = 0.9659258f;
+// faces around one collapse that are compared as two height fields
+constexpr unsigned kMostFan = 24;
+// what a bound from such a comparison is held to be larger by, for its floats
+constexpr float kGapMargin = 1.001f;
 
 // Two lines over [0,1] bound a distance from above: one starts at `from0` and
 // rises by `rise0` to the far end, the other starts at the far end at `from1`
@@ -236,7 +240,8 @@ class DistanceBound
 	    part(part), halfMesh(halfMesh), faceSlot(faceSlot), refTolerance(part.refTolerance), refSpent(part.refSpent), refIndex(part.refIndex), ownedHead(part.ownedHead), ownedNext(part.ownedNext), faceError(part.faceError)
 	{
 		const size_t numVertices = part.vertices.size(), numFaces = part.faces.size();
-		if (part.refVertices.empty()) {
+		const bool own = part.refVertices.empty();
+		if (own) {
 			part.refVertices = part.vertices;
 			part.refFaces = part.faces;
 			part.refId = part.vertexId;
@@ -307,6 +312,25 @@ class DistanceBound
 		tentative.resize(numRef);
 		slotStamp.assign(numFaces, 0);
 		slotFan.resize(numFaces);
+		// The smallest tolerance among what each face stands for. A face of the
+		// reference stands for itself; one that comes from an earlier run may
+		// stand for anything in the part.
+		float smallest = std::numeric_limits<float>::max();
+		for (const float tolerance : refTolerance)
+			if (tolerance > 0)
+				smallest = std::min(smallest, tolerance);
+		least.resize(numFaces);
+		for (size_t f = 0; f < numFaces; ++f) {
+			float tolerance = own ? std::numeric_limits<float>::max() : smallest;
+			const auto Take = [&](uint32_t r) { tolerance = refTolerance[r] > 0 ? std::min(tolerance, refTolerance[r]) : 0.f; };
+			for (int c = 0; c < 3; ++c)
+				if (refIndex[part.faces[f][c]] != math::NO_ID)
+					Take(refIndex[part.faces[f][c]]);
+			for (uint32_t r = ownedHead[f]; r != math::NO_ID; r = ownedNext[r])
+				Take(r);
+			least[f] = tolerance;
+		}
+		shortcut = refSpent.empty() && part.faceErrorBothWays;
 	}
 
 	// tolerance of a vertex that has not moved
@@ -326,7 +350,12 @@ class DistanceBound
 		wings.clear();
 		neighbors.clear();
 		crossings.clear();
+		beyond.clear();
+#ifdef HALFMESH_TEST_HOOKS
+		passed = false;
+#endif
 		ratio = 0;
+		leastSeen = std::numeric_limits<float>::max();
 		survivorAt = p;
 		ends[0] = v0;
 		ends[1] = v1;
@@ -418,8 +447,42 @@ class DistanceBound
 			stamp[point.ref] = checkId;
 			tentative[point.ref] = owner;
 			fan[owner].error = std::max(fan[owner].error, std::sqrt(best) + (refSpent.empty() ? 0.f : refSpent[point.ref]));
+			leastSeen = std::min(leastSeen, tolerance);
 			if (tolerance > 0)
 				ratio = std::max(ratio, best / tolerance);
+		}
+		// Where the faces before the collapse and those after it are two height
+		// fields over one outline, no point of either is further from the other
+		// than the two are apart in height, HeightGap(). `faceError` says how
+		// far the faces before are from what they stand for, and it from them:
+		// the faces after are no further than that and the gap. Under the
+		// smallest tolerance among what they stand for, nothing is left to
+		// measure.
+		if (shortcut) {
+			float most = 0, tolerance = std::numeric_limits<float>::max();
+			for (const FanFace& entry : fan) {
+				most = std::max(most, faceError[entry.slot]);
+				tolerance = std::min(tolerance, least[entry.slot]);
+			}
+			if (tolerance > 0 && most * most < tolerance) {
+				const float gap = HeightGap(v0, v1, keep, removed);
+				const float all = (most + gap) * kGapMargin;
+				if (gap >= 0 && all * all <= tolerance) {
+					for (FanFace& entry : fan)
+						entry.error = std::max(entry.error, all);
+					ratio = std::max(ratio, all * all / tolerance);
+					sampled = 0;
+#ifdef HALFMESH_TEST_HOOKS
+					passed = true;
+#endif
+					// the survivor is measured when a later collapse asks
+					survivorHint = source != math::NO_ID ? hint[source] : hint[v0] != math::NO_ID ? hint[v0]
+					                                                                              : hint[v1];
+					survivorNear = source != math::NO_ID ? near[source] : -1.f;
+					survivorRef = source != math::NO_ID ? refIndex[source] : uint32_t(math::NO_ID);
+					return true;
+				}
+			}
 		}
 		// The distance to one face is convex, so a reference edge whose two ends
 		// one face holds lies within the tolerance of that face. Any other edge
@@ -440,6 +503,7 @@ class DistanceBound
 				if (held[0] && held[1] && held[2] && tentative[corners[0]] == tentative[corners[1]] && tentative[corners[1]] == tentative[corners[2]])
 					continue;
 				const float toleranceSq = std::min({refTolerance[corners[0]], refTolerance[corners[1]], refTolerance[corners[2]]});
+				leastSeen = std::min(leastSeen, toleranceSq);
 				for (int c = 0; c < 3; ++c) {
 					const int next = (c + 1) % 3;
 					if (!held[c] && !held[next])
@@ -639,7 +703,24 @@ class DistanceBound
 		for (const FanFace& entry : fan)
 			if (entry.kept)
 				faceError[entry.slot] = std::max({faceError[entry.slot], entry.error, left});
+		// what the faces before stood for, the faces after do, with what was
+		// measured against them
+		float tolerance = leastSeen;
+		for (const FanFace& entry : fan)
+			tolerance = std::min(tolerance, least[entry.slot]);
+		for (const FanFace& entry : fan)
+			if (entry.kept)
+				least[entry.slot] = tolerance;
+		// and a face further out, the piece of a reference edge that was
+		// followed over it
+		for (const Beyond& one : beyond) {
+			faceError[one.slot] = std::max(faceError[one.slot], one.error);
+			least[one.slot] = std::min(least[one.slot], one.toleranceSq);
+		}
 		part.maxRatio = std::max(part.maxRatio, ratio);
+#ifdef HALFMESH_TEST_HOOKS
+		part.numShortcuts += passed;
+#endif
 	}
 
 	// The rows follow the structure: `removed` left and the last vertex took its
@@ -837,6 +918,8 @@ class DistanceBound
 	{
 		if (cover.fanIndex != math::NO_ID)
 			fan[cover.fanIndex].error = std::max(fan[cover.fanIndex].error, distance + spent);
+		else if (distance + spent > faceError[cover.slot] || toleranceSq < least[cover.slot])
+			beyond.push_back({cover.slot, distance + spent, toleranceSq});
 		if (toleranceSq > 0)
 			ratio = std::max(ratio, distance * distance / toleranceSq);
 	}
@@ -864,6 +947,7 @@ class DistanceBound
 		cut->key = key;
 		cut->count = 0;
 		cut->atSurvivor = -1;
+		leastSeen = std::min({leastSeen, refTolerance[ra], refTolerance[rb]});
 		cut->covered = EdgeWithin(ra, rb, *cut);
 		return cut->covered ? cut : nullptr;
 	}
@@ -999,8 +1083,17 @@ class DistanceBound
 			if (leaves)
 				continue;
 			if (targetVertex != math::NO_ID) {
-				if ((xb - x).squaredNorm() <= toleranceSq)
+				const float restSq = (xb - x).squaredNorm();
+				if (restSq <= toleranceSq) {
+					// a face at the vertex stands for what is left
+					Cover at;
+					for (const FIndex iF : halfMesh.VAdjacentFaces(targetVertex))
+						if (CoverOfFace(iF, at)) {
+							RecordIn(at, std::sqrt(restSq), spent, toleranceSq);
+							break;
+						}
 					return true;
+				}
 			} else if (current.slot != targetSlot) {
 				const float distanceSq = DistanceSq(target, x);
 				if (distanceSq <= toleranceSq) {
@@ -1062,11 +1155,135 @@ class DistanceBound
 		}
 		return EdgeWalk(ra, rb, cut);
 	}
+	// The largest gap between the faces before the collapse and the faces after
+	// it, measured along their mean normal; below zero when it does not bound
+	// their distance. It does when no face of either set is turned away from
+	// that normal and one of the two is a single turn of faces around a vertex
+	// inside: both are then height fields over the outline they share. Their
+	// difference is linear between the vertices of either and the points where
+	// an edge of one crosses an edge of the other, so it is largest at one of
+	// those.
+	float HeightGap(VIndex v0, VIndex v1, VIndex keep, VIndex removed) const
+	{
+		const std::vector<Vertex>& vertices = part.vertices;
+		const bool both = keep == math::NO_ID;
+		if (fan.size() > kMostFan || (both ? halfMesh.VIsBoundary(v0) || halfMesh.VIsBoundary(v1) : halfMesh.VIsBoundary(removed)))
+			return -1;
+		struct Flat
+		{
+			Vertex x[3];
+			VIndex id[3];
+		};
+		Flat before[kMostFan], after[kMostFan];
+		unsigned numBefore = 0, numAfter = 0;
+		Vertex normal = Vertex::Zero();
+		for (const FanFace& entry : fan) {
+			const Face face = halfMesh.F(entry.face);
+			Flat& old = before[numBefore++];
+			for (int c = 0; c < 3; ++c) {
+				old.x[c] = vertices[face[c]];
+				old.id[c] = face[c];
+			}
+			normal += (old.x[1] - old.x[0]).cross(old.x[2] - old.x[0]);
+			if (!entry.kept)
+				continue;
+			Flat& fresh = after[numAfter++];
+			for (int c = 0; c < 3; ++c) {
+				fresh.x[c] = entry.corner[c];
+				fresh.id[c] = entry.name[c];
+			}
+			normal += (fresh.x[1] - fresh.x[0]).cross(fresh.x[2] - fresh.x[0]);
+		}
+		const Type length = normal.norm();
+		if (!(length > 0))
+			return -1;
+		normal /= length;
+		// a frame at the survivor with the normal as its height
+		Vertex side = std::abs(normal.x()) < Type(0.7) ? Vertex(1, 0, 0) : Vertex(0, 1, 0);
+		side = (side - normal * side.dot(normal)).normalized();
+		const Vertex other = normal.cross(side);
+		const auto Lay = [&](const Vertex& x) {
+			const Vertex offset = x - survivorAt;
+			return Vertex(offset.dot(side), offset.dot(other), offset.dot(normal));
+		};
+		const auto Area = [](const Vertex& a, const Vertex& b, const Vertex& c) { return (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x()); };
+		const auto LayAll = [&](Flat* faces, unsigned count) {
+			for (unsigned i = 0; i < count; ++i) {
+				for (int c = 0; c < 3; ++c)
+					faces[i].x[c] = Lay(faces[i].x[c]);
+				if (!(Area(faces[i].x[0], faces[i].x[1], faces[i].x[2]) > 0))
+					return false;
+			}
+			return true;
+		};
+		if (!LayAll(before, numBefore) || !LayAll(after, numAfter))
+			return -1;
+		// one turn: the faces around the vertex inside pass a direction once
+		const VIndex hub = both ? survivorId : removed;
+		const Flat* around = both ? after : before;
+		unsigned turns = 0;
+		for (unsigned i = 0; i < (both ? numAfter : numBefore); ++i)
+			for (int c = 0; c < 3; ++c)
+				if (around[i].id[c] == hub && around[i].x[(c + 1) % 3].y() <= around[i].x[c].y() && around[i].x[(c + 2) % 3].y() > around[i].x[c].y())
+					++turns;
+		if (turns != 1)
+			return -1;
+		// the height of a set of faces under a point; false outside all of them
+		const auto Height = [&](const Flat* faces, unsigned count, const Vertex& q, Type& height) {
+			for (unsigned i = 0; i < count; ++i) {
+				const Type a0 = Area(q, faces[i].x[1], faces[i].x[2]), a1 = Area(faces[i].x[0], q, faces[i].x[2]), a2 = Area(faces[i].x[0], faces[i].x[1], q);
+				if (a0 >= 0 && a1 >= 0 && a2 >= 0 && a0 + a1 + a2 > 0) {
+					height = (a0 * faces[i].x[0].z() + a1 * faces[i].x[1].z() + a2 * faces[i].x[2].z()) / (a0 + a1 + a2);
+					return true;
+				}
+			}
+			return false;
+		};
+		Type gap = 0, height;
+		for (const VIndex mover : {both ? v0 : removed, both ? v1 : VIndex(math::NO_ID)}) {
+			if (mover == math::NO_ID)
+				continue;
+			const Vertex q = Lay(vertices[mover]);
+			if (!Height(after, numAfter, q, height))
+				return -1;
+			gap = std::max(gap, std::abs(q.z() - height));
+		}
+		if (both) {
+			if (!Height(before, numBefore, Vertex::Zero(), height))
+				return -1;
+			gap = std::max(gap, std::abs(height));
+		}
+		// each edge that goes against each edge that comes
+		const auto Moves = [&](VIndex id) { return both ? id == v0 || id == v1 : id == removed; };
+		for (unsigned i = 0; i < numBefore; ++i)
+			for (int c = 0; c < 3; ++c) {
+				const int d = (c + 1) % 3;
+				if (!Moves(before[i].id[c]) || (Moves(before[i].id[d]) && before[i].id[c] > before[i].id[d]))
+					continue;
+				const Vertex& a = before[i].x[c];
+				const Vertex& b = before[i].x[d];
+				for (unsigned j = 0; j < numAfter; ++j)
+					for (int k = 0; k < 3; ++k) {
+						const int l = (k + 1) % 3;
+						if (after[j].id[k] != survivorId || after[j].id[l] == before[i].id[d])
+							continue;
+						const Vertex& g = after[j].x[k];
+						const Vertex& h = after[j].x[l];
+						const Type d1 = Area(g, h, a), d2 = Area(g, h, b), d3 = Area(a, b, g), d4 = Area(a, b, h);
+						if ((d1 > 0) == (d2 > 0) || (d3 > 0) == (d4 > 0) || d1 == d2 || d3 == d4)
+							continue;
+						const Type s = d1 / (d1 - d2), t = d3 / (d3 - d4);
+						gap = std::max(gap, std::abs(a.z() + s * (b.z() - a.z()) - g.z() - t * (h.z() - g.z())));
+					}
+			}
+		return static_cast<float>(gap);
+	}
 	// a distance measured from the output to a reference face
 	void Record(float distance, uint32_t face, float toleranceSq)
 	{
 		const Face& corners = reference.faces[face];
 		sampled = std::max(sampled, distance + (refSpent.empty() ? 0.f : std::max({refSpent[corners[0]], refSpent[corners[1]], refSpent[corners[2]]})));
+		leastSeen = std::min(leastSeen, toleranceSq);
 		if (toleranceSq > 0)
 			ratio = std::max(ratio, distance * distance / toleranceSq);
 	}
@@ -1277,6 +1494,23 @@ class DistanceBound
 	std::vector<Piece> pieces;
 	float ratio{0};
 	float sampled{0}; // the largest distance the last Check() measured from the output
+	// per slot: the smallest tolerance, squared, among what the face stands for
+	std::vector<float> least;
+	// the smallest tolerance the last Check() measured anything against
+	float leastSeen{0};
+	// whether `faceError` bounds both directions, and a collapse may be passed on it
+	bool shortcut{false};
+	// what the last Check() measured against a face that it does not change
+	struct Beyond
+	{
+		uint32_t slot;
+		float error;
+		float toleranceSq;
+	};
+	std::vector<Beyond> beyond;
+#ifdef HALFMESH_TEST_HOOKS
+	bool passed{false}; // the last Check() took the shortcut
+#endif
 	uint32_t survivorRef{math::NO_ID}, survivorHint{math::NO_ID};
 	float survivorNear{0};
 };

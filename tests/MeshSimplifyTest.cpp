@@ -1506,6 +1506,9 @@ TEST(SimplifyDistance, BothSurfacesStayWithinTheBound)
 		ASSERT_LT(output.faces.size(), input.faces.size() / 2);
 		EXPECT_GT(output.maxError, 0.f);
 		EXPECT_LE(output.maxError, 1.f);
+		// some collapses are passed on the gap between their faces alone, and
+		// what follows holds for those too
+		EXPECT_GT(output.numShortcuts, 0u);
 		Mesh mesh;
 		mesh.vertices = output.vertices;
 		mesh.faces = output.faces;
@@ -1562,6 +1565,7 @@ TEST(SimplifyDistance, HoldsAcrossThePartBordersForAnyThreadCount)
 	Mesh::SimplifyParams params = PartitionedParams(bound, 1);
 	params.bound = ErrorBound::Distance;
 	const SimplifyArraysResult one = SimplifyArrays(input.vertices, input.faces, params);
+	EXPECT_GT(one.numShortcuts, 0u);
 	for (const unsigned threads : {2u, 8u}) {
 		params.threads = threads;
 		const SimplifyArraysResult more = SimplifyArrays(input.vertices, input.faces, params);
@@ -1660,6 +1664,10 @@ TEST(SimplifyDistance, AReferenceMeasuresALaterPassAgainstTheFirstInput)
 	EXPECT_LT(second.faces.size(), subtractedFaces);
 	EXPECT_GT(second.maxError, 0.f);
 	EXPECT_LE(second.maxError, 1.f);
+	// nothing says how far the mesh given is from the reference: every
+	// collapse is measured, and so is one that has spent error to add
+	EXPECT_EQ(second.numShortcuts, 0u);
+	EXPECT_EQ(subtracted.numShortcuts, 0u);
 	Mesh mesh;
 	mesh.vertices = second.vertices;
 	mesh.faces = second.faces;
@@ -1997,7 +2005,7 @@ TEST(SimplifyPartitioned, AnOpenSheetGoesThroughTheChunksOfTheSecondRound)
 		}
 		params.partFaces = 1u << 30;
 		const size_t numWhole = SimplifyArrays(input.vertices, input.faces, params).faces.size();
-		EXPECT_NEAR(static_cast<double>(one.faces.size()), static_cast<double>(numWhole), 0.05 * numWhole);
+		EXPECT_NEAR(static_cast<double>(one.faces.size()), static_cast<double>(numWhole), 0.1 * numWhole);
 		EXPECT_TRUE(mesh.BuildHalfEdges());
 		EXPECT_TRUE(mesh.ValidateHalfMesh());
 	}

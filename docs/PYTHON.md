@@ -289,7 +289,8 @@ such input with `ValueError` instead; any value other than `"repair"` or
 vertex the decimation placed at a new position). When a bound was passed it also
 holds `vertex_max_error`, `vertex_error` (the error spent at each output vertex,
 a squared distance) and `max_error` (under `bound="distance"`, the largest ratio
-of a measured distance to its tolerance, never above 1; `0` otherwise).
+of a distance, measured or bounded from above, to its tolerance, never above 1;
+`0` otherwise).
 
 #### Large meshes, threads and memory
 

@@ -106,12 +106,21 @@ struct DecimatorPart
 	// largest deviation measured on each face, a distance, the error spent
 	// before at what the face replaced included. Empty: none yet.
 	std::vector<float> faceError;
+	// false when `faceError` was not left by a run of this kernel: it then says
+	// how far the held reference vertices are from each face, and nothing of how
+	// far the face is from the reference
+	bool faceErrorBothWays{true};
 	// out, quadric bound: per vertex, the root of the mean squared distance to
 	// the planes it merged, plus `spent`
 	std::vector<float> error;
 	// out, distance bound: the largest squared ratio of a measured distance to
 	// its tolerance among the collapses done
 	float maxRatio{0};
+#ifdef HALFMESH_TEST_HOOKS
+	// out, distance bound, test builds only: the collapses passed on the gap
+	// between the faces before and after, without a measurement
+	size_t numShortcuts{0};
+#endif
 
 	// stop at this many faces (1: the bound alone stops)
 	size_t targetFaces{1};

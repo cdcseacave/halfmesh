@@ -43,6 +43,10 @@ The `Mesh` class is split across several TUs by concern:
   follows each input edge at a changed vertex across the faces after the collapse,
   certifies each new edge against the input (between the points where input edges cross
   it, else on the reference BVH), and tests a turned face at an open edge whole.
+  A collapse whose faces before and after are two height fields closer together than
+  what `faceError` leaves of the smallest tolerance involved is passed before any of
+  that (`HeightGap`); `faceError` is a bound both ways for it, so a face a followed
+  edge only crosses has its own raised too.
   Under that bound the quadrics only order and place: they are built again around each
   collapse from the faces as they are (the driver carries none between rounds).
   Single-threaded.
