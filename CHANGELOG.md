@@ -57,7 +57,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **A distance-bounded part begins under the quadric bound.** A run under
   `ErrorBound::Distance` without `vertexError` or a reference first decimates
   each part under the quadric bound, to a quarter of each tolerance, which
-  costs a fraction of the measured test. The result is then measured whole
+  costs a fraction of the measured test. In that phase a vertex leaves its
+  input place only while the place stays within its tolerance of the new
+  faces: the quadric alone lets a lone spike go. The result is then measured whole
   against the input, both ways, as a collapse measures the faces it changes,
   and the run goes on collapse by collapse from what was measured. Where the
   measurement finds the surface out of tolerance, that phase is run again with

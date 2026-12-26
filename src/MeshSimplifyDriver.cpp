@@ -251,6 +251,7 @@ bool DecimateInPhases(DecimatorPart& part, uint8_t& runs)
 		first.distance = false;
 		first.refTolerance.clear();
 		first.maxStep = 0;
+		first.leaveWithin = 1 / (kFirstShare * kFirstShare);
 		first.tolerance.resize(numLocal);
 		for (size_t i = 0; i < numLocal; ++i)
 			first.tolerance[i] = std::max(part.refTolerance[i], 0.f) * (kFirstShare * kFirstShare);

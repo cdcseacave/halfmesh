@@ -180,6 +180,11 @@ struct DecimatorPart
 	// quadric bound: reject a collapse whose faces are further from the faces
 	// it replaces than this many tolerances, or fold over them; 0 disables
 	float maxStep{0};
+	// quadric bound: reject a collapse that takes a vertex out of its input
+	// place and leaves that place further from the new faces than its
+	// tolerance, squared, times this; 0 disables. The quadric is a mean over
+	// planes weighted by area, which a spike of small faces hardly moves.
+	float leaveWithin{0};
 };
 
 // Collapse edges in order of quadric error while the mean squared distance of

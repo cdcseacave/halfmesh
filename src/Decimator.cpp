@@ -2148,6 +2148,7 @@ bool Decimate(DecimatorPart& part)
 	const double cosMinAngle = part.minAngle > 0 ? std::cos(double(part.minAngle) * std::numbers::pi / 180) : 2;
 	const bool guarded = cosNormalChange > -2 || cosMinAngle < 2;
 	const bool stepLimited = !part.distance && part.maxStep > 0;
+	const bool leaveLimited = !part.distance && part.leaveWithin > 0;
 
 	typedef real EdgeCost;
 	// The bound is compared with the mean squared distance to the planes the
@@ -2365,6 +2366,39 @@ bool Decimate(DecimatorPart& part)
 			const float tolerance = !(bounds[iV0] > 0) ? tolerances[iV1] : !(bounds[iV1] > 0) ? tolerances[iV0]
 			                                                                                  : std::min(tolerances[iV0], tolerances[iV1]);
 			if (gap >= 0 ? gap * gap > part.maxStep * part.maxStep * tolerance : gap != kGapOpen) {
+				queue.pop();
+				continue;
+			}
+		}
+		if (leaveLimited) {
+			bool within = true;
+			for (const VIndex mover : {candidate.keep == math::NO_ID ? iV0 : candidate.removed, candidate.keep == math::NO_ID ? iV1 : VIndex(math::NO_ID)}) {
+				if (mover == math::NO_ID || part.moved[mover] || !within)
+					continue;
+				const Vertex place = vertices[mover];
+				const float limit = part.leaveWithin * tolerances[mover];
+				// (the survivor is a corner of every new face)
+				float nearest = (place - p).squaredNorm();
+				for (const VIndex end : {iV0, iV1}) {
+					if (nearest <= limit)
+						break;
+					for (const FIndex iF : halfMesh.VAdjacentFaces(end)) {
+						const Face face = halfMesh.F(iF);
+						const bool has0 = face[0] == iV0 || face[1] == iV0 || face[2] == iV0;
+						const bool has1 = face[0] == iV1 || face[1] == iV1 || face[2] == iV1;
+						if (has0 && has1)
+							continue;
+						Vertex corner[3];
+						for (int c = 0; c < 3; ++c)
+							corner[c] = face[c] == iV0 || face[c] == iV1 ? p : vertices[face[c]];
+						nearest = std::min(nearest, math::DistanceBetweenTriangleAndPointSquared<Type>(corner[0], corner[1], corner[2], place, nullptr));
+						if (nearest <= limit)
+							break;
+					}
+				}
+				within = nearest <= limit;
+			}
+			if (!within) {
 				queue.pop();
 				continue;
 			}

@@ -400,6 +400,28 @@ TEST(InternalsTest, NoCollapseJoinsTwoCopiesOfAVertex)
 	}
 }
 
+// The quadric bound is a mean over planes: it lets a lone raised vertex go.
+// With `leaveWithin` a vertex leaves its input place only while that place
+// stays within the tolerance of the new faces.
+TEST(InternalsTest, AVertexLeavesItsPlaceOnlyWithinTheTolerance)
+{
+	const int n = 8;
+	const uint32_t lifted = 4 * (n + 1) + 4;
+	const float height = 0.2f;
+	for (const bool limited : {false, true}) {
+		SCOPED_TRACE(limited);
+		halfmesh::detail::DecimatorPart part = GridPart(n, height * height);
+		part.vertices[lifted].z() = height;
+		part.leaveWithin = limited ? 0.25f : 0.f;
+		ASSERT_TRUE(halfmesh::detail::Decimate(part));
+		EXPECT_LT(part.faces.size(), size_t(2 * n * n) / 2);
+		bool inPlace = false;
+		for (size_t v = 0; v < part.vertices.size(); ++v)
+			inPlace = inPlace || (part.vertexId[v] == lifted && !part.moved[v] && part.vertices[v].z() == height);
+		EXPECT_EQ(inPlace, limited);
+	}
+}
+
 // A part that comes with a reference and no record of how it lies against it
 // is measured whole before any collapse: within the tolerance it goes on from
 // what it measured, and else names the reference vertices of the place.

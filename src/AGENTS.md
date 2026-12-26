@@ -51,6 +51,8 @@ The `Mesh` class is split across several TUs by concern:
   collapse from the faces as they are (the driver carries none between rounds).
   The quadric bound uses the same `HeightGap` for `SimplifyParams::maxStep`, a limit
   on one collapse that keeps no record.
+  `leaveWithin` is a cheaper limit for the first phase of a distance-bounded part: a
+  vertex leaves its input place only while that place stays near the new faces.
   A part given a reference and no record of how it lies against it (`unmeasured`)
   is measured whole before any collapse (`DistanceBound::Adopt`): each reference
   vertex goes to the nearest face, each reference edge and each edge of the part is
