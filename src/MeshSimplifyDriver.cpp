@@ -47,6 +47,10 @@ typedef DecimatorPart::Quadric Quadric;
 // faces per part of a partitioned run: small enough that one part's working
 // set stays in the cache, which is where most of the speed comes from
 constexpr unsigned kDefaultPartFaces = 48 * 1024;
+// under the distance bound a part also holds its reference and the search
+// structure over it, and its collapses differ more in what they cost: smaller
+// parts fit the cache again and even out the threads
+constexpr unsigned kDistancePartFaces = 24 * 1024;
 // a mesh below this many parts is decimated whole
 constexpr unsigned kMinParts = 3;
 // cells per axis of the grid the partition is cut from, as a bit count
@@ -490,7 +494,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 	const size_t targetFaces = params.target == 1.f  ? size_t(1)
 	                           : params.target > 1.f ? static_cast<size_t>(std::llround(params.target))
 	                                                 : RoundCast<size_t>(numFaces * params.target);
-	const unsigned partFaces = params.partFaces ? params.partFaces : kDefaultPartFaces;
+	const unsigned partFaces = params.partFaces ? params.partFaces : distance ? kDistancePartFaces
+	                                                                          : kDefaultPartFaces;
 	const bool partitioned = !external && params.target == 1.f && numFaces >= size_t(partFaces) * kMinParts;
 	Stage stage;
 	double secondsPartition = 0, secondsRound1 = 0, secondsRound2 = 0;

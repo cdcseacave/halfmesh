@@ -161,10 +161,11 @@ struct SimplifyParams
 	// false refuses input that is not manifold as indexed instead of repairing it
 	bool repair{true};
 	// A run without a face target on a mesh of at least three parts is cut into
-	// spatial parts of about this many faces (0 = the default), decimated in
-	// parallel with their borders locked, and finished across the borders by a
-	// second round that continues from the first, itself in pieces that run in
-	// parallel. The cut depends on the input alone.
+	// spatial parts of about this many faces (0 = the default, which is smaller
+	// under the distance bound), decimated in parallel with their borders
+	// locked, and finished across the borders by a second round that continues
+	// from the first, itself in pieces that run in parallel. The cut depends on
+	// the input alone.
 	unsigned partFaces{0};
 	// worker threads, 0 = all; the result does not depend on it
 	unsigned threads{0};

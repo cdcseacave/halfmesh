@@ -43,6 +43,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the faces as they are. The same measured bound is then met with a few faces
   in a hundred fewer. The quadric bound is unchanged. **Python:** no change to
   the interface; `bound="distance"` returns fewer faces.
+- **A distance-bounded run is cut into smaller parts.** With `partFaces` left
+  at 0, a run under `ErrorBound::Distance` takes parts of half the size of a
+  quadric run, and is cut into parts from half the mesh size on. Its threads
+  are then loaded more evenly. **Python:** no change to the interface.
 
 ## [0.5.3]
 
