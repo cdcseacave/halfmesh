@@ -1559,6 +1559,80 @@ TEST(SimplifyDistance, BothSurfacesStayWithinTheBound)
 	}
 }
 
+// A part starts under the quadric bound, at a share of each tolerance, and is
+// then measured whole against its input before the distance bound goes on: the
+// result is within the bound as that of the distance bound alone is, for about
+// as many faces.
+TEST(SimplifyDistance, AFirstPhaseUnderTheQuadricBoundIsMeasuredWhole)
+{
+	for (const bool open : {false, true}) {
+		const Mesh input = open ? WavySheet(120, 43) : BumpySphere(41);
+		const float boundSq = open ? 1e-6f : 4e-6f;
+		const std::vector<float> bound(input.vertices.size(), boundSq);
+		for (const unsigned partFaces : {1u << 30, 2048u}) {
+			SCOPED_TRACE(testing::Message() << "open " << open << " partFaces " << partFaces);
+			SimplifyParams params;
+			params.vertexMaxError = bound;
+			params.bound = ErrorBound::Distance;
+			params.partFaces = partFaces;
+			const SimplifyArraysResult phased = SimplifyArrays(input.vertices, input.faces, params);
+			params.onePhaseForTest = true;
+			const SimplifyArraysResult single = SimplifyArrays(input.vertices, input.faces, params);
+			EXPECT_GT(phased.numPhasedParts, 0u);
+			EXPECT_GE(phased.numPhaseRuns, phased.numPhasedParts);
+			EXPECT_EQ(single.numPhasedParts, 0u);
+			EXPECT_LT(phased.faces.size(), input.faces.size() / 2);
+			EXPECT_LT(phased.faces.size(), single.faces.size() + single.faces.size() / 10);
+			Mesh mesh;
+			mesh.vertices = phased.vertices;
+			mesh.faces = phased.faces;
+			const double limit = std::sqrt(boundSq) * 1.001;
+			const Deviation toOutput = DeviationFrom(input, mesh), toInput = DeviationFrom(mesh, input);
+			EXPECT_LE(toOutput.vertices, limit);
+			EXPECT_LE(toOutput.edges, limit);
+			EXPECT_LE(toInput.vertices, limit);
+			EXPECT_LE(toInput.edges, limit);
+			EXPECT_LE(toInput.centroids, limit);
+			for (size_t v = 0; v < phased.vertices.size(); ++v)
+				EXPECT_LE(phased.vertexError[v], boundSq * 1.001f);
+			EXPECT_TRUE(mesh.BuildHalfEdges());
+			EXPECT_TRUE(mesh.ValidateHalfMesh());
+		}
+	}
+}
+
+// On a rough scan the first phase leaves places out of tolerance: it is run
+// again with the input vertices around them held, and the bound holds.
+TEST(SimplifyDistance, AFirstPhaseThatStraysIsRunAgainWithThePlaceHeld)
+{
+	Mesh file;
+	const std::string path = TestMeshPath();
+	if (!file.Load(path))
+		GTEST_SKIP() << "tests/data/mesh.ply not found at: " << path;
+	const Mesh& input = file;
+	const float size = 1e-3f * static_cast<float>(BBoxDiag(input));
+	const std::vector<float> bound(input.vertices.size(), size * size);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	params.partFaces = 4096;
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	EXPECT_GT(output.numPhasedParts, 0u);
+	EXPECT_GT(output.numPhaseRuns, output.numPhasedParts);
+	EXPECT_LT(output.faces.size(), input.faces.size() / 2);
+	Mesh mesh;
+	mesh.vertices = output.vertices;
+	mesh.faces = output.faces;
+	const double limit = size * 1.001;
+	const Deviation toOutput = DeviationFrom(input, mesh), toInput = DeviationFrom(mesh, input);
+	EXPECT_LE(toOutput.vertices, limit);
+	EXPECT_LE(toOutput.edges, limit);
+	EXPECT_LE(toInput.vertices, limit);
+	EXPECT_LE(toInput.edges, limit);
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+}
+
 // The quadric bound does not hold the distance: the distance bound is what
 // makes the difference, at the price of some faces.
 TEST(SimplifyDistance, HoldsWhereTheQuadricBoundDoesNot)

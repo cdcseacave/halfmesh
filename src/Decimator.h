@@ -145,6 +145,16 @@ struct DecimatorPart
 	// how far the held reference vertices are from each face, and nothing of how
 	// far the face is from the reference
 	bool faceErrorBothWays{true};
+	// With a reference given and nothing on record of how the part lies against
+	// it (`ownedHead`, `ownedNext` and `faceError` empty): before any collapse
+	// each reference vertex without a vertex on it goes to the nearest face,
+	// and the part is measured whole against the reference, the way a collapse
+	// measures the faces it changes. Where that finds the two further apart
+	// than the tolerance, or cannot show them within it, nothing is decimated:
+	// Decimate() returns false with the reference vertices around each such
+	// place in `offending`, and the part is not to be used again.
+	bool unmeasured{false};
+	std::vector<uint32_t> offending;
 	// out, quadric bound: per vertex, the root of the mean squared distance to
 	// the planes it merged, plus `spent`
 	std::vector<float> error;

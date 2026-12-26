@@ -400,6 +400,45 @@ TEST(InternalsTest, NoCollapseJoinsTwoCopiesOfAVertex)
 	}
 }
 
+// A part that comes with a reference and no record of how it lies against it
+// is measured whole before any collapse: within the tolerance it goes on from
+// what it measured, and else names the reference vertices of the place.
+TEST(InternalsTest, AnUnmeasuredPartIsMeasuredAgainstItsReference)
+{
+	const int n = 8;
+	const uint32_t lifted = 4 * (n + 1) + 4;
+	const float tolerance = 0.05f;
+	for (const float height : {0.5f * tolerance, 2 * tolerance}) {
+		SCOPED_TRACE(height);
+		halfmesh::detail::DecimatorPart part = GridPart(n, tolerance * tolerance);
+		part.distance = true;
+		part.unmeasured = true;
+		part.refVertices = part.vertices;
+		part.refVertices[lifted].z() = height;
+		part.refFaces = part.faces;
+		part.refId = part.vertexId;
+		part.refTolerance.assign(part.vertices.size(), tolerance * tolerance);
+		part.refIndex = part.vertexId;
+		part.refIndex[lifted] = math::NO_ID;
+		part.moved.assign(part.vertices.size(), 0);
+		part.moved[lifted] = 1;
+		const size_t numFaces = part.faces.size();
+		const bool within = height <= tolerance;
+		ASSERT_EQ(halfmesh::detail::Decimate(part), within);
+		if (within) {
+			EXPECT_TRUE(part.offending.empty());
+			EXPECT_LT(part.faces.size(), numFaces);
+			ASSERT_EQ(part.faceError.size(), part.faces.size());
+			// the lifted vertex is held by a face, which says how far it is
+			const float most = *std::max_element(part.faceError.begin(), part.faceError.end());
+			EXPECT_GE(most, height * 0.999f);
+			EXPECT_LE(most, tolerance * 1.001f);
+		} else {
+			EXPECT_NE(std::find(part.offending.begin(), part.offending.end(), lifted), part.offending.end());
+		}
+	}
+}
+
 TEST(InternalsTest, ParallelForEachRunsEveryIndexOnce)
 {
 	BS::light_thread_pool pool(4);

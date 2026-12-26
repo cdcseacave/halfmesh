@@ -51,6 +51,10 @@ The `Mesh` class is split across several TUs by concern:
   collapse from the faces as they are (the driver carries none between rounds).
   The quadric bound uses the same `HeightGap` for `SimplifyParams::maxStep`, a limit
   on one collapse that keeps no record.
+  A part given a reference and no record of how it lies against it (`unmeasured`)
+  is measured whole before any collapse (`DistanceBound::Adopt`): each reference
+  vertex goes to the nearest face, each reference edge and each edge of the part is
+  certified once, and a place out of tolerance is named instead of decimated.
   A piece cut from a larger mesh names the copies it holds of one outline vertex
   (`copyOf`): no collapse leaves its survivor next to two of them, which the link
   condition inside the piece cannot see.
@@ -63,7 +67,9 @@ The `Mesh` class is split across several TUs by concern:
   (`DecimateRegion`: chunks of the border strip in parallel, then the rings around the
   vertices the chunks shared). Under the distance bound, where the first round left few
   faces, the later passes share the working input as one reference and those rings run
-  in chunks of their own before the last pass. With a reference given (`SetReference`): one kernel on
+  in chunks of their own before the last pass. A part of the first round under that
+  bound begins under the quadric bound at a share of each tolerance and is then
+  measured whole (`DecimateInPhases`), again with a place held where it strayed. With a reference given (`SetReference`): one kernel on
   the whole mesh against the caller's surface, cut down to what lies around the mesh,
   each reference vertex held by the nearest face within its tolerance.
 - `MeshPiece.cpp` — `Mesh::DecimatePiece`: repair, hole closing, component removal and

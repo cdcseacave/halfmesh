@@ -500,8 +500,10 @@ no vertex moved; `repair = false` refuses such input instead).
   bound among its own and its neighbours'. A collapse is passed without a
   measurement when the faces before it and after it lie closer together than
   what the faces before it have left of the bound: both surfaces are then
-  within the bound of the input by that alone. It keeps more faces and takes
-  several times longer.
+  within the bound of the input by that alone. A run without `vertexError` or
+  a reference begins each part under the quadric bound, at a quarter of each
+  tolerance, and measures the result whole in the same way before it goes on
+  collapse by collapse. It keeps more faces and takes several times longer.
 - `vertexError`: the error an earlier pass spent at each vertex (squared), so
   that the passes together stay within the bound. `SimplifyResult::vertexError`
   returns it and `maxError` the largest ratio of a distance, measured or bounded

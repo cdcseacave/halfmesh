@@ -183,6 +183,9 @@ struct SimplifyParams
 	// test builds only, distance bound: the second round gathers a reference
 	// for each chunk also where its chunks would share the working input
 	bool gatherReferenceForTest{false};
+	// test builds only, distance bound: every part is measured collapse by
+	// collapse from the start, with no first phase under the quadric bound
+	bool onePhaseForTest{false};
 #endif
 };
 
@@ -218,6 +221,10 @@ struct SimplifyArraysResult
 	// into, those of its later passes together, and the passes whose chunks
 	// shared the working input for a reference
 	unsigned numChunks{0}, numJointChunks{0}, numSharedPasses{0};
+	// test builds only, distance bound: the parts that began with a phase
+	// under the quadric bound and were measured whole after it, and how often
+	// that phase was run for them in all
+	unsigned numPhasedParts{0}, numPhaseRuns{0};
 	// test builds only, distance bound: the collapses passed on the gap between
 	// the faces before and after, without a measurement against the input
 	size_t numShortcuts{0};

@@ -54,6 +54,18 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   quadric bound is unchanged. **Python:** no change to the interface;
   `simplify(bound="distance")`, `decimate_piece()` and `finish_seam()` return
   different faces than 0.5.3 for the same input.
+- **A distance-bounded part begins under the quadric bound.** A run under
+  `ErrorBound::Distance` without `vertexError` or a reference first decimates
+  each part under the quadric bound, to a quarter of each tolerance, which
+  costs a fraction of the measured test. The result is then measured whole
+  against the input, both ways, as a collapse measures the faces it changes,
+  and the run goes on collapse by collapse from what was measured. Where the
+  measurement finds the surface out of tolerance, that phase is run again with
+  the place held, and a part that does not settle is decimated as before. The
+  guarantee is the same; a run takes less time and returns a fraction of a
+  percent more or fewer faces. **Python:** no change to the interface;
+  `simplify(bound="distance")` and `decimate_piece()` return different faces
+  for the same input.
 - **The distance bound orders and places by the faces as they are.** Under
   `ErrorBound::Distance` the quadrics only order the collapses and place the
   new vertex, the bound being measured. They were the sum over every face that

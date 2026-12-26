@@ -67,6 +67,12 @@ constexpr unsigned kJointRings = 2;
 // under the distance bound the islands of the last pass run in chunks of no
 // fewer faces than this: a face there costs what many cost under the quadric
 constexpr size_t kDistanceJointFaces = 256;
+// The share of each tolerance the first phase of a distance-bounded part is
+// decimated to under the quadric bound, a power of two for a bound to scale
+// there and back unchanged, and how often that phase is run before the part
+// is decimated in one.
+constexpr float kFirstShare = 0.25f;
+constexpr unsigned kMostAttempts = 5;
 // The reference of a chunk is gathered through maps addressed by index when a
 // pass has no more chunks than this, and those that run at a time need no more
 // slots than that between them.
@@ -225,17 +231,106 @@ void SplitPinchedVertices(DecimatorPart& part, bool cut)
 		}
 }
 
+// A part under the distance bound that is its own reference and starts with
+// nothing on record, in two phases. First under the quadric bound, to a share
+// of each tolerance: that costs a fraction of the measured test and leaves the
+// surface within the tolerance nearly everywhere. The kernel then measures the
+// result whole against the input, and goes on under the distance bound from
+// what it measured. Where the measurement finds a place out of tolerance, the
+// first phase is run again with the input vertices around it frozen. False,
+// with the part as it came, when the structure refuses the part or the phases
+// do not come to an end; else `runs` is how often the first phase was run.
+bool DecimateInPhases(DecimatorPart& part, uint8_t& runs)
+{
+	const size_t numLocal = part.vertices.size();
+	std::vector<uint8_t> held;
+	for (unsigned attempt = 0; attempt < kMostAttempts; ++attempt) {
+		// (the caller's ids are not unique where a pinched vertex was split:
+		// a survivor is followed by its index in the part)
+		DecimatorPart first = part;
+		first.distance = false;
+		first.refTolerance.clear();
+		first.maxStep = 0;
+		first.tolerance.resize(numLocal);
+		for (size_t i = 0; i < numLocal; ++i)
+			first.tolerance[i] = std::max(part.refTolerance[i], 0.f) * (kFirstShare * kFirstShare);
+		std::iota(first.vertexId.begin(), first.vertexId.end(), 0u);
+		if (!held.empty()) {
+			first.frozen.resize(numLocal, 0);
+			for (size_t i = 0; i < numLocal; ++i)
+				first.frozen[i] = first.frozen[i] || held[i];
+		}
+		if (!detail::Decimate(first))
+			return false;
+		const size_t numLeft = first.vertices.size();
+		DecimatorPart second;
+		second.maxNormalChange = part.maxNormalChange;
+		second.minAngle = part.minAngle;
+		second.regularize = part.regularize;
+		second.targetFaces = part.targetFaces;
+		second.distance = true;
+		second.unmeasured = true;
+		second.refVertices = part.vertices;
+		second.refFaces = part.faces;
+		second.refId = part.vertexId;
+		second.refTolerance = part.refTolerance;
+		second.vertexId.resize(numLeft);
+		second.refIndex.resize(numLeft);
+		second.frozen.resize(part.frozen.empty() ? 0 : numLeft);
+		second.copyOf.resize(part.copyOf.empty() ? 0 : numLeft);
+		for (size_t i = 0; i < numLeft; ++i) {
+			const uint32_t local = first.vertexId[i];
+			second.vertexId[i] = part.vertexId[local];
+			second.refIndex[i] = first.moved[i] ? NO_ID : local;
+			if (!part.frozen.empty())
+				second.frozen[i] = part.frozen[local];
+			if (!part.copyOf.empty())
+				second.copyOf[i] = part.copyOf[local];
+		}
+		second.vertices = std::move(first.vertices);
+		second.faces = std::move(first.faces);
+		second.bound = std::move(first.bound);
+		second.moved = std::move(first.moved);
+		second.faceId = std::move(first.faceId);
+		// (what an open edge replaced was listed with the share of its bound
+		// the first phase worked to)
+		second.chainHead = std::move(first.chainHead);
+		second.chainPool = std::move(first.chainPool);
+		for (DecimatorPart::ChainPoint& point : second.chainPool)
+			point.bound /= kFirstShare * kFirstShare;
+		if (detail::Decimate(second)) {
+			part = std::move(second);
+			runs = static_cast<uint8_t>(attempt + 1);
+			return true;
+		}
+		if (second.offending.empty())
+			return false;
+		held.resize(numLocal, 0);
+		for (const uint32_t r : second.offending)
+			held[r] = 1;
+	}
+	return false;
+}
+
 // Decimate a part, splitting its pinched vertices when the half-edge structure
 // refuses it as it is. A part that still cannot be built is left as it came.
 // `cut`: the part is a piece of a larger mesh that it goes back into by the
 // ids of its vertices, where the copies of a split vertex are one again.
-bool DecimatePart(DecimatorPart& part, bool cut)
+bool DecimatePart(DecimatorPart& part, bool cut, bool phases = false, uint8_t* phaseRuns = nullptr)
 {
-	if (detail::Decimate(part))
-		return true;
-	SplitPinchedVertices(part, cut);
-	if (detail::Decimate(part))
-		return true;
+	uint8_t runs = 0;
+	ASSERT(!phases || (part.distance && !part.shared && part.refVertices.empty() && part.refSpent.empty() && part.seed.empty() && part.ownedHead.empty()));
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		if (attempt == 1)
+			SplitPinchedVertices(part, cut);
+		if (phases && DecimateInPhases(part, runs)) {
+			if (phaseRuns)
+				*phaseRuns = runs;
+			return true;
+		}
+		if (detail::Decimate(part))
+			return true;
+	}
 	part.moved.resize(part.vertices.size(), 0);
 	return false;
 }
@@ -500,6 +595,12 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 	// nearest face when that is within its tolerance; any other is held by
 	// nothing here, like one beyond the outline of a piece.
 	const bool external = distance && !params.referenceFaces.empty();
+	// a part that is its own reference and starts with nothing spent begins
+	// under the quadric bound, DecimateInPhases()
+	bool phases = distance && !external && !hasSpent;
+#ifdef HALFMESH_TEST_HOOKS
+	phases = phases && !params.onePhaseForTest;
+#endif
 	const auto SetReference = [&](DecimatorPart& part) {
 		const std::span<const Vertex> refVertices = params.referenceVertices;
 		const std::span<const Face> refFaces = params.referenceFaces;
@@ -639,8 +740,13 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			SetReference(part);
 		else
 			SetTolerances(part);
-		if (!DecimatePart(part, false))
+		uint8_t phaseRuns = 0;
+		if (!DecimatePart(part, false, phases, &phaseRuns))
 			REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
+#ifdef HALFMESH_TEST_HOOKS
+		result.numPhasedParts = phaseRuns > 0;
+		result.numPhaseRuns = phaseRuns;
+#endif
 		maxRatio = part.maxRatio;
 #ifdef HALFMESH_TEST_HOOKS
 		result.numShortcuts = part.numShortcuts;
@@ -737,7 +843,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 
 		// 4. round 1: every part on its own, its border vertices frozen
 		std::vector<DecimatorPart> parts(numParts);
-		std::vector<uint8_t> partFailed(numParts, 0);
+		std::vector<uint8_t> partFailed(numParts, 0), phaseRuns(numParts, 0);
 		ParallelForEach(pool, numParts, [&](size_t p) {
 			DecimatorPart& part = parts[p];
 			const size_t numInterior = partVertices[p];
@@ -774,8 +880,14 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			}
 			SetOptions(part);
 			SetTolerances(part);
-			partFailed[p] = !DecimatePart(part, true);
+			partFailed[p] = !DecimatePart(part, true, phases, &phaseRuns[p]);
 		});
+#ifdef HALFMESH_TEST_HOOKS
+		for (const uint8_t runs : phaseRuns) {
+			result.numPhasedParts += runs > 0;
+			result.numPhaseRuns += runs;
+		}
+#endif
 		order = std::vector<FIndex>();
 		if (std::count(partFailed.begin(), partFailed.end(), uint8_t(1)) > 0)
 			REPORT_WARNING("Simplify: the half-edge structure refused {} of {} parts; they are not decimated",
