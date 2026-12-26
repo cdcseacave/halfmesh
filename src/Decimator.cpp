@@ -173,6 +173,10 @@ constexpr float kCosTurned = 0.9659258f;
 constexpr unsigned kMostFan = 24;
 // what a bound from such a comparison is held to be larger by, for its floats
 constexpr float kGapMargin = 1.001f;
+// HeightGap() of a collapse that moves a vertex on an open edge
+constexpr float kGapOpen = -2.f;
+// the name of a survivor that is on neither endpoint
+constexpr VIndex kNewVertex = math::NO_ID - 2;
 
 // Two lines over [0,1] bound a distance from above: one starts at `from0` and
 // rises by `rise0` to the far end, the other starts at the far end at `from1`
@@ -225,6 +229,142 @@ void ClosestOnSegments(const Vertex& a0, const Vertex& a1, const Vertex& b0, con
 		t = 1;
 		s = std::clamp((b - c) / a, Type(0), Type(1));
 	}
+}
+
+// The largest gap between the faces before a collapse and the faces after it,
+// measured along their mean normal; below zero when it does not bound their
+// distance (kGapOpen when a vertex that moves is on an open edge). It does
+// when no face of either set is turned away from that normal and one of the
+// two is a single turn of faces around a vertex inside: both are then height
+// fields over the outline they share. Their difference is linear between the
+// vertices of either and the points where an edge of one crosses an edge of
+// the other, so it is largest at one of those.
+// The collapse of v0-v1 into `at`: `keep` stays in place and takes `removed`,
+// or with keep == NO_ID both move; `survivor` names the vertex that results.
+float HeightGap(const HalfMesh& halfMesh, const std::vector<Vertex>& vertices, VIndex v0, VIndex v1, VIndex keep, VIndex removed, VIndex survivor, const Vertex& at)
+{
+	const bool both = keep == math::NO_ID;
+	if (both ? halfMesh.VIsBoundary(v0) || halfMesh.VIsBoundary(v1) : halfMesh.VIsBoundary(removed))
+		return kGapOpen;
+	struct Flat
+	{
+		Vertex x[3];
+		VIndex id[3];
+	};
+	Flat before[kMostFan], after[kMostFan];
+	unsigned numBefore = 0, numAfter = 0;
+	Vertex normal = Vertex::Zero();
+	const VIndex movers[2] = {both ? v0 : removed, both ? v1 : VIndex(math::NO_ID)};
+	for (const VIndex mover : movers) {
+		if (mover == math::NO_ID)
+			continue;
+		for (const FIndex iF : halfMesh.VAdjacentFaces(mover)) {
+			const Face face = halfMesh.F(iF);
+			const bool has0 = face[0] == v0 || face[1] == v0 || face[2] == v0;
+			const bool has1 = face[0] == v1 || face[1] == v1 || face[2] == v1;
+			if (has0 && has1 && mover != movers[0])
+				continue; // the faces of the edge are listed once
+			if (numBefore == kMostFan)
+				return -1;
+			Flat& old = before[numBefore++];
+			for (int c = 0; c < 3; ++c) {
+				old.x[c] = vertices[face[c]];
+				old.id[c] = face[c];
+			}
+			normal += (old.x[1] - old.x[0]).cross(old.x[2] - old.x[0]);
+			if (has0 && has1)
+				continue;
+			Flat& fresh = after[numAfter++];
+			for (int c = 0; c < 3; ++c) {
+				fresh.x[c] = face[c] == mover ? at : vertices[face[c]];
+				fresh.id[c] = face[c] == mover ? survivor : face[c];
+			}
+			normal += (fresh.x[1] - fresh.x[0]).cross(fresh.x[2] - fresh.x[0]);
+		}
+	}
+	const Type length = normal.norm();
+	if (!(length > 0))
+		return -1;
+	normal /= length;
+	// a frame at the survivor with the normal as its height
+	Vertex side = std::abs(normal.x()) < Type(0.7) ? Vertex(1, 0, 0) : Vertex(0, 1, 0);
+	side = (side - normal * side.dot(normal)).normalized();
+	const Vertex other = normal.cross(side);
+	const auto Lay = [&](const Vertex& x) {
+		const Vertex offset = x - at;
+		return Vertex(offset.dot(side), offset.dot(other), offset.dot(normal));
+	};
+	const auto Area = [](const Vertex& a, const Vertex& b, const Vertex& c) { return (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x()); };
+	const auto LayAll = [&](Flat* faces, unsigned count) {
+		for (unsigned i = 0; i < count; ++i) {
+			for (int c = 0; c < 3; ++c)
+				faces[i].x[c] = Lay(faces[i].x[c]);
+			if (!(Area(faces[i].x[0], faces[i].x[1], faces[i].x[2]) > 0))
+				return false;
+		}
+		return true;
+	};
+	if (!LayAll(before, numBefore) || !LayAll(after, numAfter))
+		return -1;
+	// one turn: the faces around the vertex inside pass a direction once
+	const VIndex hub = both ? survivor : removed;
+	const Flat* around = both ? after : before;
+	unsigned turns = 0;
+	for (unsigned i = 0; i < (both ? numAfter : numBefore); ++i)
+		for (int c = 0; c < 3; ++c)
+			if (around[i].id[c] == hub && around[i].x[(c + 1) % 3].y() <= around[i].x[c].y() && around[i].x[(c + 2) % 3].y() > around[i].x[c].y())
+				++turns;
+	if (turns != 1)
+		return -1;
+	// the height of a set of faces under a point; false outside all of them
+	const auto Height = [&](const Flat* faces, unsigned count, const Vertex& q, Type& height) {
+		for (unsigned i = 0; i < count; ++i) {
+			const Type a0 = Area(q, faces[i].x[1], faces[i].x[2]), a1 = Area(faces[i].x[0], q, faces[i].x[2]), a2 = Area(faces[i].x[0], faces[i].x[1], q);
+			if (a0 >= 0 && a1 >= 0 && a2 >= 0 && a0 + a1 + a2 > 0) {
+				height = (a0 * faces[i].x[0].z() + a1 * faces[i].x[1].z() + a2 * faces[i].x[2].z()) / (a0 + a1 + a2);
+				return true;
+			}
+		}
+		return false;
+	};
+	Type gap = 0, height;
+	for (const VIndex mover : movers) {
+		if (mover == math::NO_ID)
+			continue;
+		const Vertex q = Lay(vertices[mover]);
+		if (!Height(after, numAfter, q, height))
+			return -1;
+		gap = std::max(gap, std::abs(q.z() - height));
+	}
+	if (both) {
+		if (!Height(before, numBefore, Vertex::Zero(), height))
+			return -1;
+		gap = std::max(gap, std::abs(height));
+	}
+	// each edge that goes against each edge that comes
+	const auto Moves = [&](VIndex id) { return both ? id == v0 || id == v1 : id == removed; };
+	for (unsigned i = 0; i < numBefore; ++i)
+		for (int c = 0; c < 3; ++c) {
+			const int d = (c + 1) % 3;
+			if (!Moves(before[i].id[c]) || (Moves(before[i].id[d]) && before[i].id[c] > before[i].id[d]))
+				continue;
+			const Vertex& a = before[i].x[c];
+			const Vertex& b = before[i].x[d];
+			for (unsigned j = 0; j < numAfter; ++j)
+				for (int k = 0; k < 3; ++k) {
+					const int l = (k + 1) % 3;
+					if (after[j].id[k] != survivor || after[j].id[l] == before[i].id[d])
+						continue;
+					const Vertex& g = after[j].x[k];
+					const Vertex& h = after[j].x[l];
+					const Type d1 = Area(g, h, a), d2 = Area(g, h, b), d3 = Area(a, b, g), d4 = Area(a, b, h);
+					if ((d1 > 0) == (d2 > 0) || (d3 > 0) == (d4 > 0) || d1 == d2 || d3 == d4)
+						continue;
+					const Type s = d1 / (d1 - d2), t = d3 / (d3 - d4);
+					gap = std::max(gap, std::abs(a.z() + s * (b.z() - a.z()) - g.z() - t * (h.z() - g.z())));
+				}
+		}
+	return static_cast<float>(gap);
 }
 
 // The distance bound of one run: the reference surface, the face that holds
@@ -465,7 +605,7 @@ class DistanceBound
 				tolerance = std::min(tolerance, least[entry.slot]);
 			}
 			if (tolerance > 0 && most * most < tolerance) {
-				const float gap = HeightGap(v0, v1, keep, removed);
+				const float gap = HeightGap(halfMesh, vertices, v0, v1, keep, removed, survivorId, p);
 				const float all = (most + gap) * kGapMargin;
 				if (gap >= 0 && all * all <= tolerance) {
 					for (FanFace& entry : fan)
@@ -779,8 +919,6 @@ class DistanceBound
 	static constexpr uint32_t kOutside = math::NO_ID;
 	// in `holder`: a vertex of the part sits on the reference vertex, by its index
 	static constexpr uint32_t kPresent = 0x80000000u;
-	// the name of a survivor that is on neither endpoint
-	static constexpr VIndex kNewVertex = math::NO_ID - 2;
 	struct FanFace
 	{
 		uint32_t slot;
@@ -1155,129 +1293,6 @@ class DistanceBound
 		}
 		return EdgeWalk(ra, rb, cut);
 	}
-	// The largest gap between the faces before the collapse and the faces after
-	// it, measured along their mean normal; below zero when it does not bound
-	// their distance. It does when no face of either set is turned away from
-	// that normal and one of the two is a single turn of faces around a vertex
-	// inside: both are then height fields over the outline they share. Their
-	// difference is linear between the vertices of either and the points where
-	// an edge of one crosses an edge of the other, so it is largest at one of
-	// those.
-	float HeightGap(VIndex v0, VIndex v1, VIndex keep, VIndex removed) const
-	{
-		const std::vector<Vertex>& vertices = part.vertices;
-		const bool both = keep == math::NO_ID;
-		if (fan.size() > kMostFan || (both ? halfMesh.VIsBoundary(v0) || halfMesh.VIsBoundary(v1) : halfMesh.VIsBoundary(removed)))
-			return -1;
-		struct Flat
-		{
-			Vertex x[3];
-			VIndex id[3];
-		};
-		Flat before[kMostFan], after[kMostFan];
-		unsigned numBefore = 0, numAfter = 0;
-		Vertex normal = Vertex::Zero();
-		for (const FanFace& entry : fan) {
-			const Face face = halfMesh.F(entry.face);
-			Flat& old = before[numBefore++];
-			for (int c = 0; c < 3; ++c) {
-				old.x[c] = vertices[face[c]];
-				old.id[c] = face[c];
-			}
-			normal += (old.x[1] - old.x[0]).cross(old.x[2] - old.x[0]);
-			if (!entry.kept)
-				continue;
-			Flat& fresh = after[numAfter++];
-			for (int c = 0; c < 3; ++c) {
-				fresh.x[c] = entry.corner[c];
-				fresh.id[c] = entry.name[c];
-			}
-			normal += (fresh.x[1] - fresh.x[0]).cross(fresh.x[2] - fresh.x[0]);
-		}
-		const Type length = normal.norm();
-		if (!(length > 0))
-			return -1;
-		normal /= length;
-		// a frame at the survivor with the normal as its height
-		Vertex side = std::abs(normal.x()) < Type(0.7) ? Vertex(1, 0, 0) : Vertex(0, 1, 0);
-		side = (side - normal * side.dot(normal)).normalized();
-		const Vertex other = normal.cross(side);
-		const auto Lay = [&](const Vertex& x) {
-			const Vertex offset = x - survivorAt;
-			return Vertex(offset.dot(side), offset.dot(other), offset.dot(normal));
-		};
-		const auto Area = [](const Vertex& a, const Vertex& b, const Vertex& c) { return (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x()); };
-		const auto LayAll = [&](Flat* faces, unsigned count) {
-			for (unsigned i = 0; i < count; ++i) {
-				for (int c = 0; c < 3; ++c)
-					faces[i].x[c] = Lay(faces[i].x[c]);
-				if (!(Area(faces[i].x[0], faces[i].x[1], faces[i].x[2]) > 0))
-					return false;
-			}
-			return true;
-		};
-		if (!LayAll(before, numBefore) || !LayAll(after, numAfter))
-			return -1;
-		// one turn: the faces around the vertex inside pass a direction once
-		const VIndex hub = both ? survivorId : removed;
-		const Flat* around = both ? after : before;
-		unsigned turns = 0;
-		for (unsigned i = 0; i < (both ? numAfter : numBefore); ++i)
-			for (int c = 0; c < 3; ++c)
-				if (around[i].id[c] == hub && around[i].x[(c + 1) % 3].y() <= around[i].x[c].y() && around[i].x[(c + 2) % 3].y() > around[i].x[c].y())
-					++turns;
-		if (turns != 1)
-			return -1;
-		// the height of a set of faces under a point; false outside all of them
-		const auto Height = [&](const Flat* faces, unsigned count, const Vertex& q, Type& height) {
-			for (unsigned i = 0; i < count; ++i) {
-				const Type a0 = Area(q, faces[i].x[1], faces[i].x[2]), a1 = Area(faces[i].x[0], q, faces[i].x[2]), a2 = Area(faces[i].x[0], faces[i].x[1], q);
-				if (a0 >= 0 && a1 >= 0 && a2 >= 0 && a0 + a1 + a2 > 0) {
-					height = (a0 * faces[i].x[0].z() + a1 * faces[i].x[1].z() + a2 * faces[i].x[2].z()) / (a0 + a1 + a2);
-					return true;
-				}
-			}
-			return false;
-		};
-		Type gap = 0, height;
-		for (const VIndex mover : {both ? v0 : removed, both ? v1 : VIndex(math::NO_ID)}) {
-			if (mover == math::NO_ID)
-				continue;
-			const Vertex q = Lay(vertices[mover]);
-			if (!Height(after, numAfter, q, height))
-				return -1;
-			gap = std::max(gap, std::abs(q.z() - height));
-		}
-		if (both) {
-			if (!Height(before, numBefore, Vertex::Zero(), height))
-				return -1;
-			gap = std::max(gap, std::abs(height));
-		}
-		// each edge that goes against each edge that comes
-		const auto Moves = [&](VIndex id) { return both ? id == v0 || id == v1 : id == removed; };
-		for (unsigned i = 0; i < numBefore; ++i)
-			for (int c = 0; c < 3; ++c) {
-				const int d = (c + 1) % 3;
-				if (!Moves(before[i].id[c]) || (Moves(before[i].id[d]) && before[i].id[c] > before[i].id[d]))
-					continue;
-				const Vertex& a = before[i].x[c];
-				const Vertex& b = before[i].x[d];
-				for (unsigned j = 0; j < numAfter; ++j)
-					for (int k = 0; k < 3; ++k) {
-						const int l = (k + 1) % 3;
-						if (after[j].id[k] != survivorId || after[j].id[l] == before[i].id[d])
-							continue;
-						const Vertex& g = after[j].x[k];
-						const Vertex& h = after[j].x[l];
-						const Type d1 = Area(g, h, a), d2 = Area(g, h, b), d3 = Area(a, b, g), d4 = Area(a, b, h);
-						if ((d1 > 0) == (d2 > 0) || (d3 > 0) == (d4 > 0) || d1 == d2 || d3 == d4)
-							continue;
-						const Type s = d1 / (d1 - d2), t = d3 / (d3 - d4);
-						gap = std::max(gap, std::abs(a.z() + s * (b.z() - a.z()) - g.z() - t * (h.z() - g.z())));
-					}
-			}
-		return static_cast<float>(gap);
-	}
 	// a distance measured from the output to a reference face
 	void Record(float distance, uint32_t face, float toleranceSq)
 	{
@@ -1604,6 +1619,7 @@ bool Decimate(DecimatorPart& part)
 	const double cosNormalChange = part.maxNormalChange > 0 ? std::cos(double(part.maxNormalChange) * std::numbers::pi / 180) : -2;
 	const double cosMinAngle = part.minAngle > 0 ? std::cos(double(part.minAngle) * std::numbers::pi / 180) : 2;
 	const bool guarded = cosNormalChange > -2 || cosMinAngle < 2;
+	const bool stepLimited = !part.distance && part.maxStep > 0;
 
 	typedef real EdgeCost;
 	// The bound is compared with the mean squared distance to the planes the
@@ -1792,6 +1808,19 @@ bool Decimate(DecimatorPart& part)
 		if (!fits && !endsToTry) {
 			queue.pop();
 			continue;
+		}
+		// The quadric bound holds the mean over the planes a vertex merged, and
+		// one collapse may still move the surface far: the faces after it are
+		// held to this many tolerances of the faces before. Faces that fold
+		// over each other cannot be compared.
+		if (stepLimited) {
+			const float gap = HeightGap(halfMesh, vertices, iV0, iV1, candidate.keep, candidate.removed, candidate.keep != math::NO_ID ? candidate.keep : kNewVertex, p);
+			const float tolerance = !(bounds[iV0] > 0) ? tolerances[iV1] : !(bounds[iV1] > 0) ? tolerances[iV0]
+			                                                                                  : std::min(tolerances[iV0], tolerances[iV1]);
+			if (gap >= 0 ? gap * gap > part.maxStep * part.maxStep * tolerance : gap != kGapOpen) {
+				queue.pop();
+				continue;
+			}
 		}
 		if (candidate.keep != math::NO_ID && !(bounds[candidate.keep] > 0)) {
 			// onto a locked vertex: no new edge may join it to another vertex that

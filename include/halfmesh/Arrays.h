@@ -99,8 +99,8 @@ enum class ErrorBound : uint8_t {
 // What Simplify may collapse and when it stops. The per-vertex arrays have one
 // entry per input vertex; on input that needs the implicit repair a copy of a
 // split vertex takes its source's entries. Through Mesh::Simplify,
-// maxNormalChange, minAngle, regularize and threads apply only with a bound or
-// a lock.
+// maxNormalChange, minAngle, maxStep, regularize and threads apply only with a
+// bound or a lock.
 struct SimplifyParams
 {
 	// faces to keep: in (0,1) a fraction of the input, > 1 a count, 1 no face
@@ -152,6 +152,16 @@ struct SimplifyParams
 	// replaces: bad input never blocks, good regions never fall under minAngle.
 	float maxNormalChange{75};
 	float minAngle{5};
+	// Quadric bound only: the furthest one collapse may move the surface, in
+	// tolerances (the square root of the smaller bound of its two vertices);
+	// 0 = no limit. The faces after a collapse are compared with the faces it
+	// replaces, both ways. A collapse inside the surface whose faces fold over
+	// each other cannot be compared and is rejected; one that moves a vertex
+	// on an open edge is left to the rule for open edges. It limits each
+	// collapse and not their sum: the largest errors get smaller, at the price
+	// of some faces, and are still not bounded. ErrorBound::Distance bounds
+	// them.
+	float maxStep{0};
 	// Weight of the regularizer against one face plane; 0 disables. It adds to
 	// each vertex the squared distance to the line through it along its normal,
 	// so that where the surface is flat and the planes say nothing, short edges

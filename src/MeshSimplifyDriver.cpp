@@ -429,6 +429,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 	const auto SetOptions = [&](DecimatorPart& part) {
 		part.maxNormalChange = params.maxNormalChange;
 		part.minAngle = params.minAngle;
+		part.maxStep = params.maxStep > 0 ? params.maxStep : 0.f;
 		part.regularize = params.regularize > 0 ? params.regularize : 0.f;
 		part.distance = distance;
 	};

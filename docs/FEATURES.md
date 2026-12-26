@@ -529,6 +529,17 @@ no vertex moved; `repair = false` refuses such input instead).
   smallest new angle is below the limit and below the smallest angle of the
   faces it replaces. `regularize` (1e-3) places a merged vertex near its edge
   where the planes leave it free; the bound is tested without it.
+- `maxStep` (0 = no limit), `ErrorBound::Quadric` only: the furthest one
+  collapse may move the surface, in tolerances (the square root of the smaller
+  bound of its two vertices). The quadric bound holds a mean over the planes a
+  vertex merged, so a single collapse can still move the surface well past the
+  tolerance; with a limit, the faces after a collapse are compared with the
+  faces it replaces, both ways, and the collapse is rejected beyond it. A
+  collapse inside the surface whose faces fold over each other cannot be
+  compared and is rejected; one that moves a vertex on an open edge is left to
+  the rule for open edges. Each collapse is limited and not their sum: the
+  largest errors get smaller, for some more faces, and are still not bounded.
+  `ErrorBound::Distance` bounds them.
 - `partFaces`, `threads`: see below.
 
 A vertex on an open edge never moves. It leaves only by a collapse along the

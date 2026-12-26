@@ -109,6 +109,8 @@ def test_decimate_piece_distance_bound_and_locked_everything():
         (dict(min_component_area=0.0), "min_component_area"),
         (dict(min_angle=70.0), "min_angle"),
         (dict(regularize=-1.0), "regularize"),
+        (dict(max_step=-1.0), "max_step"),
+        (dict(max_step=1.0, bound="distance"), "max_step limits a collapse under bound='quadric'"),
     ],
 )
 def test_decimate_piece_rejects_bad_arguments(kwargs, match):
@@ -283,6 +285,16 @@ def test_piece_calls_reject_what_is_no_mesh_and_no_distance(call):
     for vertices in (np.float32(0.5), np.zeros(9, np.float32), np.zeros((4, 2), np.float32)):
         with pytest.raises(ValueError, match="vertices must have shape"):
             call(vertices, f, bound)
+
+
+def test_piece_calls_pass_max_step_on_to_the_decimation():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    sv, sf = hm.simplify(v, f, vertex_max_error=bound, max_step=1.0)[:2]
+    pv, pf = hm.decimate_piece(v, f, bound, max_step=1.0, close_holes=False)[:2]
+    assert np.array_equal(pv, sv) and np.array_equal(pf, sf)
+    assert len(pf) > len(hm.decimate_piece(v, f, bound, close_holes=False)[1])
+    assert np.array_equal(hm.finish_seam(v, f, bound, max_step=1.0, max_hole_edges=0)[1], pf)
 
 
 def test_decimate_piece_does_not_weld_coincident_vertices():

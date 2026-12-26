@@ -49,6 +49,8 @@ The `Mesh` class is split across several TUs by concern:
   edge only crosses has its own raised too.
   Under that bound the quadrics only order and place: they are built again around each
   collapse from the faces as they are (the driver carries none between rounds).
+  The quadric bound uses the same `HeightGap` for `SimplifyParams::maxStep`, a limit
+  on one collapse that keeps no record.
   Single-threaded.
 - `MeshSimplifyDriver.cpp` — `SimplifyArrays`: repair, locks and tolerances, one kernel on
   the whole mesh or spatial parts in parallel plus a second round across their borders

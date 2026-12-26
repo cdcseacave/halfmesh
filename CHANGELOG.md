@@ -21,6 +21,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   Such a run is single-threaded. **Python:** `simplify()`, `decimate_piece()`
   and `finish_seam()` take `reference_vertices`, `reference_faces` and
   `reference_max_error`; arrays that do not fit raise `ValueError`.
+- **A limit on how far one collapse of the quadric bound moves the surface.**
+  `ErrorBound::Quadric` holds the mean squared distance to the planes a vertex
+  merged, so a single collapse can still move the surface well past the
+  tolerance. `SimplifyParams::maxStep` (0 = no limit, the default) rejects a
+  collapse whose faces are further from the faces they replace than that many
+  tolerances, measured both ways, and one inside the surface whose faces fold
+  over each other. It shortens the tail of the error for some more faces and a
+  little time; it does not bound the error, which `ErrorBound::Distance` does.
+  **Python:** `simplify()`, `decimate_piece()` and `finish_seam()` take
+  `max_step`; a negative or non-finite value, or any value above 0 with
+  `bound="distance"`, raises `ValueError`.
 
 ### Changed
 

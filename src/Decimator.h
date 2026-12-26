@@ -132,6 +132,9 @@ struct DecimatorPart
 	// reject a collapse whose smallest new angle is below this many degrees and
 	// below the smallest angle of the faces it replaces; 0 disables
 	float minAngle{0};
+	// quadric bound: reject a collapse whose faces are further from the faces
+	// it replaces than this many tolerances, or fold over them; 0 disables
+	float maxStep{0};
 };
 
 // Collapse edges in order of quadric error while the mean squared distance of

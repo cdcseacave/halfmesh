@@ -110,6 +110,9 @@ def test_simplify_info_reports_spent_error_only_with_a_bound():
         (dict(max_normal_change=181.0), "max_normal_change"),
         (dict(regularize=-1.0), "regularize"),
         (dict(regularize=float("nan")), "regularize"),
+        (dict(max_step=-1.0), "max_step"),
+        (dict(max_step=float("inf")), "max_step"),
+        (dict(max_step=1.0, bound="distance"), "max_step limits a collapse under bound='quadric'"),
     ],
 )
 def test_simplify_rejects_bad_bound_arguments(kwargs, match):
@@ -123,14 +126,14 @@ def test_simplify_rejects_bad_bound_arguments(kwargs, match):
 
 @pytest.mark.parametrize(
     "kwargs",
-    [dict(min_angle=10.0), dict(max_normal_change=30.0), dict(regularize=0.0), dict(threads=2)],
+    [dict(min_angle=10.0), dict(max_normal_change=30.0), dict(max_step=1.0), dict(regularize=0.0), dict(threads=2)],
 )
 def test_simplify_rejects_guard_arguments_without_a_bound_or_lock(kwargs):
     v, f = _wavy_grid(16)
     with pytest.raises(ValueError, match="apply only to a call with vertex_max_error or a lock"):
         hm.simplify(v, f, 0.5, **kwargs)
     # spelled out at their defaults they say nothing
-    assert len(hm.simplify(v, f, 0.5, min_angle=5.0, max_normal_change=75.0, regularize=1e-3, threads=0)[1]) < len(f)
+    assert len(hm.simplify(v, f, 0.5, min_angle=5.0, max_normal_change=75.0, max_step=0.0, regularize=1e-3, threads=0)[1]) < len(f)
 
 
 def test_simplify_locked_vertex_returns_the_tightest_bound_merged_onto_it():
@@ -173,6 +176,17 @@ def test_simplify_min_angle_guard_holds_its_angle():
     assert _smallest_angle(*guarded) >= 20.0 - 1e-3  # the grid's own angles are 45 and 90
     assert _smallest_angle(*free) < _smallest_angle(*guarded)
     assert len(free[1]) < len(guarded[1])  # the guard costs faces
+
+
+def test_simplify_max_step_shortens_the_tail_of_the_quadric_bound():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    plain = hm.simplify(v, f, vertex_max_error=bound)[:2]
+    limited = hm.simplify(v, f, vertex_max_error=bound, max_step=1.0)[:2]
+    # no collapse moves the surface further than the tolerance: the largest errors go, for some faces
+    assert len(plain[1]) < len(limited[1]) < len(f) // 2
+    assert _distance_to_surface(v, *limited).max() < _distance_to_surface(v, *plain).max()
+    assert np.array_equal(hm.simplify(v, f, vertex_max_error=bound, max_step=0.0)[1], plain[1])
 
 
 def test_simplify_regularizer_decides_where_flat_ground_has_no_optimum():

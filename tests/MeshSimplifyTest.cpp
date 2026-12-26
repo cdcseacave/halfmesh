@@ -2045,6 +2045,41 @@ static void ExpectSameMesh(const Mesh& a, const Mesh& b)
 			ASSERT_EQ(a.faces[f][c], b.faces[f][c]) << f;
 }
 
+// The quadric bound holds a mean over the planes a vertex merged, and one
+// collapse may still move the surface past the tolerance: a limit on the step
+// takes the largest of those away, at the price of some faces. The distance
+// bound does not read it.
+TEST(SimplifyParams, AStepLimitShortensTheTailOfTheQuadricBound)
+{
+	const Mesh input = BumpySphere(33);
+	const float boundSq = 4e-6f;
+	const std::vector<float> bound(input.vertices.size(), boundSq);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	const auto Run = [&]() {
+		SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		Mesh mesh;
+		mesh.vertices = std::move(output.vertices);
+		mesh.faces = std::move(output.faces);
+		return mesh;
+	};
+	const Mesh plain = Run();
+	params.maxStep = 1;
+	Mesh limited = Run();
+	EXPECT_GT(limited.faces.size(), plain.faces.size());
+	EXPECT_LT(limited.faces.size(), input.faces.size() / 2);
+	const Deviation plainTo = DeviationFrom(input, plain), limitedTo = DeviationFrom(input, limited);
+	EXPECT_LT(limitedTo.vertices, plainTo.vertices);
+	EXPECT_LT(limitedTo.edges, plainTo.edges);
+	EXPECT_LT(DeviationFrom(limited, input).edges, DeviationFrom(plain, input).edges);
+	EXPECT_TRUE(limited.BuildHalfEdges());
+	EXPECT_TRUE(limited.ValidateHalfMesh());
+	params.bound = ErrorBound::Distance;
+	const Mesh measured = Run();
+	params.maxStep = 0;
+	ExpectSameMesh(measured, Run());
+}
+
 TEST(DecimatePiece, EqualsTheFourCallsInARow)
 {
 	const Mesh input = PieceWithDefects(60, 3);
