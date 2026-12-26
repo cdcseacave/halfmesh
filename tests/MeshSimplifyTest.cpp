@@ -1639,12 +1639,13 @@ TEST(SimplifyDistance, AReferenceMeasuresALaterPassAgainstTheFirstInput)
 {
 	const Mesh raw = BumpySphere(37);
 	const float boundSq = 4e-6f;
-	const std::vector<float> rawBound(raw.vertices.size(), boundSq);
+	const std::vector<float> rawBound(raw.vertices.size(), boundSq), quarter(raw.vertices.size(), boundSq / 4); // half the distance
 	SimplifyParams params;
-	params.vertexMaxError = rawBound;
+	params.vertexMaxError = quarter;
 	params.bound = ErrorBound::Distance;
 	const SimplifyArraysResult first = SimplifyArrays(raw.vertices, raw.faces, params);
 	ASSERT_LT(first.faces.size(), raw.faces.size() / 2);
+	// by subtraction the second pass has the other half of the distance
 	const std::vector<float> full(first.vertices.size(), boundSq);
 	params.vertexMaxError = full;
 	params.vertexError = first.vertexError;
@@ -2321,7 +2322,7 @@ TEST(DecimatePiece, AReferenceGivesTheSeamTheWholeBound)
 		}
 		strip.faces.push_back(local);
 	}
-	ASSERT_LT(strip.faces.size(), joined.faces.size() / 2);
+	ASSERT_GT(rest.faces.size(), 50u);
 	const size_t cutBefore = CountOnCut(strip);
 	EXPECT_EQ(cutBefore, 65u);
 	const std::vector<float> full(strip.vertices.size(), boundSq), wholeBound(whole.vertices.size(), boundSq);

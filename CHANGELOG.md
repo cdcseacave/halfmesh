@@ -36,6 +36,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   quadric bound is unchanged. **Python:** no change to the interface;
   `simplify(bound="distance")`, `decimate_piece()` and `finish_seam()` return
   different faces than 0.5.3 for the same input.
+- **The distance bound orders and places by the faces as they are.** Under
+  `ErrorBound::Distance` the quadrics only order the collapses and place the
+  new vertex, the bound being measured. They were the sum over every face that
+  ever merged at a vertex; they are now built again around each collapse from
+  the faces as they are. The same measured bound is then met with a few faces
+  in a hundred fewer. The quadric bound is unchanged. **Python:** no change to
+  the interface; `bound="distance"` returns fewer faces.
 
 ## [0.5.3]
 

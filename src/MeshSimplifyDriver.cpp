@@ -211,7 +211,9 @@ struct Stage
 	std::vector<Vertex> vertices;
 	std::vector<Face> faces;
 	std::vector<float> bound; // as the kernel reads it: not above 0 when locked
-	std::vector<Quadric> quadrics; // empty after a single-part run
+	// empty after a single-part run, and under the distance bound, where the
+	// kernel builds them from the faces as they are
+	std::vector<Quadric> quadrics;
 	std::vector<Quadric> lines; // what orders and places beside them
 	std::vector<VIndex> origin; // vertex of the working input, NO_ID once moved
 	std::vector<FIndex> faceOrigin;
@@ -668,8 +670,9 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 
 		// 5. stitch: border vertices first, then each part's survivors
 		const auto round2Start = std::chrono::steady_clock::now();
-		std::vector<Quadric> borderLines;
-		std::vector<Quadric> borderQuadrics = QuadricsOfMarked(vertices, faces, vertexPart, vertexSlot, numBorder, params.regularize, borderLines);
+		std::vector<Quadric> borderLines, borderQuadrics;
+		if (!distance)
+			borderQuadrics = QuadricsOfMarked(vertices, faces, vertexPart, vertexSlot, numBorder, params.regularize, borderLines);
 		std::vector<size_t> vertexBase(numParts + 1, numBorder), faceBase(numParts + 1, 0);
 		for (size_t p = 0; p < numParts; ++p) {
 			size_t survivors = 0;
@@ -680,8 +683,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		}
 		stage.vertices.resize(vertexBase[numParts]);
 		stage.bound.resize(vertexBase[numParts]);
-		stage.quadrics.resize(vertexBase[numParts]);
-		stage.lines.resize(vertexBase[numParts]);
+		stage.quadrics.resize(distance ? 0 : vertexBase[numParts]);
+		stage.lines.resize(distance ? 0 : vertexBase[numParts]);
 		stage.origin.resize(vertexBase[numParts]);
 		stage.seed.assign(vertexBase[numParts], 0);
 		stage.faces.resize(faceBase[numParts]);
@@ -705,8 +708,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			const VIndex v = borderVertices[b];
 			stage.vertices[b] = vertices[v];
 			stage.bound[b] = KernelBound(v);
-			stage.quadrics[b] = borderQuadrics[b];
-			stage.lines[b] = borderLines[b];
+			if (!distance) {
+				stage.quadrics[b] = borderQuadrics[b];
+				stage.lines[b] = borderLines[b];
+			}
 			stage.origin[b] = v;
 			if (!distance && hasSpent) {
 				stage.error[b] = stage.spent[b] = spent[v];
@@ -732,8 +737,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				stage.vertices[next] = part.vertices[i];
 				// a part the structure refused has no quadrics: its vertices stay
 				stage.bound[next] = partFailed[p] ? 0.f : part.bound[i];
-				stage.quadrics[next] = partFailed[p] ? Quadric() : part.quadrics[i];
-				stage.lines[next] = partFailed[p] ? Quadric() : part.lines[i];
+				if (!distance) {
+					stage.quadrics[next] = partFailed[p] ? Quadric() : part.quadrics[i];
+					stage.lines[next] = partFailed[p] ? Quadric() : part.lines[i];
+				}
 				stage.origin[next] = part.moved[i] ? NO_ID : id;
 				if (!distance && !part.error.empty())
 					stage.error[next] = part.error[i];
@@ -971,7 +978,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				const size_t numLocal = part.vertexId.size();
 				part.vertices.resize(numLocal);
 				part.bound.resize(numLocal);
-				part.quadrics.resize(numLocal);
+				part.quadrics.resize(distance ? 0 : numLocal);
 				part.lines.resize(stage.lines.empty() ? 0 : numLocal);
 				part.seed.resize(numLocal);
 				part.moved.resize(numLocal);
@@ -982,7 +989,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					const VIndex v = part.vertexId[i];
 					part.vertices[i] = stage.vertices[v];
 					part.bound[i] = stage.bound[v];
-					part.quadrics[i] = stage.quadrics[v];
+					if (!distance)
+						part.quadrics[i] = stage.quadrics[v];
 					if (!part.lines.empty())
 						part.lines[i] = stage.lines[v];
 					part.seed[i] = stage.seed[v];
@@ -1138,7 +1146,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						stage.origin[v] = NO_ID;
 					if (!chunked)
 						continue;
-					stage.quadrics[v] = part.quadrics[i];
+					if (!distance)
+						stage.quadrics[v] = part.quadrics[i];
 					if (!stage.lines.empty())
 						stage.lines[v] = part.lines[i];
 					if (!stage.spent.empty()) {

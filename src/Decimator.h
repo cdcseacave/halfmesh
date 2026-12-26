@@ -35,6 +35,8 @@ struct DecimatorPart
 	std::vector<float> bound;
 	// plane quadric per vertex, what the bound reads. Empty: built here from the
 	// faces. Given: used as they are, which continues an earlier run exactly.
+	// Under the distance bound they only order and place: they are built here
+	// in any case, and again around each collapse from the faces as they are.
 	std::vector<Quadric> quadrics;
 	// What orders the collapses and places the new vertex without being part of
 	// the bound, per vertex, built and continued with `quadrics`. The plane

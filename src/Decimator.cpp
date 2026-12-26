@@ -1341,8 +1341,19 @@ bool Decimate(DecimatorPart& part)
 	}
 	std::vector<Quadric>& quadrics = part.quadrics;
 	std::vector<Quadric>& lines = part.lines;
-	if (quadrics.empty())
+	if (quadrics.empty() || distanceBound)
 		BuildQuadrics(halfMesh, vertices, quadrics, lines, part.regularize);
+	// distance bound: the plane and the normal of each face as it is now, by slot
+	std::vector<Quadric> facePlanes;
+	std::vector<Eigen::Matrix<real, 3, 1>> faceNormals;
+	if (distanceBound) {
+		facePlanes.resize(halfMesh.FSize());
+		faceNormals.resize(halfMesh.FSize());
+		for (FIndex iF = 0; iF < halfMesh.FSize(); ++iF) {
+			const Face face = halfMesh.F(iF);
+			facePlanes[iF] = PlaneQuadric(vertices[face[0]], vertices[face[1]], vertices[face[2]], faceNormals[iF]);
+		}
+	}
 	const bool regularized = !lines.empty();
 	ASSERT(!regularized || lines.size() == numVertices);
 	std::vector<float>& bounds = part.bound;
@@ -1529,7 +1540,8 @@ bool Decimate(DecimatorPart& part)
 		}
 		const auto [iV0, iV1] = halfMesh.EVertices(iE);
 		const Quadric quadric = quadrics[iV0] + quadrics[iV1];
-		// the same solve as when the edge was costed: nothing it reads has changed
+		// the solve of when the edge was costed, unless the distance bound has
+		// built the quadrics of its vertices again since
 		Candidate candidate = Evaluate(iE, iV0, iV1, quadric);
 		Vertex p = candidate.keep != math::NO_ID ? vertices[candidate.keep] : Vertex(candidate.point.cast<Type>());
 		// The normal-change guard is the fold test; without it the structure's own
@@ -1698,6 +1710,49 @@ bool Decimate(DecimatorPart& part)
 			queue.pop(removedData.edges[i]);
 			queue.move(halfMesh.ESize() + (removedData.numEdges - 1 - i), removedData.edges[i]);
 		}
+		// Under the distance bound the quadrics only order and place, and they
+		// do both best when they describe the faces as they are now, not all
+		// the faces that ever merged: the faces at the survivor changed, so its
+		// quadrics and its neighbors' are built again. A frozen vertex is no
+		// end of a candidate, and the piece may not have all its faces.
+		if (distanceBound) {
+			for (const FIndex iF : halfMesh.VAdjacentFaces(vertexMoved)) {
+				const Face face = halfMesh.F(iF);
+				facePlanes[faceSlot[iF]] = PlaneQuadric(vertices[face[0]], vertices[face[1]], vertices[face[2]], faceNormals[faceSlot[iF]]);
+			}
+			const auto Refresh = [&](VIndex v) {
+				Quadric planes(0, 0, 0, 0), line(0, 0, 0, 0);
+				Eigen::Matrix<real, 3, 1> sum = Eigen::Matrix<real, 3, 1>::Zero();
+				uint32_t degree = 0;
+				const bool open = halfMesh.VIsBoundary(v);
+				for (const FIndex iF : halfMesh.VAdjacentFaces(v)) {
+					const Eigen::Matrix<real, 3, 1>& normal = faceNormals[faceSlot[iF]];
+					planes += facePlanes[faceSlot[iF]];
+					sum += normal;
+					++degree;
+					if (!open)
+						continue;
+					for (HIndex iHe : halfMesh.FAdjacentHalfedges(iF)) {
+						if (!halfMesh.EHeIsBoundary(iHe))
+							continue;
+						const VIndex tail = halfMesh.HeTailVertex(iHe), head = halfMesh.HeHeadVertex(iHe);
+						if (tail == v || head == v)
+							line += OpenEdgeQuadric(vertices[tail], vertices[head], normal);
+					}
+				}
+				quadrics[v] = planes;
+				if (!regularized)
+					return;
+				const real length = sum.norm();
+				if (part.regularize > 0 && length > 0)
+					line += LineQuadric(vertices[v], sum / length, real(part.regularize) * degree);
+				lines[v] = line;
+			};
+			Refresh(vertexMoved);
+			for (const VIndex neighbor : halfMesh.VAdjacentVertices(vertexMoved))
+				if (frozen.empty() || !frozen[neighbor])
+					Refresh(neighbor);
+		}
 		// only the edges at the surviving vertex changed
 		for (EIndex iEAdj : halfMesh.VAdjacentEdges(vertexMoved)) {
 			const VIndex jV0 = halfMesh.EFirstVertex(iEAdj), jV1 = halfMesh.ESecondVertex(iEAdj);
@@ -1716,6 +1771,7 @@ bool Decimate(DecimatorPart& part)
 			continue;
 		// The faces at the neighbors changed too, and with them what the distance
 		// test of their other edges sees: one that was refused gets another try.
+		// One that waits keeps its place in the queue.
 		for (const VIndex neighbor : halfMesh.VAdjacentVertices(vertexMoved))
 			for (const EIndex iEAdj : halfMesh.VAdjacentEdges(neighbor)) {
 				if (queue.contains(iEAdj))

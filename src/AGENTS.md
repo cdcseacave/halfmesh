@@ -43,6 +43,8 @@ The `Mesh` class is split across several TUs by concern:
   follows each input edge at a changed vertex across the faces after the collapse,
   certifies each new edge against the input (between the points where input edges cross
   it, else on the reference BVH), and tests a turned face at an open edge whole.
+  Under that bound the quadrics only order and place: they are built again around each
+  collapse from the faces as they are (the driver carries none between rounds).
   Single-threaded.
 - `MeshSimplifyDriver.cpp` — `SimplifyArrays`: repair, locks and tolerances, one kernel on
   the whole mesh or spatial parts in parallel plus a second round across their borders
