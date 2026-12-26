@@ -84,13 +84,15 @@ enum class ErrorBound : uint8_t {
 	// replaced: fast, and not a bound on the distance between the surfaces
 	Quadric,
 	// the distance between the input and the output surface, both ways, as
-	// measured: every input vertex and the quarter points of every input edge
+	// measured: every input vertex and every input edge along its whole length
 	// against the faces that replace them, and every new edge along its whole
-	// length against the input. A new face at an open edge that is turned
-	// against the input under its corners is tested whole, since the input may
-	// end below it. The inside of any other new face, the inside of an input
-	// face and the rest of an input edge are not measured. Slower, and it
-	// keeps more faces.
+	// length against the input. An input edge is tested by each collapse that
+	// changes the face that replaced one of its end vertices; one that changes
+	// only a face the edge crosses further along does not test it again. A new
+	// face at an open edge that is turned against the input under its corners
+	// is tested whole, since the input may end below it. The inside of any
+	// other new face and the inside of an input face are not measured. Slower,
+	// and it keeps more faces.
 	Distance
 };
 

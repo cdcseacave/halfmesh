@@ -579,19 +579,13 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		stage.seed.assign(vertexBase[numParts], 0);
 		stage.faces.resize(faceBase[numParts]);
 		stage.faceOrigin.resize(faceBase[numParts]);
-		// The samples of the working input each face stands for, as lists through
-		// one link per sample: the vertices, then the edge points of each part
-		// in turn. A part writes those of its own vertices and edges.
+		// The vertices of the working input each face holds, as lists through one
+		// link per vertex. A part writes those of its own vertices.
 		std::vector<VIndex> ownedNext;
-		std::vector<std::array<VIndex, 3>> ownedEdges;
-		std::vector<size_t> edgeBase(numParts + 1, 0);
 		if (distance) {
 			stage.faceError.assign(faceBase[numParts], 0.f);
 			stage.ownedHead.assign(faceBase[numParts], NO_ID);
-			for (size_t p = 0; p < numParts; ++p)
-				edgeBase[p + 1] = edgeBase[p] + parts[p].ownedEdges.size();
-			ownedNext.assign(numVertices + edgeBase[numParts], NO_ID);
-			ownedEdges.resize(edgeBase[numParts]);
+			ownedNext.assign(numVertices, NO_ID);
 		} else {
 			stage.error.assign(vertexBase[numParts], 0.f);
 			stage.tolerance.resize(hasSpent ? vertexBase[numParts] : 0);
@@ -649,16 +643,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				if (!distance || part.ownedHead.empty())
 					continue;
 				stage.faceError[faceBase[p] + i] = part.faceError[i];
-				const size_t numRef = part.refId.size();
 				for (uint32_t r = part.ownedHead[i]; r != NO_ID; r = part.ownedNext[r]) {
-					VIndex id;
-					if (r < numRef) {
-						id = part.refId[r];
-					} else {
-						const std::array<uint32_t, 3>& ends = part.ownedEdges[r - numRef];
-						ownedEdges[edgeBase[p] + (r - numRef)] = {part.refId[ends[0]], part.refId[ends[1]], ends[2]};
-						id = static_cast<VIndex>(numVertices + edgeBase[p] + (r - numRef));
-					}
+					const VIndex id = part.refId[r];
 					ownedNext[id] = stage.ownedHead[faceBase[p] + i];
 					stage.ownedHead[faceBase[p] + i] = id;
 				}
@@ -909,7 +895,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					// The reference of the chunk: the faces of the working input at
 					// the vertices its faces stand for or still sit on, and at the
 					// face each descends from, which lies near it also when it holds
-					// no sample; then two more rings, since a face is measured against
+					// no vertex; then two more rings, since a face is measured against
 					// what lies next to it too. In the order of the working input.
 					std::unordered_map<VIndex, VIndex> refLocal;
 					std::vector<VIndex> frontier;
@@ -923,14 +909,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					for (const FIndex f : part.faceId) {
 						for (int c = 0; c < 3; ++c)
 							Mark(faces[stage.faceOrigin[f]][c]);
-						for (VIndex r = stage.ownedHead[f]; r != NO_ID; r = ownedNext[r]) {
-							if (r < numVertices) {
-								Mark(r);
-								continue;
-							}
-							Mark(ownedEdges[r - numVertices][0]);
-							Mark(ownedEdges[r - numVertices][1]);
-						}
+						for (VIndex r = stage.ownedHead[f]; r != NO_ID; r = ownedNext[r])
+							Mark(r);
 					}
 					std::vector<FIndex> taken;
 					for (size_t ring = 0, known = 0; ring < 3; ++ring) {
@@ -983,15 +963,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						// the list of the face, in the indices of this reference
 						uint32_t head = NO_ID;
 						for (VIndex r = stage.ownedHead[part.faceId[i]]; r != NO_ID; r = ownedNext[r]) {
-							uint32_t sample;
-							if (r < numVertices) {
-								sample = refLocal.at(r);
-							} else {
-								const std::array<VIndex, 3>& ends = ownedEdges[r - numVertices];
-								sample = static_cast<uint32_t>(numRef + part.ownedEdges.size());
-								part.ownedEdges.push_back({refLocal.at(ends[0]), refLocal.at(ends[1]), ends[2]});
-								part.ownedNext.push_back(NO_ID);
-							}
+							const uint32_t sample = refLocal.at(r);
 							part.ownedNext[sample] = head;
 							head = sample;
 						}
@@ -1067,7 +1039,6 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						stage.spent[v] = part.spent[i];
 					}
 				}
-				const size_t numRef = part.refId.size();
 				for (size_t i = 0; i < part.faces.size(); ++i) {
 					const Face& face = part.faces[i];
 					regionFaces.push_back(Face(part.vertexId[face[0]], part.vertexId[face[1]], part.vertexId[face[2]]));
@@ -1078,15 +1049,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					// the list of the face, in the indices of the working input again
 					VIndex head = NO_ID;
 					for (uint32_t r = chunked ? part.ownedHead[i] : uint32_t(NO_ID); r != NO_ID; r = part.ownedNext[r]) {
-						VIndex id;
-						if (r < numRef) {
-							id = part.refId[r];
-						} else {
-							const std::array<uint32_t, 3>& ends = part.ownedEdges[r - numRef];
-							id = static_cast<VIndex>(numVertices + ownedEdges.size());
-							ownedEdges.push_back({part.refId[ends[0]], part.refId[ends[1]], ends[2]});
-							ownedNext.push_back(NO_ID);
-						}
+						const VIndex id = part.refId[r];
 						ownedNext[id] = head;
 						head = id;
 					}
@@ -1140,7 +1103,6 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		atStart = std::vector<FIndex>();
 		atFaces = std::vector<FIndex>();
 		ownedNext = std::vector<VIndex>();
-		ownedEdges = std::vector<std::array<VIndex, 3>>();
 		stage.quadrics = std::vector<Quadric>();
 		stage.lines = std::vector<Quadric>();
 		secondsRound2 = Seconds(round2Start);

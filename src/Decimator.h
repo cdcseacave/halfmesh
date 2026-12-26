@@ -78,9 +78,10 @@ struct DecimatorPart
 	std::vector<float> spent;
 
 	// The distance bound: a collapse is tested against the reference surface
-	// instead of the quadric. Every reference vertex must stay within its
-	// tolerance of the faces that replace it, and the new vertex and every new
-	// edge within the tolerance of the reference.
+	// instead of the quadric. Every reference vertex, and every reference edge
+	// at a vertex whose face changes, must stay within its tolerance of the
+	// faces that replace it, and the new vertex and every new edge within the
+	// tolerance of the reference.
 	bool distance{false};
 	// The reference, with its own indices. Left empty, the part's input is its
 	// own reference: `refTolerance` and `refSpent` then have one entry per
@@ -94,15 +95,12 @@ struct DecimatorPart
 	std::vector<float> refSpent;
 	// reference vertex each vertex sits on, NO_ID once moved
 	std::vector<uint32_t> refIndex;
-	// The samples of the reference each face stands for: a list per face (its
-	// head, NO_ID: none) linked through `ownedNext`. A sample is a reference
-	// vertex, by its index, or past those a point of a reference edge, by its
-	// place in `ownedEdges`, which names the two ends and how many quarters of
-	// the way from the first it lies; `ownedNext` has one entry per reference
-	// vertex and then one per such point. Empty: none yet.
+	// The reference vertices each face holds, within their tolerance of it: a
+	// list per face (its head, NO_ID: none) linked through `ownedNext`, which
+	// has one entry per reference vertex. A reference vertex is held from the
+	// moment the vertex on it moves or goes. Empty: none yet.
 	std::vector<uint32_t> ownedHead;
 	std::vector<uint32_t> ownedNext;
-	std::vector<std::array<uint32_t, 3>> ownedEdges;
 	// largest deviation measured on each face, a distance, the error spent
 	// before at what the face replaced included. Empty: none yet.
 	std::vector<float> faceError;

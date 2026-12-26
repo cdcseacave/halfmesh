@@ -1514,10 +1514,10 @@ TEST(SimplifyDistance, BothSurfacesStayWithinTheBound)
 		EXPECT_LE(toInput.vertices, limit);
 		EXPECT_LE(toInput.edges, limit);
 		EXPECT_LE(toInput.centroids, limit);
-		// of the input's edges the kernel holds the quarter points; the rest of an edge
-		// and the inside of a face follow from that on these shapes
+		// the kernel holds the input's edges whole; the inside of a face follows
+		// from that on these shapes
 		EXPECT_LE(toOutput.middles, limit);
-		EXPECT_LE(toOutput.edges, limit * 1.25);
+		EXPECT_LE(toOutput.edges, limit);
 		EXPECT_LE(toOutput.centroids, limit * 1.25);
 		ASSERT_EQ(output.vertexError.size(), output.vertices.size());
 		for (size_t v = 0; v < output.vertices.size(); ++v)
@@ -1834,7 +1834,8 @@ TEST(SimplifyDistance, TheErrorReportedCoversTheEdgesOfTheVertex)
 				for (int step = 0; step <= 8; ++step) {
 					const Mesh::Vertex at = output.vertices[from] + (output.vertices[to] - output.vertices[from]) * (step / 8.f);
 					const double away = bvh.NearestPoint(at).dist;
-					if (away > reported * 1.001 + 1e-7) {
+					// the point is built in float: a few ulps of its coordinates
+					if (away > reported * 1.001 + 1e-6) {
 						++numShort;
 						worst = std::max(worst, away - reported);
 					}

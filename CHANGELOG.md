@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The distance bound tests input edges whole, and is faster.**
+  `ErrorBound::Distance` held the quarter points of every input edge; it now
+  follows each input edge at a changed vertex across the faces that replace
+  it, along its whole length, and reuses the points where input edges cross a
+  new edge to certify that edge against the input. It no longer keeps a record
+  per edge point, which lowers its memory use. An input edge is tested by each
+  collapse that changes the face that replaced one of its end vertices, and not
+  by one that changes only a face the edge crosses further along. The output of
+  a distance-bounded run differs from 0.5.3 by a few faces in a hundred; the
+  quadric bound is unchanged. **Python:** no change to the interface;
+  `simplify(bound="distance")`, `decimate_piece()` and `finish_seam()` return
+  different faces than 0.5.3 for the same input.
+
 ## [0.5.3]
 
 ### Added

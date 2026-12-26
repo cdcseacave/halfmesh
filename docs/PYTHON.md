@@ -194,15 +194,17 @@ Notes:
   and follows the surface closely, but it is not a distance guarantee: a thin
   fold can vanish within it.
 - `"distance"`: input and output are measured against each other. Every input
-  vertex and the quarter points of every input edge are tested against the faces
-  that replace them, and every new edge, along its whole length, against the
-  input. A new face that touches an open edge and is turned more than 15 degrees
-  against the input under one of its corners is tested whole: there the input
-  may end below the face while other sheets still cover its edges. The inside of
-  any other new face, the inside of an input face, and the rest of an input edge
-  between its quarter points, is not measured. Each vertex is held to the
-  smallest bound among its own and its neighbors'. It keeps more faces and takes
-  several times longer.
+  vertex and every input edge, along its whole length, are tested against the
+  faces that replace them, and every new edge, along its whole length, against
+  the input. An input edge is tested by each collapse that changes the face
+  that replaced one of its end vertices; a collapse that changes only a face
+  the edge crosses further along does not test it again. A new face that
+  touches an open edge and is turned more than 15 degrees against the input
+  under one of its corners is tested whole: there the input may end below the
+  face while other sheets still cover its edges. The inside of any other new
+  face and the inside of an input face are not measured. Each vertex is held to
+  the smallest bound among its own and its neighbors'. It keeps more faces and
+  takes several times longer.
 
 #### Spending one bound over several passes
 
