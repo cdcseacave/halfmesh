@@ -367,6 +367,37 @@ float HeightGap(const HalfMesh& halfMesh, const std::vector<Vertex>& vertices, V
 	return static_cast<float>(gap);
 }
 
+// the shortest piece of an edge that is still cut, and the reach of a query
+void ReferenceScale(const Mesh& reference, const std::vector<float>& tolerances, float& shortest, float& reach)
+{
+	double edges = 0;
+	for (const Face& face : reference.faces)
+		for (int c = 0; c < 3; ++c)
+			edges += (reference.vertices[face[c]] - reference.vertices[face[(c + 1) % 3]]).norm();
+	shortest = reference.faces.empty() ? 0.f : static_cast<float>(edges / (3 * reference.faces.size())) * kShortestShare;
+	float largest = 0;
+	for (const float tolerance : tolerances)
+		largest = std::max(largest, tolerance);
+	reach = std::sqrt(largest) * 1.001f + std::numeric_limits<float>::min();
+}
+
+// the faces at each vertex, in their order
+void FacesAtVertices(const Mesh& reference, std::vector<uint32_t>& start, std::vector<uint32_t>& at)
+{
+	const size_t numRef = reference.vertices.size();
+	start.assign(numRef + 1, 0);
+	for (const Face& face : reference.faces)
+		for (int c = 0; c < 3; ++c)
+			++start[face[c] + 1];
+	for (size_t r = 0; r < numRef; ++r)
+		start[r + 1] += start[r];
+	at.resize(start[numRef]);
+	std::vector<uint32_t> next(start.begin(), start.end() - 1);
+	for (size_t f = 0; f < reference.faces.size(); ++f)
+		for (int c = 0; c < 3; ++c)
+			at[next[reference.faces[f][c]]++] = static_cast<uint32_t>(f);
+}
+
 // The distance bound of one run: the reference surface, the face that holds
 // each reference vertex, and the two-sided test of a collapse: the reference
 // vertices and edges against the faces after it, and its new edges against the
@@ -377,10 +408,10 @@ class DistanceBound
 {
 	public:
 	DistanceBound(DecimatorPart& part, const HalfMesh& halfMesh, std::vector<uint32_t>& faceSlot) :
-	    part(part), halfMesh(halfMesh), faceSlot(faceSlot), refTolerance(part.refTolerance), refSpent(part.refSpent), refIndex(part.refIndex), ownedHead(part.ownedHead), ownedNext(part.ownedNext), faceError(part.faceError)
+	    part(part), halfMesh(halfMesh), faceSlot(faceSlot), refTolerance(part.shared ? *part.shared->tolerance : part.refTolerance), refSpent(part.shared ? *part.shared->spent : part.refSpent), refIndex(part.refIndex), ownedHead(part.ownedHead), ownedNext(part.shared ? *part.shared->ownedNext : part.ownedNext), faceError(part.faceError), reference(part.shared ? part.shared->mesh : ownReference), refStart(part.shared ? *part.shared->start : ownStart), refAt(part.shared ? *part.shared->at : ownAt)
 	{
 		const size_t numVertices = part.vertices.size(), numFaces = part.faces.size();
-		const bool own = part.refVertices.empty();
+		const bool own = !part.shared && part.refVertices.empty();
 		if (own) {
 			part.refVertices = part.vertices;
 			part.refFaces = part.faces;
@@ -388,8 +419,10 @@ class DistanceBound
 			refIndex.resize(numVertices);
 			std::iota(refIndex.begin(), refIndex.end(), 0u);
 		}
-		reference.vertices = std::move(part.refVertices);
-		reference.faces = std::move(part.refFaces);
+		if (!part.shared) {
+			ownReference.vertices = std::move(part.refVertices);
+			ownReference.faces = std::move(part.refFaces);
+		}
 		numRef = static_cast<uint32_t>(reference.vertices.size());
 		ASSERT(refIndex.size() == numVertices && refTolerance.size() == numRef);
 		ASSERT(refSpent.empty() || refSpent.size() == numRef);
@@ -405,35 +438,16 @@ class DistanceBound
 		faceSlot.resize(numFaces);
 		std::iota(faceSlot.begin(), faceSlot.end(), 0u);
 		slotFace = faceSlot;
-		// few queries for each face of the reference: the tree that is quick to build
-		bvh.emplace(reference, 4u, TriangleBVH::Split::Morton);
-		// the shortest piece of an edge that is still cut, the reach of a query
-		// and a face to start the queries of each vertex from
-		double edges = 0;
-		std::vector<uint32_t> faceOf(numRef, math::NO_ID);
-		refStart.assign(numRef + 1, 0);
-		for (size_t f = 0; f < reference.faces.size(); ++f) {
-			const Face& face = reference.faces[f];
-			for (int c = 0; c < 3; ++c) {
-				edges += (reference.vertices[face[c]] - reference.vertices[face[(c + 1) % 3]]).norm();
-				faceOf[face[c]] = static_cast<uint32_t>(f);
-				++refStart[face[c] + 1];
-			}
-		}
-		shortest = reference.faces.empty() ? 0.f : static_cast<float>(edges / (3 * reference.faces.size())) * kShortestShare;
-		float largest = 0;
-		for (const float tolerance : refTolerance)
-			largest = std::max(largest, tolerance);
-		reach = std::sqrt(largest) * 1.001f + std::numeric_limits<float>::min();
-		// the reference faces at each reference vertex
-		for (size_t r = 0; r < numRef; ++r)
-			refStart[r + 1] += refStart[r];
-		refAt.resize(refStart[numRef]);
-		{
-			std::vector<uint32_t> next(refStart.begin(), refStart.end() - 1);
-			for (size_t f = 0; f < reference.faces.size(); ++f)
-				for (int c = 0; c < 3; ++c)
-					refAt[next[reference.faces[f][c]]++] = static_cast<uint32_t>(f);
+		if (part.shared) {
+			bvh = &*part.shared->tree;
+			shortest = part.shared->shortest;
+			reach = part.shared->reach;
+		} else {
+			// few queries for each face of the reference: the tree that is quick to build
+			ownTree.emplace(reference, 4u, TriangleBVH::Split::Morton);
+			bvh = &*ownTree;
+			ReferenceScale(reference, refTolerance, shortest, reach);
+			FacesAtVertices(reference, ownStart, ownAt);
 		}
 		// who stands for each reference vertex
 		holder.assign(numRef, kOutside);
@@ -445,8 +459,9 @@ class DistanceBound
 		for (size_t v = 0; v < numVertices; ++v) {
 			if (refIndex[v] != math::NO_ID)
 				holder[refIndex[v]] = kPresent | static_cast<uint32_t>(v);
-			const bool known = refIndex[v] != math::NO_ID && faceOf[refIndex[v]] != math::NO_ID;
-			hint[v] = known ? faceOf[refIndex[v]] : uint32_t(math::NO_ID);
+			// (the last of its faces: the queries of a vertex start from one)
+			const bool known = refIndex[v] != math::NO_ID && refStart[refIndex[v]] < refStart[refIndex[v] + 1];
+			hint[v] = known ? refAt[refStart[refIndex[v] + 1] - 1] : uint32_t(math::NO_ID);
 			near[v] = known ? 0.f : -1.f;
 		}
 		stamp.assign(numRef, 0);
@@ -457,10 +472,11 @@ class DistanceBound
 		// The smallest tolerance among what each face stands for. A face of the
 		// reference stands for itself; one that comes from an earlier run may
 		// stand for anything in the part.
-		float smallest = std::numeric_limits<float>::max();
-		for (const float tolerance : refTolerance)
-			if (tolerance > 0)
-				smallest = std::min(smallest, tolerance);
+		float smallest = part.shared ? part.shared->smallest : std::numeric_limits<float>::max();
+		if (!part.shared)
+			for (const float tolerance : refTolerance)
+				if (tolerance > 0)
+					smallest = std::min(smallest, tolerance);
 		least.resize(numFaces);
 		for (size_t f = 0; f < numFaces; ++f) {
 			float tolerance = own ? std::numeric_limits<float>::max() : smallest;
@@ -1488,13 +1504,15 @@ class DistanceBound
 	DecimatorPart& part;
 	const HalfMesh& halfMesh;
 	std::vector<uint32_t>& faceSlot;
-	std::vector<float>& refTolerance;
-	std::vector<float>& refSpent;
+	const std::vector<float>& refTolerance;
+	const std::vector<float>& refSpent;
 	std::vector<uint32_t>& refIndex;
 	std::vector<uint32_t>& ownedHead;
 	std::vector<uint32_t>& ownedNext;
 	std::vector<float>& faceError;
-	Mesh reference;
+	// the reference: the part's own, or the one it shares
+	Mesh ownReference;
+	const Mesh& reference;
 	uint32_t numRef{0};
 	// per reference vertex: the slot of the face that holds it, or kPresent and
 	// the vertex that sits on it, or kOutside
@@ -1502,8 +1520,11 @@ class DistanceBound
 	// the face of each slot
 	std::vector<uint32_t> slotFace;
 	// the reference faces at each reference vertex
-	std::vector<uint32_t> refStart, refAt;
-	std::optional<TriangleBVH> bvh;
+	std::vector<uint32_t> ownStart, ownAt;
+	const std::vector<uint32_t>& refStart;
+	const std::vector<uint32_t>& refAt;
+	std::optional<TriangleBVH> ownTree;
+	const TriangleBVH* bvh{nullptr};
 	// per vertex: the reference face nearest to it and its distance there, below
 	// zero while not asked for yet
 	std::vector<uint32_t> hint;
@@ -1581,6 +1602,16 @@ DecimatorPart::Quadric LineQuadric(const Vertex& position, const Eigen::Matrix<r
 	Eigen::Matrix<real, 3, 3> a = (Eigen::Matrix<real, 3, 3>::Identity() - n * n.transpose()) * weight;
 	const Vector b = -(a * p);
 	return Quadric(a(0, 0), a(0, 1), a(0, 2), b.x(), a(1, 1), a(1, 2), b.y(), a(2, 2), b.z(), p.dot(a * p));
+}
+
+void PrepareSharedReference(SharedReference& shared)
+{
+	shared.tree.emplace(shared.mesh, 4u, TriangleBVH::Split::Morton);
+	ReferenceScale(shared.mesh, *shared.tolerance, shared.shortest, shared.reach);
+	shared.smallest = std::numeric_limits<float>::max();
+	for (const float tolerance : *shared.tolerance)
+		if (tolerance > 0)
+			shared.smallest = std::min(shared.smallest, tolerance);
 }
 
 bool Decimate(DecimatorPart& part)

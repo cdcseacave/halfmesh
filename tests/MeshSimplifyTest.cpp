@@ -1961,20 +1961,32 @@ TEST(SimplifyParams, ALockedVertexReportsTheTightestBoundMergedOntoIt)
 
 // The second round runs in chunks and comes back for the vertices they shared:
 // an open outline that crosses parts and chunks is held as in one piece, for
-// any thread count, and the cut costs next to nothing in faces.
+// any thread count, and the cut costs next to nothing in faces. Under the
+// distance bound the chunks share the input for a reference, or gather one each.
 TEST(SimplifyPartitioned, AnOpenSheetGoesThroughTheChunksOfTheSecondRound)
 {
 	const Mesh input = WavySheet(160, 21);
 	const float boundSq = 4e-7f;
 	const std::vector<float> bound(input.vertices.size(), boundSq);
 	const auto openIn = OpenEdges(input);
-	for (const ErrorBound mode : {ErrorBound::Quadric, ErrorBound::Distance}) {
-		SCOPED_TRACE(mode == ErrorBound::Distance);
+	struct Case
+	{
+		ErrorBound mode;
+		bool gather;
+	};
+	for (const Case& tried : {Case{ErrorBound::Quadric, false}, Case{ErrorBound::Distance, false}, Case{ErrorBound::Distance, true}}) {
+		const ErrorBound mode = tried.mode;
+		SCOPED_TRACE(testing::Message() << (mode == ErrorBound::Distance ? "distance" : "quadric") << (tried.gather ? ", gathered" : ""));
 		Mesh::SimplifyParams params = PartitionedParams(bound, 1);
 		params.bound = mode;
+		// parts large enough for the first round to leave few faces
+		params.partFaces = 8192;
+		params.gatherReferenceForTest = tried.gather;
 		const SimplifyArraysResult one = SimplifyArrays(input.vertices, input.faces, params);
 		EXPECT_GT(one.numChunks, 1u);
 		EXPECT_GE(one.numJointChunks, 1u);
+		// the pass in between and the last one
+		EXPECT_EQ(one.numSharedPasses, mode == ErrorBound::Distance && !tried.gather ? 2u : 0u);
 		params.threads = 8;
 		const SimplifyArraysResult more = SimplifyArrays(input.vertices, input.faces, params);
 		ASSERT_EQ(more.vertices.size(), one.vertices.size());

@@ -72,6 +72,17 @@ constexpr size_t kDistanceJointFaces = 256;
 // slots than that between them.
 constexpr size_t kWideChunks = 64;
 constexpr size_t kWideSlots = size_t(8) << 20;
+// Under the distance bound, where the first round left no more than one face
+// in this many, a face stands for much of the input and a pass costs by its
+// reference: the passes after the first are then run against the working
+// input whole, in place of a reference gathered for each chunk, and the
+// vertices the chunks shared get a pass in chunks of their own before the
+// last. For an input of no more vertices than this, and in a pass of no more
+// chunks than leaves this many entries between them: a chunk keeps a few per
+// vertex of its reference.
+constexpr size_t kSharedShare = 8;
+constexpr size_t kSharedVertices = size_t(1) << 19;
+constexpr size_t kSharedEntries = size_t(16) << 20;
 constexpr VIndex kBorder = NO_ID - 1;
 // a vertex chosen for a reference before it has its index there
 constexpr VIndex kMarked = NO_ID - 1;
@@ -879,7 +890,9 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		// leaves no more than one part's worth of faces the borders are a large
 		// share of them, and the region is all that a border reaches. A large
 		// region runs in chunks, and a last pass then takes the few rings
-		// around the vertices the chunks had to share.
+		// around the vertices the chunks had to share; where the passes share
+		// a reference (kSharedShare), one in between takes those rings in
+		// chunks of their own first and leaves the last one little.
 		// Under the distance bound: the faces of the working input at each
 		// vertex, which the reference of a chunk is gathered through.
 		std::vector<FIndex> atStart, atFaces;
@@ -896,9 +909,17 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				for (int c = 0; c < 3; ++c)
 					atFaces[next[faces[f][c]]++] = static_cast<FIndex>(f);
 		}
+		// The working input as the one reference of the chunks of the later
+		// passes: built next to the chunks of the first, which gather theirs.
+		std::optional<detail::SharedReference> shared;
+		// what each face of the stage last ran in: its part, then its chunk
+		std::vector<uint32_t> faceGroup(stage.faces.size());
+		for (size_t p = 0; p < numParts; ++p)
+			std::fill(faceGroup.begin() + faceBase[p], faceGroup.begin() + faceBase[p + 1], static_cast<uint32_t>(p));
 		// One pass over the region the seeds reach. True when it ran in chunks
-		// that shared vertices: those are then the seeds of the next pass.
-		const auto DecimateRegion = [&](bool first) {
+		// that shared vertices: those are then the seeds of the next pass,
+		// which the last one never leaves.
+		const auto DecimateRegion = [&](bool first, bool last) {
 			const size_t numStageVertices = stage.vertices.size(), numStageFaces = stage.faces.size();
 			std::vector<uint8_t> reached(stage.seed);
 			std::vector<uint8_t> inRegion(numStageFaces, 0);
@@ -929,13 +950,14 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						outline[stage.faces[f][c]] = 1;
 			// The region is decimated in chunks, in parallel, with the vertices two
 			// chunks share frozen. A cut along a border would freeze what this
-			// round is for, so the chunks of the first pass follow the borders:
-			// the band along the border of two parts is named by the pair, and a
-			// chunk is a run of whole bands. A border vertex takes the two lowest
-			// parts of its faces, and the name spreads ring by ring from the
-			// border. The last pass has islands around the shared vertices, and a
-			// chunk is a run of islands that share no free vertex. It all depends
-			// on the stage alone, so on no thread count.
+			// round is for, so the chunks of every pass but the last follow the
+			// borders: the band along the border of two parts, or of two chunks
+			// of the pass before, is named by the pair, and a chunk is a run of
+			// whole bands. A seed takes the two lowest of its faces, and the name
+			// spreads ring by ring from there. The last pass has islands around
+			// the shared vertices, and a chunk is a run of islands that share no
+			// free vertex. It all depends on the stage alone, so on no thread
+			// count.
 			std::vector<std::vector<FIndex>> chunks(1);
 			for (size_t f = 0; f < numStageFaces; ++f)
 				if (inRegion[f])
@@ -947,24 +969,24 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			if (numPassFaces >= 2 * chunkFaces) {
 				const uint64_t unnamed = std::numeric_limits<uint64_t>::max();
 				std::vector<uint64_t> faceName(numStageFaces, unnamed);
-				if (first) {
-					std::vector<uint32_t> low(numBorder, NO_ID), high(numBorder, NO_ID);
-					for (size_t p = 0; p < numParts; ++p)
-						for (size_t f = faceBase[p]; f < faceBase[p + 1]; ++f)
-							for (int c = 0; c < 3; ++c) {
-								const VIndex v = stage.faces[f][c];
-								if (v >= numBorder || p == low[v] || p == high[v])
-									continue;
-								if (p < low[v]) {
-									high[v] = low[v];
-									low[v] = static_cast<uint32_t>(p);
-								} else if (p < high[v]) {
-									high[v] = static_cast<uint32_t>(p);
-								}
+				if (!last) {
+					std::vector<uint32_t> low(numStageVertices, NO_ID), high(numStageVertices, NO_ID);
+					for (size_t f = 0; f < numStageFaces; ++f)
+						for (int c = 0; c < 3; ++c) {
+							const VIndex v = stage.faces[f][c];
+							const uint32_t p = faceGroup[f];
+							if (!stage.seed[v] || p == low[v] || p == high[v])
+								continue;
+							if (p < low[v]) {
+								high[v] = low[v];
+								low[v] = p;
+							} else if (p < high[v]) {
+								high[v] = p;
 							}
+						}
 					std::vector<uint64_t> name(numStageVertices, unnamed);
-					for (size_t v = 0; v < numBorder; ++v)
-						if (stage.seed[v] && high[v] != NO_ID)
+					for (size_t v = 0; v < numStageVertices; ++v)
+						if (high[v] != NO_ID)
 							name[v] = (uint64_t(low[v]) << 32) | high[v];
 					std::vector<std::pair<uint64_t, FIndex>> named;
 					std::vector<FIndex> unnamedFaces(chunks[0]);
@@ -1038,24 +1060,44 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 								joint[v] = outline[v] = 1;
 						}
 			}
-			// only the first pass leaves shared vertices to come back to
-			const bool chunked = first && chunks.size() > 1;
+			const bool chunked = !last && chunks.size() > 1;
 #ifdef HALFMESH_TEST_HOOKS
-			(first ? result.numChunks : result.numJointChunks) = static_cast<unsigned>(chunks.size());
+			(first ? result.numChunks : result.numJointChunks) += static_cast<unsigned>(chunks.size());
 #endif
 			const size_t numChunks = chunks.size();
 			// A few chunks of a mesh that keeps few faces each have most of the
-			// input for a reference: their maps go by index, when the chunks
-			// that run at a time can afford one slot per vertex and face.
+			// input for a reference: they share it when it is there, and else
+			// their maps go by index, when the chunks that run at a time can
+			// afford one slot per vertex and face.
 			const bool wide = distance && numChunks <= kWideChunks && (numVertices + numFaces) * std::min<size_t>(numChunks, pool.get_thread_count()) <= kWideSlots;
+			const bool shares = shared && numChunks * numVertices <= kSharedEntries;
+			bool prepares = distance && first && chunked && numVertices <= kSharedVertices && numStageFaces * kSharedShare <= numFaces;
+#ifdef HALFMESH_TEST_HOOKS
+			prepares = prepares && !params.gatherReferenceForTest;
+			result.numSharedPasses += shares;
+#endif
 			std::vector<DecimatorPart> regionParts(numChunks);
 			std::vector<uint8_t> regionOk(numChunks, 0);
 			// the largest first: one long chunk started last would run alone
 			std::vector<size_t> bySize(numChunks);
 			std::iota(bySize.begin(), bySize.end(), size_t(0));
 			std::stable_sort(bySize.begin(), bySize.end(), [&chunks](size_t a, size_t b) { return chunks[a].size() > chunks[b].size(); });
-			ParallelForEach(pool, numChunks, [&](size_t turn) {
-				const size_t k = bySize[turn];
+			// (the shared reference is the first job: what waits for a thread
+			// behind it is the smallest chunk)
+			ParallelForEach(pool, numChunks + (prepares ? 1 : 0), [&](size_t turn) {
+				if (prepares && turn == 0) {
+					shared.emplace();
+					shared->mesh.vertices.assign(vertices.begin(), vertices.end());
+					shared->mesh.faces.assign(faces.begin(), faces.end());
+					shared->tolerance = &tolerance;
+					shared->spent = &spent;
+					shared->start = &atStart;
+					shared->at = &atFaces;
+					shared->ownedNext = &ownedNext;
+					detail::PrepareSharedReference(*shared);
+					return;
+				}
+				const size_t k = bySize[turn - (prepares ? 1 : 0)];
 				DecimatorPart& part = regionParts[k];
 				{
 					IndexMap local(chunks[k].size());
@@ -1103,7 +1145,19 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					}
 				}
 				SetOptions(part);
-				if (distance) {
+				if (shares) {
+					// in the indices of the working input, as the stage has them
+					part.shared = &*shared;
+					part.refIndex.resize(numLocal);
+					for (size_t i = 0; i < numLocal; ++i)
+						part.refIndex[i] = stage.origin[part.vertexId[i]];
+					part.ownedHead.resize(part.faceId.size());
+					part.faceError.resize(part.faceId.size());
+					for (size_t i = 0; i < part.faceId.size(); ++i) {
+						part.ownedHead[i] = stage.ownedHead[part.faceId[i]];
+						part.faceError[i] = stage.faceError[part.faceId[i]];
+					}
+				} else if (distance) {
 					// The reference of the chunk: the faces of the working input at
 					// the vertices its faces stand for or still sit on, and at the
 					// face each descends from, which lies near it also when it holds
@@ -1206,6 +1260,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			// stays as it was. A pass that ran in chunks is followed by another,
 			// which continues from what each vertex and face holds now.
 			std::vector<Face> regionFaces;
+			std::vector<uint32_t> regionGroup;
 			std::vector<FIndex> regionOrigin;
 			std::vector<float> regionError;
 			std::vector<VIndex> regionOwned;
@@ -1217,6 +1272,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					++numRefused;
 					for (const FIndex f : chunks[k]) {
 						regionFaces.push_back(stage.faces[f]);
+						regionGroup.push_back(static_cast<uint32_t>(k));
 						regionOrigin.push_back(stage.faceOrigin[f]);
 						if (distance) {
 							regionError.push_back(stage.faceError[f]);
@@ -1267,13 +1323,14 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				for (size_t i = 0; i < part.faces.size(); ++i) {
 					const Face& face = part.faces[i];
 					regionFaces.push_back(Face(part.vertexId[face[0]], part.vertexId[face[1]], part.vertexId[face[2]]));
+					regionGroup.push_back(static_cast<uint32_t>(k));
 					regionOrigin.push_back(stage.faceOrigin[part.faceId[i]]);
 					if (!distance)
 						continue;
 					regionError.push_back(part.faceError[i]);
 					// the list of the face, in the indices of the working input again
-					VIndex head = NO_ID;
-					for (uint32_t r = chunked ? part.ownedHead[i] : uint32_t(NO_ID); r != NO_ID; r = part.ownedNext[r]) {
+					VIndex head = shares && chunked ? part.ownedHead[i] : VIndex(NO_ID);
+					for (uint32_t r = chunked && !shares ? part.ownedHead[i] : uint32_t(NO_ID); r != NO_ID; r = part.ownedNext[r]) {
 						const VIndex id = part.refId[r];
 						ownedNext[id] = head;
 						head = id;
@@ -1291,6 +1348,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					if (inRegion[f])
 						continue;
 					stage.faces[kept] = stage.faces[f];
+					faceGroup[kept] = faceGroup[f];
 					stage.faceOrigin[kept] = stage.faceOrigin[f];
 					if (distance) {
 						stage.faceError[kept] = stage.faceError[f];
@@ -1299,6 +1357,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					++kept;
 				}
 				stage.faces.resize(kept + regionFaces.size());
+				faceGroup.resize(kept + regionFaces.size());
 				stage.faceOrigin.resize(kept + regionFaces.size());
 				if (distance) {
 					stage.faceError.resize(kept + regionFaces.size());
@@ -1306,6 +1365,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				}
 				for (size_t i = 0; i < regionFaces.size(); ++i) {
 					stage.faces[kept + i] = regionFaces[i];
+					faceGroup[kept + i] = regionGroup[i];
 					stage.faceOrigin[kept + i] = regionOrigin[i];
 					if (distance) {
 						stage.faceError[kept + i] = regionError[i];
@@ -1322,9 +1382,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			}
 			return any;
 		};
-		if (numSeeds > 0 && DecimateRegion(true))
-			DecimateRegion(false);
+		if (numSeeds > 0 && DecimateRegion(true, false) && (!shared || DecimateRegion(false, false)))
+			DecimateRegion(false, true);
 		stage.chains.clear(); // nothing reads them after the last round
+		shared.reset();
 		atStart = std::vector<FIndex>();
 		atFaces = std::vector<FIndex>();
 		ownedNext = std::vector<VIndex>();

@@ -179,6 +179,11 @@ struct SimplifyParams
 	unsigned partFaces{0};
 	// worker threads, 0 = all; the result does not depend on it
 	unsigned threads{0};
+#ifdef HALFMESH_TEST_HOOKS
+	// test builds only, distance bound: the second round gathers a reference
+	// for each chunk also where its chunks would share the working input
+	bool gatherReferenceForTest{false};
+#endif
 };
 
 struct SimplifyArraysResult
@@ -210,8 +215,9 @@ struct SimplifyArraysResult
 	float maxError{0};
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only: the chunks the second round of a run in parts was cut
-	// into, and those of its last pass
-	unsigned numChunks{0}, numJointChunks{0};
+	// into, those of its later passes together, and the passes whose chunks
+	// shared the working input for a reference
+	unsigned numChunks{0}, numJointChunks{0}, numSharedPasses{0};
 	// test builds only, distance bound: the collapses passed on the gap between
 	// the faces before and after, without a measurement against the input
 	size_t numShortcuts{0};

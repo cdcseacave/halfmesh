@@ -12,13 +12,39 @@
 #pragma once
 
 #include <halfmesh/HalfMesh.h>
+#include <halfmesh/Mesh.h>
 #include <halfmesh/Quadric.h>
+#include <halfmesh/TriangleBVH.h>
 
 #include <array>
+#include <optional>
 #include <vector>
 
 namespace halfmesh {
 namespace detail {
+
+// A reference of the distance bound that several parts are run against at a
+// time, each naming its vertices by their index here. Nothing of it changes
+// during a run but `ownedNext`, where a part writes only at the vertices its
+// own faces hold.
+struct SharedReference
+{
+	// in: the surface, and per vertex its tolerance, a squared distance, the
+	// error already spent there, a distance (empty: none), and the link of
+	// the list it is held in; the faces at each vertex in their order, those
+	// of vertex v from start[v] to start[v + 1] in `at`
+	Mesh mesh;
+	const std::vector<float>* tolerance{nullptr};
+	const std::vector<float>* spent{nullptr};
+	std::vector<uint32_t>* ownedNext{nullptr};
+	const std::vector<uint32_t>* start{nullptr};
+	const std::vector<uint32_t>* at{nullptr};
+	// set by PrepareSharedReference(): the search structure and the scales
+	// of the test
+	std::optional<TriangleBVH> tree;
+	float shortest{0}, reach{0}, smallest{0};
+};
+void PrepareSharedReference(SharedReference& shared);
 
 // One manifold piece with part-local indices. Every per-vertex array follows
 // the renumbering of the collapses; on return they describe the survivors.
@@ -88,6 +114,9 @@ struct DecimatorPart
 	// The reference, with its own indices. Left empty, the part's input is its
 	// own reference: `refTolerance` and `refSpent` then have one entry per
 	// vertex of the part, and `refId` returns the caller's id of each.
+	// With `shared` set none of them is read, nor `ownedNext`: the reference
+	// is that one, and `refIndex` and `ownedHead` are in its indices.
+	const SharedReference* shared{nullptr};
 	std::vector<HalfMesh::Vertex> refVertices;
 	std::vector<HalfMesh::Face> refFaces;
 	std::vector<uint32_t> refId;

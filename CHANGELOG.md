@@ -84,6 +84,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   distance-bounded run differs slightly, where two input faces are equally
   near a point. **Python:** no change to the interface;
   `bound="distance"` returns slightly different faces.
+- **The second round of a distance-bounded run shares one reference where the
+  mesh keeps few faces.** Where the first round leaves no more than an eighth
+  of the faces, each face left stands for much of the input, and the chunks
+  of the second round each gathered and indexed about the whole of it. The
+  passes after the first now run against the working input as one reference,
+  built once, and the vertices the chunks of the first pass shared are taken
+  in chunks of their own before the last pass, which was one serial piece.
+  Such a run is faster at several threads, uses no more memory, and returns
+  slightly different faces; the bound holds as before. Any other run is
+  unchanged. **Python:** no change to the interface.
 - **A distance-bounded run is cut into smaller parts.** With `partFaces` left
   at 0, a run under `ErrorBound::Distance` takes parts of half the size of a
   quadric run, and is cut into parts from half the mesh size on. Its threads
