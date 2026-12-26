@@ -1819,6 +1819,21 @@ bool Decimate(DecimatorPart& part)
 		return true;
 	};
 
+	// Two copies of one vertex are one where the piece goes back, which the
+	// link condition here does not see.
+	std::vector<uint32_t>& copyOf = part.copyOf;
+	ASSERT(copyOf.empty() || copyOf.size() == numVertices);
+	const auto JoinsCopies = [&](VIndex v0, VIndex v1) {
+		for (const VIndex a : halfMesh.VAdjacentVertices(v0)) {
+			if (copyOf[a] == math::NO_ID)
+				continue;
+			for (const VIndex b : halfMesh.VAdjacentVertices(v1))
+				if (b != a && copyOf[b] == copyOf[a])
+					return true;
+		}
+		return false;
+	};
+
 	TPriorityQueue<EIndex, EdgeCost> queue;
 	{
 		const EIndex numEdges = halfMesh.ESize();
@@ -1843,6 +1858,10 @@ bool Decimate(DecimatorPart& part)
 			continue;
 		}
 		const auto [iV0, iV1] = halfMesh.EVertices(iE);
+		if (!copyOf.empty() && JoinsCopies(iV0, iV1)) {
+			queue.pop();
+			continue;
+		}
 		const Quadric quadric = quadrics[iV0] + quadrics[iV1];
 		// the solve of when the edge was costed, unless the distance bound has
 		// built the quadrics of its vertices again since
@@ -2006,6 +2025,8 @@ bool Decimate(DecimatorPart& part)
 		SwapPop(part.moved, removed);
 		if (!frozen.empty())
 			SwapPop(frozen, removed);
+		if (!copyOf.empty())
+			SwapPop(copyOf, removed);
 		if (!chainHead.empty()) {
 			SwapPop(chainHead, removed);
 			chainHead[vertexMoved] = chainKept;

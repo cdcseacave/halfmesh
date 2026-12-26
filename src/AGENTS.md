@@ -51,6 +51,9 @@ The `Mesh` class is split across several TUs by concern:
   collapse from the faces as they are (the driver carries none between rounds).
   The quadric bound uses the same `HeightGap` for `SimplifyParams::maxStep`, a limit
   on one collapse that keeps no record.
+  A piece cut from a larger mesh names the copies it holds of one outline vertex
+  (`copyOf`): no collapse leaves its survivor next to two of them, which the link
+  condition inside the piece cannot see.
   A part brings its own reference or runs against one that several parts share
   (`SharedReference`: read by all at a time, each writing only the list links of
   the vertices its own faces hold).

@@ -1146,6 +1146,34 @@ TEST(SimplifyPartitioned, StitchedResultIsManifoldAndMapped)
 	EXPECT_LT(*faceOrigins.rbegin(), input.faces.size());
 }
 
+// A chunk holds a vertex of its outline once for each fan of its faces there,
+// and the copies are one vertex of the mesh: a collapse that left its survivor
+// next to two of them would leave an edge with four faces.
+TEST(SimplifyPartitioned, NoCollapseJoinsTwoFansOfAnOutlineVertex)
+{
+	Mesh file;
+	const std::string path = TestMeshPath();
+	if (!file.Load(path))
+		GTEST_SKIP() << "tests/data/mesh.ply not found at: " << path;
+	const float size = 5e-3f * static_cast<float>(BBoxDiag(file));
+	const std::vector<float> bound(file.vertices.size(), size * size);
+	for (const ErrorBound which : {ErrorBound::Quadric, ErrorBound::Distance}) {
+		SCOPED_TRACE(static_cast<int>(which));
+		Mesh::SimplifyParams params;
+		params.vertexMaxError = bound;
+		params.bound = which;
+		params.partFaces = 4096;
+		const SimplifyArraysResult output = SimplifyArrays(file.vertices, file.faces, params);
+		ASSERT_FALSE(output.unchanged);
+		EXPECT_LT(output.faces.size(), file.faces.size() / 4);
+		Mesh mesh;
+		mesh.vertices = output.vertices;
+		mesh.faces = output.faces;
+		EXPECT_TRUE(mesh.BuildHalfEdges()); // nothing left for a repair to do
+		EXPECT_TRUE(mesh.ValidateHalfMesh());
+	}
+}
+
 // The second round continues the first across the part borders, so cutting the
 // mesh costs next to nothing in faces.
 TEST(SimplifyPartitioned, CloseToTheWholeMeshResult)

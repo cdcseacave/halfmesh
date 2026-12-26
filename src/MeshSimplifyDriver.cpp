@@ -173,8 +173,9 @@ uint32_t SpreadBits(uint32_t x)
 
 // Give each fan of faces around a vertex its own copy of the vertex, the per-
 // vertex rows included. A piece cut from a manifold mesh can pinch only at the
-// vertices of its outline, which are locked, so the copies never move apart.
-void SplitPinchedVertices(DecimatorPart& part)
+// vertices of its outline. With `cut` the copies are frozen and named in
+// `copyOf`, so they neither move apart nor come to share a neighbor.
+void SplitPinchedVertices(DecimatorPart& part, bool cut)
 {
 	RepairParams params;
 	params.weldVertices = params.dropDegenerateFaces = params.dropDuplicateFaces = params.dropUnreferencedVertices = false;
@@ -209,16 +210,30 @@ void SplitPinchedVertices(DecimatorPart& part)
 	}
 	part.vertices = std::move(split.vertices);
 	part.faces = std::move(split.faces);
+	if (!cut)
+		return;
+	const size_t numLocal = part.vertices.size();
+	std::vector<uint32_t> count(numLocal, 0);
+	for (const VIndex origin : split.vertexOrigins)
+		++count[origin];
+	part.frozen.resize(numLocal, 0);
+	part.copyOf.assign(numLocal, NO_ID);
+	for (size_t v = 0; v < numLocal; ++v)
+		if (count[split.vertexOrigins[v]] > 1) {
+			part.frozen[v] = 1;
+			part.copyOf[v] = split.vertexOrigins[v];
+		}
 }
 
-// Decimate a part, splitting its pinched outline vertices when the half-edge
-// structure refuses it as it is. A part that still cannot be built is left as
-// it came.
-bool DecimatePart(DecimatorPart& part)
+// Decimate a part, splitting its pinched vertices when the half-edge structure
+// refuses it as it is. A part that still cannot be built is left as it came.
+// `cut`: the part is a piece of a larger mesh that it goes back into by the
+// ids of its vertices, where the copies of a split vertex are one again.
+bool DecimatePart(DecimatorPart& part, bool cut)
 {
 	if (detail::Decimate(part))
 		return true;
-	SplitPinchedVertices(part);
+	SplitPinchedVertices(part, cut);
 	if (detail::Decimate(part))
 		return true;
 	part.moved.resize(part.vertices.size(), 0);
@@ -624,7 +639,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			SetReference(part);
 		else
 			SetTolerances(part);
-		if (!DecimatePart(part))
+		if (!DecimatePart(part, false))
 			REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
 		maxRatio = part.maxRatio;
 #ifdef HALFMESH_TEST_HOOKS
@@ -759,7 +774,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			}
 			SetOptions(part);
 			SetTolerances(part);
-			partFailed[p] = !DecimatePart(part);
+			partFailed[p] = !DecimatePart(part, true);
 		});
 		order = std::vector<FIndex>();
 		if (std::count(partFailed.begin(), partFailed.end(), uint8_t(1)) > 0)
@@ -1254,7 +1269,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						part.spent[i] = stage.spent[part.vertexId[i]];
 					}
 				}
-				regionOk[k] = DecimatePart(part);
+				regionOk[k] = DecimatePart(part, true);
 			});
 			// What the chunks leave, in their order; a chunk the structure refused
 			// stays as it was. A pass that ran in chunks is followed by another,

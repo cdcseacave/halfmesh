@@ -367,6 +367,39 @@ TEST(InternalsTest, AVertexGivenAsMovedStaysMoved)
 		EXPECT_EQ(moved, 1);
 }
 
+// The copies a piece holds of one vertex of its outline are one vertex where
+// the piece goes back: no vertex ends up next to two of them.
+TEST(InternalsTest, NoCollapseJoinsTwoCopiesOfAVertex)
+{
+	const int n = 8;
+	const uint32_t copies[2] = {4 * (n + 1) + 2, 4 * (n + 1) + 6};
+	for (const bool named : {false, true}) {
+		SCOPED_TRACE(named);
+		halfmesh::detail::DecimatorPart part = GridPart(n, 1e-2f);
+		part.frozen.assign(part.vertices.size(), 0);
+		part.frozen[copies[0]] = part.frozen[copies[1]] = 1;
+		if (named) {
+			part.copyOf.assign(part.vertices.size(), math::NO_ID);
+			part.copyOf[copies[0]] = part.copyOf[copies[1]] = 0;
+		}
+		ASSERT_TRUE(halfmesh::detail::Decimate(part));
+		EXPECT_LT(part.faces.size(), size_t(2 * n * n) / 2);
+		std::vector<uint8_t> next[2];
+		for (std::vector<uint8_t>& marks : next)
+			marks.assign(part.vertices.size(), 0);
+		for (const Mesh::Face& face : part.faces)
+			for (int c = 0; c < 3; ++c)
+				for (int k = 0; k < 2; ++k)
+					if (part.vertexId[face[c]] == copies[k])
+						next[k][face[(c + 1) % 3]] = next[k][face[(c + 2) % 3]] = 1;
+		size_t shared = 0;
+		for (size_t v = 0; v < part.vertices.size(); ++v)
+			shared += next[0][v] && next[1][v];
+		// (without the names the run does join them: the grid is flat)
+		EXPECT_EQ(shared > 0, !named);
+	}
+}
+
 TEST(InternalsTest, ParallelForEachRunsEveryIndexOnce)
 {
 	BS::light_thread_pool pool(4);

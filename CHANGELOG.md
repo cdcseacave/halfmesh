@@ -99,6 +99,19 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   quadric run, and is cut into parts from half the mesh size on. Its threads
   are then loaded more evenly. **Python:** no change to the interface.
 
+### Fixed
+
+- **A bounded run in parts no longer leaves an edge with four faces.** A part,
+  or a chunk of the second round, holds a vertex of its outline once for each
+  fan of its faces there. A collapse whose two ends each touched another copy
+  passed the link condition inside the part, and left the survivor joined to
+  that vertex twice once the part went back into the mesh. Such a collapse is
+  now refused. Both bounds were affected in 0.5.3: `ErrorBound::Quadric`
+  returned a mesh that needed a repair, and `ErrorBound::Distance` could run
+  out of memory on it. A mesh has to pinch its parts often for this to happen;
+  outputs that were manifold are unchanged. **Python:** no change to the
+  interface.
+
 ## [0.5.3]
 
 ### Added

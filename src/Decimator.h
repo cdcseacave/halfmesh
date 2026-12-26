@@ -85,6 +85,12 @@ struct DecimatorPart
 	// when not empty: vertices no collapse may touch, at either end. The outline
 	// of a piece cut from a larger mesh, whose other faces the piece cannot see.
 	std::vector<uint8_t> frozen;
+	// when not empty: per vertex NO_ID, or a number that the copies of one
+	// vertex share. A piece cut from a larger mesh holds a vertex of its outline
+	// once for each fan of its faces there. The copies are frozen, and one
+	// vertex where the piece goes back: no collapse leaves its survivor next
+	// to two of them, which would be one edge with four faces there.
+	std::vector<uint32_t> copyOf;
 	// The input vertices each open edge has replaced, as a list per vertex: the
 	// list of the open edge that leaves the vertex in the winding of its face.
 	// Empty until the first collapse along an open edge, then one head per vertex
