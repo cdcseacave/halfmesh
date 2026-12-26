@@ -67,6 +67,11 @@ constexpr unsigned kJointRings = 2;
 // under the distance bound the islands of the last pass run in chunks of no
 // fewer faces than this: a face there costs what many cost under the quadric
 constexpr size_t kDistanceJointFaces = 256;
+// The reference of a chunk is gathered through maps addressed by index when a
+// pass has no more chunks than this, and those that run at a time need no more
+// slots than that between them.
+constexpr size_t kWideChunks = 64;
+constexpr size_t kWideSlots = size_t(8) << 20;
 constexpr VIndex kBorder = NO_ID - 1;
 // a vertex chosen for a reference before it has its index there
 constexpr VIndex kMarked = NO_ID - 1;
@@ -82,8 +87,16 @@ double Seconds(std::chrono::steady_clock::time_point since)
 class IndexMap
 {
 	public:
-	explicit IndexMap(size_t expected)
+	// With `universe` given every key below it has its own slot: for a map that
+	// comes to hold a good share of them.
+	explicit IndexMap(size_t expected, size_t universe = 0) :
+	    direct(universe > 0)
 	{
+		if (direct) {
+			keys.assign(universe, NO_ID);
+			values.resize(universe);
+			return;
+		}
 		size_t size = 64;
 		while (size < 2 * expected)
 			size *= 2;
@@ -94,7 +107,7 @@ class IndexMap
 	// holds until the next call.
 	VIndex& Emplace(VIndex key, VIndex fresh, bool* added = nullptr)
 	{
-		if (2 * (count + 1) > keys.size())
+		if (!direct && 2 * (count + 1) > keys.size())
 			Grow();
 		const size_t place = Place(key);
 		const bool isNew = keys[place] == NO_ID;
@@ -117,6 +130,8 @@ class IndexMap
 	private:
 	size_t Place(VIndex key) const
 	{
+		if (direct)
+			return key;
 		const size_t mask = keys.size() - 1;
 		size_t place = (key * 0x9E3779B1u) & mask;
 		while (keys[place] != NO_ID && keys[place] != key)
@@ -133,6 +148,7 @@ class IndexMap
 	}
 	std::vector<VIndex> keys, values;
 	size_t count{0};
+	bool direct{false};
 };
 
 // Spread the low kCellBits bits of x so that two zero bits follow each.
@@ -1028,6 +1044,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			(first ? result.numChunks : result.numJointChunks) = static_cast<unsigned>(chunks.size());
 #endif
 			const size_t numChunks = chunks.size();
+			// A few chunks of a mesh that keeps few faces each have most of the
+			// input for a reference: their maps go by index, when the chunks
+			// that run at a time can afford one slot per vertex and face.
+			const bool wide = distance && numChunks <= kWideChunks && (numVertices + numFaces) * std::min<size_t>(numChunks, pool.get_thread_count()) <= kWideSlots;
 			std::vector<DecimatorPart> regionParts(numChunks);
 			std::vector<uint8_t> regionOk(numChunks, 0);
 			// the largest first: one long chunk started last would run alone
@@ -1089,7 +1109,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					// face each descends from, which lies near it also when it holds
 					// no vertex; then two more rings, since a face is measured against
 					// what lies next to it too. In the order of the working input.
-					IndexMap refLocal(4 * numLocal);
+					IndexMap refLocal(4 * numLocal, wide ? numVertices : 0);
 					std::vector<VIndex> frontier;
 					const auto Mark = [&](VIndex v) {
 						bool added;
@@ -1109,7 +1129,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					std::vector<FIndex> taken;
 					{
 						// a face is listed by the first of its vertices to get here
-						IndexMap listed(8 * numLocal);
+						IndexMap listed(8 * numLocal, wide ? numFaces : 0);
 						for (size_t ring = 0, known = 0; ring < 3; ++ring) {
 							for (const VIndex v : frontier)
 								for (FIndex at = atStart[v]; at < atStart[v + 1]; ++at) {

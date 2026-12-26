@@ -83,7 +83,9 @@ The `Mesh` class is split across several TUs by concern:
   probe of `PackAtlas`'s fit-to-resolution search.
 - `TriangleKDTree.cpp` — median-split KD-tree (build + nearest-point/ray queries with
   branch-and-bound pruning); commented.
-- `TriangleBVH.cpp` — binned-SAH BVH build with a bounded traversal stack; nearest-point/ray
+- `TriangleBVH.cpp` — binned-SAH BVH build with a bounded traversal stack, or with
+  `Split::Morton` a quicker build along the Z-order of the faces under the same height
+  bound (what the distance bound of `Decimator.cpp` uses); nearest-point/ray
   queries take an optional `max_dist` bound and `NearestPoint` a `hint_face` warm start.
 - `ParallelFor.h` — internal shared parallel-for pool helper (`ParallelForPool`) used by the
   parallel phases above, and `ParallelForEach` for items of uneven cost (one index at a

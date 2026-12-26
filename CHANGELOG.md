@@ -32,6 +32,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   **Python:** `simplify()`, `decimate_piece()` and `finish_seam()` take
   `max_step`; a negative or non-finite value, or any value above 0 with
   `bound="distance"`, raises `ValueError`.
+- **A `TriangleBVH` that is quick to build.** `TriangleBVH(mesh, leafSize,
+  TriangleBVH::Split::Morton)` orders the faces along a Z-order curve and cuts
+  the nodes by code bits, in place of the binned surface-area heuristic, which
+  stays the default. The tree is built several times faster and queried
+  somewhat slower: for a few queries per face. Both trees give the same
+  answers, up to which of several equally near faces a nearest-point query
+  names. **Python:** not bound, as the spatial indices are not.
 
 ### Changed
 
@@ -68,6 +75,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   reference of each chunk is gathered through a flat table, and the last pass
   runs its islands in parallel from a smaller size on. **Python:** no change
   to the interface.
+- **A distance-bounded run sets up and refuses faster.** Each kernel builds
+  its tree over the reference with `TriangleBVH::Split::Morton`, a chunk of the
+  second round whose reference is most of the input gathers it through tables
+  addressed by index, and a candidate that the same input vertex refuses again
+  is refused before the others are measured. A run in parts is faster, most
+  where the mesh keeps few faces. The bound holds as before; the output of a
+  distance-bounded run differs slightly, where two input faces are equally
+  near a point. **Python:** no change to the interface;
+  `bound="distance"` returns slightly different faces.
 - **A distance-bounded run is cut into smaller parts.** With `partFaces` left
   at 0, a run under `ErrorBound::Distance` takes parts of half the size of a
   quadric run, and is cut into parts from half the mesh size on. Its threads

@@ -405,7 +405,8 @@ class DistanceBound
 		faceSlot.resize(numFaces);
 		std::iota(faceSlot.begin(), faceSlot.end(), 0u);
 		slotFace = faceSlot;
-		bvh.emplace(reference);
+		// few queries for each face of the reference: the tree that is quick to build
+		bvh.emplace(reference, 4u, TriangleBVH::Split::Morton);
 		// the shortest piece of an edge that is still cut, the reach of a query
 		// and a face to start the queries of each vertex from
 		double edges = 0;
@@ -452,6 +453,7 @@ class DistanceBound
 		tentative.resize(numRef);
 		slotStamp.assign(numFaces, 0);
 		slotFan.resize(numFaces);
+		witness.assign(numFaces, math::NO_ID);
 		// The smallest tolerance among what each face stands for. A face of the
 		// reference stands for itself; one that comes from an earlier run may
 		// stand for anything in the part.
@@ -552,6 +554,22 @@ class DistanceBound
 					neighbors.push_back(neighbor);
 			}
 		}
+		// A candidate that was refused is tried again when a face near it
+		// changes, and often the same reference vertex refuses it again: the one
+		// that last found no face of a fan is asked first, before any is listed.
+		// It decides as the loop below would, so it only refuses sooner.
+		for (const FanFace& face : fan) {
+			const uint32_t r = witness[face.slot];
+			if (r == math::NO_ID)
+				continue;
+			// (one that another face holds by now has nothing to say here)
+			bool stays = holder[r] != face.slot;
+			for (uint32_t i = 0; i < fan.size() && !stays; ++i)
+				stays = fan[i].kept && DistanceSq(fan[i], reference.vertices[r]) <= refTolerance[r];
+			if (!stays)
+				return false;
+			witness[face.slot] = math::NO_ID;
+		}
 		// Input to output. A reference vertex is held by one face, which it stays
 		// within its tolerance of: the vertices the changed faces held, and the
 		// endpoints that leave their reference vertex, each look for a face of
@@ -581,8 +599,11 @@ class DistanceBound
 						owner = i;
 					}
 				}
-			if (owner == math::NO_ID || !(best <= tolerance))
+			if (owner == math::NO_ID || !(best <= tolerance)) {
+				if (point.owner != math::NO_ID)
+					witness[fan[point.owner].slot] = point.ref;
 				return false;
+			}
 			point.owner = owner;
 			stamp[point.ref] = checkId;
 			tentative[point.ref] = owner;
@@ -1494,6 +1515,8 @@ class DistanceBound
 	// and `slotFan` say which.
 	uint32_t checkId{0};
 	std::vector<uint32_t> stamp, tentative, slotStamp, slotFan;
+	// by slot: the reference vertex the face held that last refused a candidate
+	std::vector<uint32_t> witness;
 	VIndex survivorId{math::NO_ID};
 	VIndex ends[2]{math::NO_ID, math::NO_ID};
 	Vertex survivorAt;

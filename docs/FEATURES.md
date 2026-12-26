@@ -768,7 +768,10 @@ ray intersection:
   binned-SAH, flattened node array, bounded traversal stack, and a `hintFace`
   warm start for coherent query streams. The default accelerator for texture
   baking ("markedly faster for the millions of queries a bake issues") and
-  remeshing's surface projection.
+  remeshing's surface projection. Built with `Split::Morton` it orders the
+  faces along a Z-order curve instead: a tree that is several times quicker to
+  build and somewhat slower to query, for a few queries per face. The answers
+  are the same, up to which of several equally near faces is named.
 - **`TriangleKdTree`** ([`TriangleKDTree.h`](../include/halfmesh/TriangleKDTree.h)) —
   median-split kd-tree; simpler, still ≥10× brute force (asserted by the perf
   harness).

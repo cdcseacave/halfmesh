@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <string>
 
@@ -331,6 +332,51 @@ TEST(TriangleBVHTest, NearestPointMatchesBruteForceMeshPly)
 		const Hit b = BruteForceNearest(mesh, query);
 		ASSERT_TRUE(r.IsValid()) << "q=" << q;
 		EXPECT_NEAR(r.dist, b.dist, 1e-3f) << "q=" << q;
+	}
+}
+
+// The quick build cuts the faces along their Z-order where the other weighs
+// surface areas: another tree over the same faces, so every query has the same
+// answer, and its height is held to the same bound. Also where all faces fall
+// into one cell, where their spread leaves most in one, and past faces left out.
+TEST(TriangleBVHTest, MortonSplitAnswersLikeTheSAHSplit)
+{
+	std::srand(11);
+	auto rnd = [] { return static_cast<float>(std::rand()) / RAND_MAX; };
+	Mesh fan;
+	for (int i = 0; i < 300; ++i) {
+		const auto base = static_cast<Mesh::VIndex>(fan.vertices.size());
+		fan.vertices.push_back(Mesh::Vertex(0.f, 0.f, 0.f));
+		fan.vertices.push_back(Mesh::Vertex(1.f, 1.f, 1.f));
+		fan.vertices.push_back(Mesh::Vertex(rnd(), rnd(), rnd()));
+		fan.faces.push_back(Mesh::Face(base, base + 1, base + 2));
+	}
+	Mesh holed = BuildGridMesh(6);
+	holed.vertices[0].x() = std::numeric_limits<float>::quiet_NaN();
+	const Mesh meshes[] = {BuildGridMesh(16), BuildFloatOctaveSpreadMesh(-140, 24), fan, holed};
+	for (size_t m = 0; m < std::size(meshes); ++m) {
+		const Mesh& mesh = meshes[m];
+		const TriangleBVH sah(mesh), morton(mesh, 4, TriangleBVH::Split::Morton);
+		ASSERT_LE(morton.Height(), 64u) << "mesh " << m;
+		EXPECT_LE(morton.MaxLeafSize(), 4u) << "mesh " << m;
+		const TriangleBVH::AABBox box = sah.GetAABBox();
+		EXPECT_EQ(box.min(), morton.GetAABBox().min()) << "mesh " << m;
+		EXPECT_EQ(box.max(), morton.GetAABBox().max()) << "mesh " << m;
+		const Mesh::Vertex size = box.sizes();
+		for (int q = 0; q < 200; ++q) {
+			const Mesh::Vertex query = box.min() + Mesh::Vertex(size.x() * (1.5f * rnd() - 0.25f), size.y() * (1.5f * rnd() - 0.25f), size.z() * (1.5f * rnd() - 0.25f));
+			const auto nearSah = sah.NearestPoint(query), nearMorton = morton.NearestPoint(query);
+			ASSERT_TRUE(nearMorton.IsValid()) << "mesh " << m << " q=" << q;
+			EXPECT_EQ(nearSah.dist, nearMorton.dist) << "mesh " << m << " q=" << q;
+			const Mesh::Vertex target = box.min() + Mesh::Vertex(size.x() * rnd(), size.y() * rnd(), size.z() * rnd());
+			if (!((target - query).norm() > 0))
+				continue;
+			const Eigen::ParametrizedLine<float, 3> ray(query, (target - query).normalized());
+			const auto hitSah = sah.IntersectedPoint(ray), hitMorton = morton.IntersectedPoint(ray);
+			ASSERT_EQ(hitSah.IsValid(), hitMorton.IsValid()) << "mesh " << m << " q=" << q;
+			if (hitSah.IsValid())
+				EXPECT_FLOAT_EQ(hitSah.dist, hitMorton.dist) << "mesh " << m << " q=" << q;
+		}
 	}
 }
 
