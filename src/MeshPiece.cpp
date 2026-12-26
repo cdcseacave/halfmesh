@@ -39,6 +39,8 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 		REPORT_WARNING("DecimatePiece: the distance bound and vertexError need vertexMaxError; nothing done");
 		return;
 	}
+	if (!ReferenceFits(simplify, "DecimatePiece"))
+		return;
 	// The origin maps, restarted here, say which input vertex each vertex is at
 	// every stage; the caller's own maps are put back, composed, at the end.
 	const bool tracked = TracksOrigins();
@@ -117,6 +119,35 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 	for (VIndex& origin : vertexOrigins)
 		if (origin != NO_ID && origin >= numInput)
 			origin = NO_ID; // a fill vertex stands for no input vertex
+	// The reference has the holes that were closed here: their fills join it,
+	// each vertex with the bound it has.
+	std::vector<Vertex> refVertices;
+	std::vector<Face> refFaces;
+	std::vector<float> refBounds;
+	if (!simplify.referenceFaces.empty() && holesClosed > 0) {
+		refVertices.assign(simplify.referenceVertices.begin(), simplify.referenceVertices.end());
+		refFaces.assign(simplify.referenceFaces.begin(), simplify.referenceFaces.end());
+		refBounds.assign(simplify.referenceMaxError.begin(), simplify.referenceMaxError.end());
+		std::vector<VIndex> index(vertices.size(), NO_ID);
+		for (size_t f = 0; f < faces.size(); ++f) {
+			if (faceOrigins[f] != NO_ID)
+				continue;
+			Face face = faces[f];
+			for (int c = 0; c < 3; ++c) {
+				VIndex& slot = index[face[c]];
+				if (slot == NO_ID) {
+					slot = static_cast<VIndex>(refVertices.size());
+					refVertices.push_back(vertices[face[c]]);
+					refBounds.push_back(bounds[face[c]]);
+				}
+				face[c] = slot;
+			}
+			refFaces.push_back(face);
+		}
+		staged.referenceVertices = refVertices;
+		staged.referenceFaces = refFaces;
+		staged.referenceMaxError = refBounds;
+	}
 	SimplifyResult simplified;
 	Simplify(staged, &simplified);
 	if (result) {

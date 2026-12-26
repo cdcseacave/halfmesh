@@ -491,11 +491,28 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 	REPORT_STATUS_NOW("Mesh decimated: {} -> {} faces ({})", numFaces, halfMesh.FSize(), TIMER_STR());
 }
 
+bool Mesh::ReferenceFits(const SimplifyParams& params, const char* caller)
+{
+	const size_t numRef = params.referenceVertices.size();
+	if (numRef == 0 && params.referenceFaces.empty() && params.referenceMaxError.empty())
+		return true;
+	bool fits = numRef > 0 && !params.referenceFaces.empty() && params.referenceMaxError.size() == numRef && params.bound == ErrorBound::Distance && params.vertexError.empty();
+	for (size_t f = 0; fits && f < params.referenceFaces.size(); ++f)
+		fits = params.referenceFaces[f][0] < numRef && params.referenceFaces[f][1] < numRef && params.referenceFaces[f][2] < numRef;
+	if (!fits)
+		REPORT_WARNING("{}: a reference needs its vertices, its faces with every index inside them, one bound per reference vertex, "
+		               "the distance bound and no vertexError; nothing done",
+		               caller);
+	return fits;
+}
+
 void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result)
 {
 	if (result)
 		*result = SimplifyResult();
 	if (vertices.empty() || (faces.empty() && halfMesh.Empty()))
+		return;
+	if (!ReferenceFits(params, "Simplify"))
 		return;
 	const size_t numInput = vertices.size();
 	const bool hasBound = !params.vertexMaxError.empty();

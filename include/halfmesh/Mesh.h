@@ -727,6 +727,9 @@ class Mesh
 	// With no bound and no lock this is Simplify(params.target); with locks alone
 	// the target is the stopping rule, and target == 1 is then the identity.
 	// ErrorBound::Distance and vertexError need a bound and are refused without.
+	// A reference needs all three of its arrays, one bound per reference vertex,
+	// every face index inside the vertices, the distance bound and no
+	// vertexError: anything else is refused with a warning.
 	void Simplify(const SimplifyParams& params, SimplifyResult* result = nullptr);
 
 	// fill every hole (boundary loop) spanned by at most maxHoleEdges edges,
@@ -820,10 +823,16 @@ class Mesh
 	// To finish a seam (a strip of decimated pieces welded along their cut):
 	// holes.only = the vertices that are not held by the rest of the mesh,
 	// simplify.locked = the held ones, simplify.vertexError = what the pieces'
-	// own passes spent (SimplifyResult::vertexError).
+	// own passes spent (SimplifyResult::vertexError). Under the distance bound
+	// that leaves little: give the pieces' input around the cut as the
+	// reference instead (SimplifyParams::referenceVertices), and the fill of a
+	// hole closed here joins it.
 	void DecimatePiece(const PieceParams& params, PieceResult* result = nullptr);
 
 	private:
+	// whether the reference of `params` can be used (also when there is none);
+	// warns otherwise
+	static bool ReferenceFits(const SimplifyParams& params, const char* caller);
 	unsigned CloseHolesImpl(const CloseHolesParams&, std::vector<std::vector<FIndex>>* holesFaces,
 	                        std::vector<std::vector<VIndex>>* rims);
 

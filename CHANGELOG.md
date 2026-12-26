@@ -7,6 +7,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- **A later distance-bounded pass can be measured against the first input.**
+  `SimplifyParams::referenceVertices`, `referenceFaces` and
+  `referenceMaxError` give the surface the distances are measured against in
+  place of the input. A pass over a mesh that an earlier pass decimated then
+  has the whole bound wherever the mesh is within it now, where `vertexError`
+  left it next to nothing. This is what the seam pass of pieces that share a
+  cut needs under `ErrorBound::Distance`: with the pieces' input around the cut
+  as the reference, the strip is decimated as if the mesh had never been cut.
+  `Mesh::DecimatePiece` adds the fill of a hole it closes to the reference.
+  Such a run is single-threaded. **Python:** `simplify()`, `decimate_piece()`
+  and `finish_seam()` take `reference_vertices`, `reference_faces` and
+  `reference_max_error`; arrays that do not fit raise `ValueError`.
+
 ### Changed
 
 - **The distance bound tests input edges whole, and is faster.**

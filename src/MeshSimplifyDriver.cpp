@@ -13,6 +13,7 @@
 
 #include <halfmesh/Arrays.h>
 #include <halfmesh/Mesh.h>
+#include <halfmesh/TriangleBVH.h>
 #include <halfmesh/Util/Assert.h>
 #include <halfmesh/Util/Log.h>
 #include <halfmesh/Util/Maths.h>
@@ -239,6 +240,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 	ASSERT(params.lockBoundaryMask.empty() || params.lockBoundaryMask.size() == inVertices.size());
 	ASSERT(params.vertexError.empty() || (hasBound && params.vertexError.size() == inVertices.size()));
 	ASSERT(params.bound == ErrorBound::Quadric || hasBound);
+	ASSERT(params.referenceFaces.empty() || (params.bound == ErrorBound::Distance && params.vertexError.empty() && params.referenceMaxError.size() == params.referenceVertices.size()));
 	if (inFaces.empty() || (!hasBound && params.target == 1.f)) {
 		result.unchanged = true;
 		return result;
@@ -314,12 +316,12 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			tolerance[v] = bound > 0 ? (left > 0 ? left * left : 0.f) : -1.f;
 		}
 	}
-	if (distance) {
-		// The distance is measured in units of the bound around a point, and that
-		// is the bound of the nearest vertex that has one. So a vertex locked by
-		// its bound takes the smallest tolerance next to it, over two rings and
-		// beyond those the smallest of the mesh, and every vertex then the
-		// smallest of its own and its neighbors'.
+	// The distance is measured in units of the bound around a point, and that
+	// is the bound of the nearest vertex that has one. So a vertex locked by
+	// its bound (below zero here) takes the smallest tolerance next to it, over
+	// two rings and beyond those the smallest of the mesh, and every vertex then
+	// the smallest of its own and its neighbors'.
+	const auto SpreadTolerance = [](std::vector<float>& tolerance, std::span<const Face> ofFaces) {
 		float smallest = std::numeric_limits<float>::max();
 		for (const float value : tolerance)
 			if (value >= 0)
@@ -329,7 +331,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		std::vector<float> next;
 		for (int ring = 0; ring < 2; ++ring) {
 			next = tolerance;
-			for (const Face& face : faces)
+			for (const Face& face : ofFaces)
 				for (int c = 0; c < 3; ++c) {
 					if (tolerance[face[c]] >= 0)
 						continue;
@@ -345,13 +347,15 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			if (value < 0)
 				value = smallest;
 		next = tolerance;
-		for (const Face& face : faces) {
+		for (const Face& face : ofFaces) {
 			const float low = std::min({tolerance[face[0]], tolerance[face[1]], tolerance[face[2]]});
 			for (int c = 0; c < 3; ++c)
 				next[face[c]] = std::min(next[face[c]], low);
 		}
 		tolerance.swap(next);
-	}
+	};
+	if (distance)
+		SpreadTolerance(tolerance, faces);
 	// options and the per-vertex rows of the bound, for a part whose vertices
 	// are those of the working input that `vertexId` names
 	const auto SetOptions = [&](DecimatorPart& part) {
@@ -379,13 +383,113 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			}
 		}
 	};
+	// A reference given: the whole mesh is one part that is measured against
+	// it. The reference is cut down to what lies around the mesh, and each of
+	// its vertices goes to the vertex of the mesh that sits on it, or to the
+	// nearest face when that is within its tolerance; any other is held by
+	// nothing here, like one beyond the outline of a piece.
+	const bool external = distance && !params.referenceFaces.empty();
+	const auto SetReference = [&](DecimatorPart& part) {
+		const std::span<const Vertex> refVertices = params.referenceVertices;
+		const std::span<const Face> refFaces = params.referenceFaces;
+		const size_t numRef = refVertices.size();
+		std::vector<float> refTolerance(numRef);
+		for (size_t r = 0; r < numRef; ++r)
+			refTolerance[r] = params.referenceMaxError[r] > 0 ? params.referenceMaxError[r] : -1.f;
+		SpreadTolerance(refTolerance, refFaces);
+		std::vector<FIndex> holder(numRef, NO_ID);
+		std::vector<float> gap(numRef, 0.f);
+		{
+			Mesh probe;
+			probe.vertices.assign(vertices.begin(), vertices.end());
+			probe.faces.assign(faces.begin(), faces.end());
+			const TriangleBVH bvh(probe);
+			const Eigen::AlignedBox<Type, 3> box = bvh.GetAABBox();
+			BS::light_thread_pool pool(params.threads);
+			ParallelForPool(pool, numRef, [&](size_t r) {
+				if (!(box.squaredExteriorDistance(refVertices[r]) <= refTolerance[r]))
+					return;
+				const TriangleBVH::NearestNeighbor nearest = bvh.NearestPoint(refVertices[r], std::sqrt(refTolerance[r]) * 1.001f + std::numeric_limits<float>::min());
+				if (!nearest.IsValid() || !(nearest.dist * nearest.dist <= refTolerance[r]))
+					return;
+				holder[r] = nearest.idxFace;
+				gap[r] = nearest.dist;
+			});
+		}
+		// the reference faces at a vertex the mesh holds, and three rings more
+		std::vector<uint8_t> near(numRef), taken(refFaces.size(), 0);
+		for (size_t r = 0; r < numRef; ++r)
+			near[r] = holder[r] != NO_ID;
+		for (int ring = 0; ring < 4; ++ring) {
+			std::vector<uint8_t> next(near);
+			for (size_t f = 0; f < refFaces.size(); ++f) {
+				const Face& face = refFaces[f];
+				if (taken[f] || !(near[face[0]] || near[face[1]] || near[face[2]]))
+					continue;
+				// a face without area, or with a vertex nowhere, is no surface
+				if (face[0] == face[1] || face[1] == face[2] || face[2] == face[0] || !(refVertices[face[0]].allFinite() && refVertices[face[1]].allFinite() && refVertices[face[2]].allFinite()))
+					continue;
+				taken[f] = 1;
+				next[face[0]] = next[face[1]] = next[face[2]] = 1;
+			}
+			near.swap(next);
+		}
+		std::vector<VIndex> local(numRef, NO_ID);
+		for (size_t f = 0; f < refFaces.size(); ++f) {
+			if (!taken[f])
+				continue;
+			Face face = refFaces[f];
+			for (int c = 0; c < 3; ++c) {
+				VIndex& index = local[face[c]];
+				if (index == NO_ID) {
+					index = static_cast<VIndex>(part.refVertices.size());
+					part.refVertices.push_back(refVertices[face[c]]);
+					part.refTolerance.push_back(refTolerance[face[c]]);
+					part.refId.push_back(face[c]);
+				}
+				face[c] = index;
+			}
+			part.refFaces.push_back(face);
+		}
+		part.ownedNext.assign(part.refVertices.size(), NO_ID);
+		part.ownedHead.assign(numFaces, NO_ID);
+		part.faceError.assign(numFaces, 0.f);
+		part.refIndex.assign(numVertices, NO_ID);
+		for (size_t r = 0; r < numRef; ++r) {
+			if (holder[r] == NO_ID || local[r] == NO_ID)
+				continue;
+			const Face& face = faces[holder[r]];
+			int on = -1;
+			for (int c = 0; c < 3 && on < 0; ++c)
+				if (vertices[face[c]] == refVertices[r] && part.refIndex[face[c]] == NO_ID)
+					on = c;
+			if (on >= 0) {
+				part.refIndex[face[on]] = local[r];
+				continue;
+			}
+			part.ownedNext[local[r]] = part.ownedHead[holder[r]];
+			part.ownedHead[holder[r]] = local[r];
+			part.faceError[holder[r]] = std::max(part.faceError[holder[r]], gap[r]);
+		}
+		// A locked vertex on an open edge is the outline of a piece cut from a
+		// larger mesh: the reference goes on beyond it.
+		if (!locked.empty()) {
+			std::vector<VIndex> balance(numVertices, 0);
+			for (const Face& face : faces)
+				for (int c = 0; c < 3; ++c)
+					balance[face[c]] += face[(c + 1) % 3] - face[(c + 2) % 3];
+			part.frozen.resize(numVertices);
+			for (size_t v = 0; v < numVertices; ++v)
+				part.frozen[v] = locked[v] && balance[v] != 0;
+		}
+	};
 	float maxRatio = 0;
 
 	const size_t targetFaces = params.target == 1.f  ? size_t(1)
 	                           : params.target > 1.f ? static_cast<size_t>(std::llround(params.target))
 	                                                 : RoundCast<size_t>(numFaces * params.target);
 	const unsigned partFaces = params.partFaces ? params.partFaces : kDefaultPartFaces;
-	const bool partitioned = params.target == 1.f && numFaces >= size_t(partFaces) * kMinParts;
+	const bool partitioned = !external && params.target == 1.f && numFaces >= size_t(partFaces) * kMinParts;
 	Stage stage;
 	double secondsPartition = 0, secondsRound1 = 0, secondsRound2 = 0;
 	size_t numParts = 1, numRegionFaces = 0;
@@ -418,7 +522,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		std::iota(part.faceId.begin(), part.faceId.end(), 0u);
 		part.targetFaces = targetFaces;
 		SetOptions(part);
-		SetTolerances(part);
+		if (external)
+			SetReference(part);
+		else
+			SetTolerances(part);
 		if (!DecimatePart(part))
 			REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
 		maxRatio = part.maxRatio;

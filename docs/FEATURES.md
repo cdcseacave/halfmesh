@@ -504,6 +504,16 @@ no vertex moved; `repair = false` refuses such input instead).
   returns it and `maxError` the largest ratio of a measured distance to its
   tolerance (distance bound only, never above 1). The distance bound and
   `vertexError` need `vertexMaxError`.
+- `referenceVertices`, `referenceFaces`, `referenceMaxError` (distance bound
+  only, in place of `vertexError`): the surface to measure against instead of
+  the input, with the squared bound of each of its vertices. Given the input of
+  an earlier pass, a later pass has the whole bound wherever the mesh is within
+  it now, where `vertexError` would leave it next to nothing. The reference may
+  be larger than the mesh and need not be manifold; a part of the mesh further
+  from it than the bound stays as it is; a locked vertex on an open edge is
+  taken for the outline of a piece cut from a larger mesh, and no vertex merges
+  onto it. Such a run is single-threaded. `Mesh::Simplify` refuses arrays that
+  do not fit; `SimplifyArrays` reads them as given.
 - `locked`: nonzero locks. The vertex stays at its exact position and an edge
   between two locked vertices is never removed. An unlocked neighbour may
   collapse onto it unless that would join two locked vertices by a new edge.
@@ -558,9 +568,12 @@ not hang on, `simplify.locked` = the ones it does, and `simplify.vertexError` =
 what the pieces' passes spent. The weld, the choice of the strip and the bound
 of each strip vertex are the caller's; the finish never needs more than the
 strip, and its origin maps (`TrackOrigins()`) say which elements survived. Under
-the distance bound the pieces usually leave little of the budget at the cut, so
-the seam pass removes few vertices there unless the pieces were given only part
-of the bound.
+the distance bound the pieces spend the whole bound and `vertexError` leaves the
+seam pass next to nothing: give it the pieces' input around the cut as the
+reference instead (`simplify.referenceVertices`, `referenceFaces`,
+`referenceMaxError`, reaching a few input faces past the strip). The strip is
+then decimated as if the mesh had never been cut. The fill of a hole closed by
+the seam pass is not in the reference and joins it.
 
 Supporting machinery: `TQuadric` ([`Quadric.h`](../include/halfmesh/Quadric.h))
 and the indexed mutable heap `TPriorityQueue`

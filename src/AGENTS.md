@@ -47,7 +47,9 @@ The `Mesh` class is split across several TUs by concern:
 - `MeshSimplifyDriver.cpp` — `SimplifyArrays`: repair, locks and tolerances, one kernel on
   the whole mesh or spatial parts in parallel plus a second round across their borders
   (`DecimateRegion`: chunks of the border strip in parallel, then the rings around the
-  vertices the chunks shared).
+  vertices the chunks shared). With a reference given (`SetReference`): one kernel on
+  the whole mesh against the caller's surface, cut down to what lies around the mesh,
+  each reference vertex held by the nearest face within its tolerance.
 - `MeshPiece.cpp` — `Mesh::DecimatePiece`: repair, hole closing, component removal and
   bounded `Simplify` as one call, carrying the per-vertex arguments through the stages.
 - `MeshRemesh.cpp` — `RemeshIsotropic` (flip/collapse/relocate/refine + fairing); parallel

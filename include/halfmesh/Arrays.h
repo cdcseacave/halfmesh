@@ -118,6 +118,24 @@ struct SimplifyParams
 	// left, so that two passes together stay within the bound of the first
 	// input. A negative or NaN entry counts as the whole bound spent. Empty: none.
 	std::span<const float> vertexError;
+	// Distance bound only: the surface the distances are measured against, in
+	// place of the input, with the bound of each of its vertices (a SQUARED
+	// distance; one that is not positive takes the smallest next to it). For a
+	// later pass over a mesh an earlier pass decimated: given the first input
+	// as the reference, the pass has the whole bound wherever the mesh is
+	// within it now, instead of what vertexError leaves, which is then not
+	// given. vertexMaxError still locks where it is not positive and is
+	// returned; the vertexError returned is measured against the reference.
+	// The reference may be larger than the mesh and need not be manifold. A
+	// part of the mesh further from it than the bound stays as it is. A locked
+	// vertex on an open edge is taken for the outline of a piece cut from a
+	// larger mesh, where the reference goes on: no vertex merges onto it. Such
+	// a run is not cut into parts: it is single-threaded.
+	// All three or none; SimplifyArrays reads them as given, Mesh::Simplify
+	// refuses arrays that do not fit.
+	std::span<const HalfMesh::Vertex> referenceVertices;
+	std::span<const HalfMesh::Face> referenceFaces;
+	std::span<const float> referenceMaxError;
 	// vertices that must stay: a locked vertex that a face uses is in the output
 	// at its exact position (one that no face uses goes with the repair, like any
 	// other), and an edge between two locked vertices is never removed. An
