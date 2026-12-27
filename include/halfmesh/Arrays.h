@@ -228,6 +228,9 @@ struct SimplifyArraysResult
 	// test builds only, distance bound: the collapses passed on the gap between
 	// the faces before and after, without a measurement against the input
 	size_t numShortcuts{0};
+	// test builds only, distance bound: the times an input edge was put on
+	// record at a face it passes over between the faces that hold its ends
+	size_t numThroughEdges{0};
 #endif
 };
 

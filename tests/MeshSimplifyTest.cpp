@@ -1633,6 +1633,32 @@ TEST(SimplifyDistance, AFirstPhaseThatStraysIsRunAgainWithThePlaceHeld)
 	EXPECT_TRUE(mesh.ValidateHalfMesh());
 }
 
+// An input edge may pass over a face that holds neither of its ends: it is on
+// record there, to be tested again when that face changes, and the bound
+// holds along it.
+TEST(SimplifyDistance, AnEdgeIsOnRecordAtTheFacesItPassesOver)
+{
+	const Mesh input = BumpySphere(33);
+	const float boundSq = 4e-6f;
+	const std::vector<float> bound(input.vertices.size(), boundSq);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	params.partFaces = 1u << 30;
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	EXPECT_GT(output.numThroughEdges, 0u);
+	EXPECT_LT(output.faces.size(), input.faces.size() / 2);
+	Mesh mesh;
+	mesh.vertices = output.vertices;
+	mesh.faces = output.faces;
+	const double limit = std::sqrt(boundSq) * 1.001;
+	const Deviation toOutput = DeviationFrom(input, mesh);
+	EXPECT_LE(toOutput.vertices, limit);
+	EXPECT_LE(toOutput.edges, limit);
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+}
+
 // The quadric bound does not hold the distance: the distance bound is what
 // makes the difference, at the price of some faces.
 TEST(SimplifyDistance, HoldsWhereTheQuadricBoundDoesNot)

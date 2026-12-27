@@ -165,6 +165,9 @@ struct DecimatorPart
 	// out, distance bound, test builds only: the collapses passed on the gap
 	// between the faces before and after, without a measurement
 	size_t numShortcuts{0};
+	// out, distance bound, test builds only: the times a reference edge was
+	// put on record at a face it passes over between the faces at its ends
+	size_t numThrough{0};
 #endif
 
 	// stop at this many faces (1: the bound alone stops)

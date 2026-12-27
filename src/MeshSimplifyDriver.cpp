@@ -751,6 +751,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		maxRatio = part.maxRatio;
 #ifdef HALFMESH_TEST_HOOKS
 		result.numShortcuts = part.numShortcuts;
+		result.numThroughEdges = part.numThrough;
 #endif
 		stage.error = std::move(part.error);
 		stage.faceError = std::move(part.faceError);
@@ -932,6 +933,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			maxRatio = std::max(maxRatio, part.maxRatio);
 #ifdef HALFMESH_TEST_HOOKS
 			result.numShortcuts += part.numShortcuts;
+			result.numThroughEdges += part.numThrough;
 #endif
 		}
 		size_t numSeeds = 0;
@@ -1412,6 +1414,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				maxRatio = std::max(maxRatio, part.maxRatio);
 #ifdef HALFMESH_TEST_HOOKS
 				result.numShortcuts += part.numShortcuts;
+				result.numThroughEdges += part.numThrough;
 #endif
 				// the survivors go back into the slots their ids name; an outline
 				// vertex did not change, and may be there twice

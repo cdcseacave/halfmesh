@@ -471,6 +471,7 @@ class DistanceBound
 		slotStamp.assign(numFaces, 0);
 		slotFan.resize(numFaces);
 		witness.assign(numFaces, math::NO_ID);
+		throughHead.assign(numFaces, math::NO_ID);
 		// The smallest tolerance among what each face stands for. A face of the
 		// reference stands for itself; one that comes from an earlier run may
 		// stand for anything in the part.
@@ -511,6 +512,7 @@ class DistanceBound
 		neighbors.clear();
 		crossings.clear();
 		beyond.clear();
+		passes.clear();
 #ifdef HALFMESH_TEST_HOOKS
 		passed = false;
 #endif
@@ -651,6 +653,13 @@ class DistanceBound
 						entry.error = std::max(entry.error, all);
 					ratio = std::max(ratio, all * all / tolerance);
 					sampled = 0;
+					// an edge that passed over a face before passes over one
+					// after, and which is not looked up
+					for (const FanFace& before : fan)
+						for (uint32_t t = throughHead[before.slot]; t != math::NO_ID; t = throughPool[t].next)
+							for (const FanFace& after : fan)
+								if (after.kept)
+									passes.push_back({after.slot, throughPool[t].ra, throughPool[t].rb});
 #ifdef HALFMESH_TEST_HOOKS
 					passed = true;
 #endif
@@ -704,6 +713,15 @@ class DistanceBound
 					if (cut->atSurvivor >= 0 && cut->atSurvivor * cut->atSurvivor <= toleranceSq)
 						seen.push_back({cut->atSurvivor, refAt[at], toleranceSq});
 				}
+			}
+		// The edges that pass over a face that changes, with both ends held
+		// elsewhere: followed again from one end to the other. One with an end
+		// that changed hands was taken above.
+		for (const FanFace& entry : fan)
+			for (uint32_t t = throughHead[entry.slot]; t != math::NO_ID; t = throughPool[t].next) {
+				const uint32_t ra = throughPool[t].ra, rb = throughPool[t].rb;
+				if (stamp[ra] != checkId && stamp[rb] != checkId && !ThroughCovered(ra, rb))
+					return false;
 			}
 		// Output to input. The distance to one triangle is convex along a
 		// segment: between two points of a new edge that are within the
@@ -896,6 +914,11 @@ class DistanceBound
 			faceError[one.slot] = std::max(faceError[one.slot], one.error);
 			least[one.slot] = std::min(least[one.slot], one.toleranceSq);
 		}
+		// the edges that passed over the faces before were followed again
+		for (const FanFace& entry : fan)
+			DropThrough(entry.slot);
+		for (const Passed& one : passes)
+			AddThrough(one.slot, one.ra, one.rb);
 		part.maxRatio = std::max(part.maxRatio, ratio);
 #ifdef HALFMESH_TEST_HOOKS
 		part.numShortcuts += passed;
@@ -917,6 +940,9 @@ class DistanceBound
 		const std::vector<Vertex>& vertices = part.vertices;
 		const VIndex numVertices = static_cast<VIndex>(vertices.size());
 		const FIndex numFaces = static_cast<FIndex>(part.faces.size());
+		throughPool.clear();
+		throughFree = math::NO_ID;
+		std::fill(throughHead.begin(), throughHead.end(), uint32_t(math::NO_ID));
 		// no fan: every face is one a collapse leaves as it is
 		++checkId;
 		fan.clear();
@@ -1086,6 +1112,7 @@ class DistanceBound
 			const float tolerance = std::sqrt(toleranceSq), within = Within(toleranceSq);
 			const float spent = refSpent.empty() ? 0.f : std::max(refSpent[ra], refSpent[rb]);
 			const auto Hold = [&](FIndex iF, float distance) {
+				AddThrough(faceSlot[iF], ra, rb);
 				faceError[faceSlot[iF]] = std::max(faceError[faceSlot[iF]], distance + spent);
 				least[faceSlot[iF]] = std::min(least[faceSlot[iF]], toleranceSq);
 				ratio = std::max(ratio, distance * distance / toleranceSq);
@@ -1168,6 +1195,7 @@ class DistanceBound
 						continue;
 				}
 				steps.clear();
+				between.clear();
 				if (holder[ra] == kOutside || holder[rb] == kOutside)
 					continue;
 				// from a face that holds an end
@@ -1201,6 +1229,9 @@ class DistanceBound
 					for (const Crossed& step : steps)
 						passings.push_back({step.edge >> 1, step.edge & 1 ? Type(1) - step.along : step.along, step.gap, {iR, opposite}});
 				}
+				if (covered)
+					for (const uint32_t slot : between)
+						AddThrough(slot, ra, rb);
 				if (!covered) {
 					covered = EdgeMeasured(ra, rb);
 				}
@@ -1583,8 +1614,66 @@ class DistanceBound
 		cut->count = 0;
 		cut->atSurvivor = -1;
 		leastSeen = std::min({leastSeen, refTolerance[ra], refTolerance[rb]});
-		cut->covered = EdgeWithin(ra, rb, *cut);
+		between.clear();
+		cut->covered = stamp[ra] == checkId || stamp[rb] == checkId ? EdgeWithin(ra, rb, *cut) : ThroughWithin(ra, rb, *cut);
+		if (cut->covered)
+			for (const uint32_t slot : between)
+				passes.push_back({slot, ra, rb});
 		return cut->covered ? cut : nullptr;
+	}
+	// the same for an edge neither end of which changed hands, that passes
+	// over a face that changes
+	bool ThroughCovered(uint32_t ra, uint32_t rb) { return EdgeCovered(ra, rb) != nullptr; }
+	bool ThroughWithin(uint32_t ra, uint32_t rb, Cut& cut)
+	{
+		// from the end the piece holds
+		if (holder[ra] == kOutside)
+			std::swap(ra, rb);
+		if (holder[ra] == kOutside)
+			return false;
+		Cover start;
+		if (!(holder[ra] & kPresent))
+			return CoverOfFace(slotFace[holder[ra]], start) && EdgeWalk(ra, rb, cut, start);
+		// a vertex sits on it: from a face at the vertex, after the collapse
+		const VIndex at = holder[ra] & ~kPresent;
+		for (const FIndex iF : halfMesh.VAdjacentFaces(at))
+			if (CoverOfFace(iF, start) && EdgeWalk(ra, rb, cut, start))
+				return true;
+		if (at == survivorId)
+			for (uint32_t i = 0; i < fan.size(); ++i)
+				if (fan[i].kept && EdgeWalk(ra, rb, cut, CoverOfFan(i)))
+					return true;
+		return false;
+	}
+	void DropThrough(uint32_t slot)
+	{
+		for (uint32_t t = throughHead[slot]; t != math::NO_ID;) {
+			const uint32_t next = throughPool[t].next;
+			throughPool[t].next = throughFree;
+			throughFree = t;
+			t = next;
+		}
+		throughHead[slot] = math::NO_ID;
+	}
+	void AddThrough(uint32_t slot, uint32_t ra, uint32_t rb)
+	{
+		if (ra > rb)
+			std::swap(ra, rb);
+		for (uint32_t t = throughHead[slot]; t != math::NO_ID; t = throughPool[t].next)
+			if (throughPool[t].ra == ra && throughPool[t].rb == rb)
+				return;
+		uint32_t t = throughFree;
+		if (t != math::NO_ID) {
+			throughFree = throughPool[t].next;
+		} else {
+			t = static_cast<uint32_t>(throughPool.size());
+			throughPool.emplace_back();
+		}
+		throughPool[t] = {ra, rb, throughHead[slot]};
+		throughHead[slot] = t;
+#ifdef HALFMESH_TEST_HOOKS
+		++part.numThrough;
+#endif
 	}
 	// The face on the other side of the edge that leaves corner `c` of a face,
 	// after the collapse, and the corner of it at which the same edge leaves;
@@ -1620,11 +1709,12 @@ class DistanceBound
 	// of that edge, and so of the faces on both sides: each face then holds
 	// its part, the distance to it being convex. False when the edge is not
 	// followed to its end this way, which says nothing about it.
-	// What a face in between holds of the edge is not on record: a later
-	// collapse tests the edge again when it changes a face that holds an end
-	// of it, and not when it changes only a face in between.
+	// The faces in between are listed in `between`: each holds a piece of the
+	// edge and no end of it, which goes on record for a later collapse that
+	// changes the face.
 	bool EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& start)
 	{
+		between.clear();
 		uint32_t targetSlot = math::NO_ID;
 		VIndex targetVertex = math::NO_ID;
 		// the far end is held beyond the outline of the piece
@@ -1652,6 +1742,9 @@ class DistanceBound
 				const float distanceSq = DistanceSq(current, xb);
 				if (distanceSq <= refTolerance[rb]) {
 					RecordIn(current, std::sqrt(distanceSq), spent, refTolerance[rb]);
+					// (it holds the end without the end being its own)
+					if (entry >= 0)
+						between.push_back(current.slot);
 					return true;
 				}
 			} else if (targetVertex != math::NO_ID ? HasCorner(current, targetVertex) : current.slot == targetSlot) {
@@ -1678,6 +1771,8 @@ class DistanceBound
 					// they hold.
 					if (leaves && Frozen(current.name[c]) && Frozen(current.name[(c + 1) % 3])) {
 						RecordIn(current, std::sqrt(distanceSq), spent, toleranceSq);
+						if (entry >= 0)
+							between.push_back(current.slot);
 						return true;
 					}
 					continue;
@@ -1698,6 +1793,10 @@ class DistanceBound
 			}
 			if (chosen < 0)
 				return false;
+			// a face entered by one side and left by another holds the piece
+			// between the two
+			if (entry >= 0)
+				between.push_back(current.slot);
 			const float gap = std::sqrt(gapSq);
 			RecordIn(current, gap, spent, toleranceSq);
 			RecordIn(next, gap, spent, toleranceSq);
@@ -2031,6 +2130,27 @@ class DistanceBound
 	float leastSeen{0};
 	// whether `faceError` bounds both directions, and a collapse may be passed on it
 	bool shortcut{false};
+	// A reference edge that a face holds a piece of without holding an end of
+	// it: the edge was followed over the face, between the faces that hold its
+	// ends. By slot, a list; a collapse that changes the face tests the edge
+	// again, as it does the edges at the reference vertices the face holds.
+	struct Through
+	{
+		uint32_t ra, rb;
+		uint32_t next;
+	};
+	std::vector<Through> throughPool;
+	std::vector<uint32_t> throughHead;
+	uint32_t throughFree{math::NO_ID};
+	// the slots of the faces the last EdgeWalk() passed between the two ends
+	std::vector<uint32_t> between;
+	// what the candidate of the last Check() leaves on record, once committed
+	struct Passed
+	{
+		uint32_t slot;
+		uint32_t ra, rb;
+	};
+	std::vector<Passed> passes;
 	// what the last Check() measured against a face that it does not change
 	struct Beyond
 	{

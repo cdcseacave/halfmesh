@@ -48,8 +48,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   it, along its whole length, and reuses the points where input edges cross a
   new edge to certify that edge against the input. It no longer keeps a record
   per edge point, which lowers its memory use. An input edge is tested by each
-  collapse that changes the face that replaced one of its end vertices, and not
-  by one that changes only a face the edge crosses further along. The output of
+  collapse that changes the face that replaced one of its end vertices, and by
+  each that changes a face the edge passes over in between: the edge is on
+  record at such a face while the part or chunk is decimated. The records are
+  not yet carried from one round of a run in parts to the next. The output of
   a distance-bounded run differs from 0.5.3 by a few faces in a hundred; the
   quadric bound is unchanged. **Python:** no change to the interface;
   `simplify(bound="distance")`, `decimate_piece()` and `finish_seam()` return
