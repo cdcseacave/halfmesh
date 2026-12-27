@@ -224,6 +224,10 @@ struct DecimatorPart
 	// out, distance bound, test builds only, with `unrecorded`: the reference
 	// edges that left through the outline before the first collapse
 	size_t numExits{0};
+	// out, distance bound, test builds only: the times a face at an open edge
+	// was found turned against the reference, and how many of those the
+	// reference ended under, which were tested whole
+	size_t numTurned{0}, numWhole{0};
 #endif
 
 	// stop at this many faces (1: the bound alone stops)

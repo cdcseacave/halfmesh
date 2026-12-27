@@ -241,6 +241,10 @@ struct SimplifyArraysResult
 	// edges that left the mesh through its held outline before the first
 	// collapse, each of which leaves by the same edge of the outline after
 	size_t numOutlineExits{0};
+	// test builds only, distance bound: the times a face at an open edge was
+	// found turned against the input, and how many of those the input ended
+	// under, which were tested whole
+	size_t numTurnedFaces{0}, numWholeFaces{0};
 	// test builds only, distance bound, with SimplifyParams::checkEdgeRecordsForTest:
 	// the points sampled on input edges further than the tolerance from every
 	// face that holds an end of the edge or has it on record; with a reference

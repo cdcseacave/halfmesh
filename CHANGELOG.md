@@ -117,6 +117,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   all threads. Both bounds are faster on a mesh of many parts, the quadric
   bound the more; the output is the same. **Python:** no change to the
   interface.
+- **The distance bound tests a face whole only where the input ends under
+  it.** A new face that touches an open edge and is turned more than 15 degrees
+  against the input was tested whole every time. It now is where the input
+  ends under the face: a vertex of an open input edge lies over the face or is
+  held by it, an open input edge passes over it, or nothing of the input lies
+  under its middle. The edges and vertices of the two surfaces speak for the
+  inside of any other face, as they do away from the open edges. A run on a
+  surface with many open edges is faster for it, with about as many faces.
+  **Python:** no change of interface.
 - **A distance-bounded run sets up and refuses faster.** Each kernel builds
   its tree over the reference with `TriangleBVH::Split::Morton`, a chunk of the
   second round whose reference is most of the input gathers it through tables

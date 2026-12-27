@@ -1665,6 +1665,57 @@ TEST(SimplifyDistance, AnEdgeIsOnRecordAtTheFacesItPassesOver)
 	EXPECT_TRUE(mesh.ValidateHalfMesh());
 }
 
+// A face at an open edge that is turned against the input is tested whole only
+// where the input ends under it; the edges and vertices of the two surfaces
+// speak for the inside of any other. A steep sheet with a slot about as wide as
+// the bound cut into its outline: both kinds occur, and every face at an open
+// edge stays within the bound all over.
+TEST(SimplifyDistance, AFaceIsTestedWholeWhereTheInputEndsUnderIt)
+{
+	const unsigned n = 80;
+	Mesh input = WavySheet(n, 13);
+	for (Mesh::Vertex& v : input.vertices)
+		v.z() *= 4;
+	std::vector<Mesh::Face> kept;
+	for (const Mesh::Face& face : input.faces) {
+		const Mesh::Vertex middle = (input.vertices[face[0]] + input.vertices[face[1]] + input.vertices[face[2]]) / 3.f;
+		if (!(std::abs(middle.x() - 0.5f) < 0.5f / n && middle.y() < 0.4f))
+			kept.push_back(face);
+	}
+	input.faces = kept;
+	const float boundSq = 1e-4f;
+	const std::vector<float> bound(input.vertices.size(), boundSq);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	params.partFaces = 1u << 30;
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	ASSERT_LT(output.faces.size(), input.faces.size() / 2);
+	EXPECT_GT(output.numWholeFaces, 0u);
+	EXPECT_LT(output.numWholeFaces, output.numTurnedFaces);
+	Mesh mesh;
+	mesh.vertices = output.vertices;
+	mesh.faces = output.faces;
+	std::vector<bool> open(mesh.vertices.size(), false);
+	for (const auto& [a, b] : OpenEdges(mesh))
+		open[a] = open[b] = true;
+	const TriangleBVH bvh(input);
+	const int steps = 16;
+	double furthest = 0;
+	for (const Mesh::Face& face : mesh.faces) {
+		if (!open[face[0]] && !open[face[1]] && !open[face[2]])
+			continue;
+		for (int i = 0; i <= steps; ++i)
+			for (int j = 0; i + j <= steps; ++j) {
+				const Mesh::Vertex p = (mesh.vertices[face[0]] * static_cast<float>(i) + mesh.vertices[face[1]] * static_cast<float>(j) + mesh.vertices[face[2]] * static_cast<float>(steps - i - j)) / static_cast<float>(steps);
+				furthest = std::max(furthest, static_cast<double>(bvh.NearestPoint(p).dist));
+			}
+	}
+	EXPECT_LE(furthest, std::sqrt(boundSq) * 1.001);
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+}
+
 // The quadric bound does not hold the distance: the distance bound is what
 // makes the difference, at the price of some faces.
 TEST(SimplifyDistance, HoldsWhereTheQuadricBoundDoesNot)

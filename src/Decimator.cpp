@@ -886,6 +886,12 @@ class DistanceBound
 		// the corners' faces give. A piece is within the tolerance once that
 		// says so, or once it is small enough for the distances at its corners
 		// to; any other piece is cut in two.
+		// The reference ends under a face that a vertex of one of its open edges
+		// lies over, or that holds one, or that such an edge passes over. Where
+		// one open edge alone crosses a face from a corner of it, the distance
+		// to that edge is convex over what of the face lies beyond. With no open
+		// edge across it a face lies over the reference all of it or none of
+		// it, which its middle tells.
 		// The outline of a piece cut from a larger mesh is an open edge of the
 		// piece only: the input goes on beyond a frozen vertex.
 		const auto Open = [&](VIndex v) { return halfMesh.VIsBoundary(v) && (part.frozen.empty() || !part.frozen[v]); };
@@ -911,8 +917,23 @@ class DistanceBound
 			}
 			if (!turned)
 				return true;
-			const bool within = PiecesWithin();
-			return within;
+			const uint32_t index = static_cast<uint32_t>(&entry - fan.data());
+			bool ends = false;
+			for (size_t i = 0; i < points.size() && !ends; ++i)
+				ends = (points[i].owner == index || Over(entry.corner, entry.normal, reference.vertices[points[i].ref])) && OnOpenEdge(points[i].ref);
+			for (size_t i = 0; i < passes.size() && !ends; ++i)
+				ends = passes[i].slot == entry.slot && OnOpenEdge(passes[i].ra) && OnOpenEdge(passes[i].rb);
+			if (!ends) {
+				Hit hitCenter;
+				if (!Query(entry.center, pieces[0].hit[0].face, hitCenter))
+					return false;
+				ends = !GoesOnUnder(entry.center, hitCenter.face);
+			}
+#ifdef HALFMESH_TEST_HOOKS
+			++part.numTurned;
+			part.numWhole += ends;
+#endif
+			return !ends || PiecesWithin();
 		};
 		for (const FanFace& entry : fan)
 			if (entry.kept && !FaceWithin(entry))
@@ -1384,7 +1405,8 @@ class DistanceBound
 					least[faceSlot[beside]] = std::min(least[faceSlot[beside]], leastSeen);
 				}
 			}
-		// A turned face at an open edge, whole: as in Check().
+		// A turned face at an open edge that the reference ends under, whole: as
+		// in Check(), with the faces across its edges for those around it.
 		const auto Open = [&](VIndex v) { return halfMesh.VIsBoundary(v) && (part.frozen.empty() || !part.frozen[v]); };
 		for (FIndex iF = 0; iF < numFaces; ++iF) {
 			const Face face = halfMesh.F(iF);
@@ -1412,9 +1434,31 @@ class DistanceBound
 			}
 			if (!turned)
 				continue;
+			bool ends = false;
+			for (uint32_t r = ownedHead[slot]; r != math::NO_ID && !ends; r = ownedNext[r])
+				ends = OnOpenEdge(r);
+			for (uint32_t t = throughHead[slot]; t != math::NO_ID && !ends; t = throughPool[t].next)
+				ends = OnOpenEdge(throughPool[t].ra) && OnOpenEdge(throughPool[t].rb);
+			for (const HIndex side : halfMesh.FAdjacentHalfedges(iF)) {
+				if (ends || halfMesh.HeIsBoundary(halfMesh.HeTwin(side)))
+					continue;
+				for (uint32_t r = ownedHead[faceSlot[halfMesh.HeFace(halfMesh.HeTwin(side))]]; r != math::NO_ID && !ends; r = ownedNext[r])
+					ends = Over(pieces[0].x, unit, reference.vertices[r]) && OnOpenEdge(r);
+			}
 			sampled = 0;
 			leastSeen = std::numeric_limits<float>::max();
-			if (!PiecesWithin()) {
+			bool within = true;
+			if (!ends) {
+				const Vertex center = (pieces[0].x[0] + pieces[0].x[1] + pieces[0].x[2]) / Type(3);
+				Hit hitCenter;
+				within = Query(center, pieces[0].hit[0].face, hitCenter);
+				ends = within && !GoesOnUnder(center, hitCenter.face);
+			}
+#ifdef HALFMESH_TEST_HOOKS
+			++part.numTurned;
+			part.numWhole += ends;
+#endif
+			if (!within || (ends && !PiecesWithin())) {
 				BlameFace(iF);
 				for (int c = 0; c < 3; ++c)
 					BlameAround(face[c]);
@@ -2308,6 +2352,43 @@ class DistanceBound
 		}
 		return true;
 	}
+	// whether a reference vertex is on an open edge of the reference: one of
+	// its neighbours shares a single face with it
+	bool OnOpenEdge(uint32_t r)
+	{
+		around.clear();
+		for (uint32_t at = refStart[r]; at < refStart[r + 1]; ++at)
+			for (int c = 0; c < 3; ++c)
+				if (reference.faces[refAt[at]][c] != r)
+					around.push_back(reference.faces[refAt[at]][c]);
+		std::sort(around.begin(), around.end());
+		for (size_t i = 0; i < around.size(); ++i)
+			if ((i == 0 || around[i - 1] != around[i]) && (i + 1 == around.size() || around[i + 1] != around[i]))
+				return true;
+		return false;
+	}
+	// whether the reference goes on under a point that is nearest to this face
+	// of it: the point lies over the face, or beyond a side of it neither end
+	// of which is on an open edge
+	bool GoesOnUnder(const Vertex& q, uint32_t face)
+	{
+		const Face& corners = reference.faces[face];
+		const Vertex normal = (reference.vertices[corners[1]] - reference.vertices[corners[0]]).cross(reference.vertices[corners[2]] - reference.vertices[corners[0]]);
+		for (int c = 0; c < 3; ++c) {
+			const uint32_t from = corners[c], to = corners[(c + 1) % 3];
+			if (!((reference.vertices[to] - reference.vertices[from]).cross(q - reference.vertices[from]).dot(normal) > 0) && (OnOpenEdge(from) || OnOpenEdge(to)))
+				return false;
+		}
+		return true;
+	}
+	// whether a point lies over a face, along its normal
+	static bool Over(const Vertex corner[3], const Vertex& normal, const Vertex& q)
+	{
+		for (int c = 0; c < 3; ++c)
+			if ((corner[(c + 1) % 3] - corner[c]).cross(q - corner[c]).dot(normal) < 0)
+				return false;
+		return true;
+	}
 	struct Piece
 	{
 		Vertex x[3];
@@ -2452,6 +2533,8 @@ class DistanceBound
 	std::vector<std::pair<uint64_t, uint32_t>> outlineThrough;
 	// the slots of the faces the last EdgeWalk() passed between the two ends
 	std::vector<uint32_t> between;
+	// the neighbours of a reference vertex, OnOpenEdge()
+	std::vector<uint32_t> around;
 	// with DecimatorPart::unrecorded: the edge of the outline each reference
 	// edge left by in RecordEdges(), by the ids of its two vertices; `exited`
 	// is the one the last walk left by while those are being recorded

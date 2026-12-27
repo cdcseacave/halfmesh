@@ -200,8 +200,10 @@ Notes:
   that replaced one of its end vertices; a collapse that changes only a face
   the edge crosses further along does not test it again. A new face that
   touches an open edge and is turned more than 15 degrees against the input
-  under one of its corners is tested whole: there the input may end below the
-  face while other sheets still cover its edges. The inside of any other new
+  under one of its corners is tested whole where the input ends under it (a
+  vertex of an open input edge lies over the face, such an edge passes over
+  it, or nothing of the input lies under its middle): there the face may reach
+  past the end while other sheets still cover its edges. The inside of any other new
   face and the inside of an input face are not measured. Each vertex is held to
   the smallest bound among its own and its neighbors'. A run without
   `vertex_error` or a reference begins each part under the quadric bound, at a
