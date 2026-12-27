@@ -2645,6 +2645,34 @@ class DistanceBound
 		}
 		return highest;
 	}
+	// what of a reference triangle lies over the face: its corners, at most six
+	static unsigned CutToFace(const Frame& frame, const Laid laid[3], Laid piece[6])
+	{
+		Laid to[6];
+		unsigned count = 3;
+		std::copy(laid, laid + 3, piece);
+		for (int side = 0; side < 3 && count > 0; ++side) {
+			unsigned kept = 0;
+			for (unsigned i = 0; i < count; ++i) {
+				const Laid& a = piece[i];
+				const Laid& b = piece[(i + 1) % count];
+				const float da = a.in[side] - frame.margin, db = b.in[side] - frame.margin;
+				if (da >= 0)
+					to[kept++] = a;
+				if ((da >= 0) != (db >= 0)) {
+					const float t = da / (da - db);
+					Laid& cut = to[kept++];
+					for (int c = 0; c < 3; ++c)
+						cut.in[c] = a.in[c] + (b.in[c] - a.in[c]) * t;
+					cut.along = a.along + (b.along - a.along) * t;
+					cut.height = a.height + (b.height - a.height) * t;
+				}
+			}
+			count = kept;
+			std::copy(to, to + count, piece);
+		}
+		return count;
+	}
 	// whether a reference edge passes over the face: then from where to where
 	// along it
 	static bool Crosses(const Frame& frame, const Laid& a, const Laid& b, float& from, float& to)
@@ -2700,14 +2728,15 @@ class DistanceBound
 		return true;
 	}
 	// The reference under the face of `frame`, from triangle to triangle
-	// across every edge that passes over the face. A triangle that leaves the
-	// slab over the face is not taken, and `need` is how far from the sides an
-	// edge comes that the walk did not cross: to such a triangle, or with none
-	// across. Further in than that no border of what was taken lies over the
-	// face, so the number of taken triangles over a point, those turned away
-	// counted as minus one, is the same everywhere: where it is not zero at
-	// the middle, every point has one over it, within the slab. False when
-	// nothing shows that.
+	// across every edge that passes over the face. A triangle is taken when
+	// what of the face lies under it is within the tolerance: of the triangle
+	// straight over it, InSlab(), or of one triangle all of it. `need` is how
+	// far from the sides an edge comes that the walk did not cross: to a
+	// triangle not taken, or with none across. Further in than that no border
+	// of what was taken lies over the face, so the number of taken triangles
+	// over a point, those turned away counted as minus one, is the same
+	// everywhere: where it is not zero at the middle, every point has one
+	// over it. False when nothing shows that.
 	bool FollowUnder(const Frame& frame, const Vertex& middle, float floor, float& need, float& highest)
 	{
 		walkId += 2;
@@ -2716,6 +2745,7 @@ class DistanceBound
 			walkId = 2;
 		}
 		walkStack.clear();
+		walkAnchor.clear();
 		walkLaid.clear();
 		need = 0;
 		Laid laid[3];
@@ -2723,14 +2753,49 @@ class DistanceBound
 			for (int c = 0; c < 3; ++c)
 				laid[c] = frame.Lay(reference.vertices[reference.faces[f][c]]);
 		};
-		// (the id: taken; the id plus one: found out of the slab)
-		const auto TakeLaid = [&](uint32_t f) {
+		// (the id: taken; the id plus one: not within the tolerance over the face)
+		// A triangle that leaves the slab: the piece of the face under it may
+		// still be within the tolerance of one triangle, this one, the one
+		// the walk came by, or the one that one was taken for: a wall under
+		// the face, or the bottom of a narrow pit. The distance to one
+		// triangle is convex over the piece: its corners tell.
+		const auto TakeLaid = [&](uint32_t f, uint32_t by, uint32_t byAnchor) {
+			uint32_t anchor = math::NO_ID;
 			if (!InSlab(frame, laid, reference.faces[f], floor, highest)) {
-				walkStamp[f] = walkId + 1;
-				return false;
+				Laid piece[6];
+				const unsigned count = CutToFace(frame, laid, piece);
+				Vertex at[6];
+				for (unsigned i = 0; i < count; ++i)
+					at[i] = frame.corner[0] + frame.along * piece[i].along + frame.inward[0] * piece[i].in[0];
+				for (const uint32_t candidate : {f, by, byAnchor}) {
+					if (candidate == math::NO_ID || (candidate == by && by == f) || (candidate == byAnchor && (byAnchor == f || byAnchor == by)))
+						continue;
+					const Face& corners = reference.faces[candidate];
+					const float toleranceSq = std::min({refTolerance[corners[0]], refTolerance[corners[1]], refTolerance[corners[2]]});
+					float most = 0;
+					bool within = toleranceSq > 0;
+					for (unsigned i = 0; i < count && within; ++i) {
+						const float distanceSq = ToFaceSq(candidate, at[i]);
+						within = distanceSq <= toleranceSq;
+						most = std::max(most, distanceSq);
+					}
+					if (!within)
+						continue;
+					const float spent = refSpent.empty() ? 0.f : std::max({refSpent[corners[0]], refSpent[corners[1]], refSpent[corners[2]]});
+					highest = std::max(highest, std::sqrt(most) + spent);
+					leastSeen = std::min(leastSeen, toleranceSq);
+					ratio = std::max(ratio, most / toleranceSq);
+					anchor = candidate;
+					break;
+				}
+				if (anchor == math::NO_ID) {
+					walkStamp[f] = walkId + 1;
+					return false;
+				}
 			}
 			walkStamp[f] = walkId;
 			walkStack.push_back(f);
+			walkAnchor.push_back(anchor);
 			walkLaid.insert(walkLaid.end(), laid, laid + 3);
 			return true;
 		};
@@ -2738,7 +2803,7 @@ class DistanceBound
 			if (walkStamp[f] == walkId || walkStamp[f] == walkId + 1)
 				return walkStamp[f] == walkId;
 			LayFace(f);
-			return TakeLaid(f);
+			return TakeLaid(f, math::NO_ID, math::NO_ID);
 		};
 		// The start: a triangle at a reference vertex the face holds, else one
 		// next to a corner, else the one nearest the middle, that lies over
@@ -2801,7 +2866,7 @@ class DistanceBound
 					laid[k] = own[d];
 					laid[(k + 1) % 3] = own[c];
 					laid[(k + 2) % 3] = frame.Lay(reference.vertices[opposite[(k + 2) % 3]]);
-					taken = TakeLaid(other);
+					taken = TakeLaid(other, f, walkAnchor[next]);
 				}
 				if (!taken)
 					need = std::max(need, Deepest(own[c], own[d], from, to));
@@ -2913,7 +2978,7 @@ class DistanceBound
 	std::vector<uint32_t> ownAcross;
 	const std::vector<uint32_t>& refAcross;
 	uint32_t walkId{0};
-	std::vector<uint32_t> walkStamp, walkStack, seeds;
+	std::vector<uint32_t> walkStamp, walkStack, walkAnchor, seeds;
 	std::vector<Laid> walkLaid;
 	std::optional<TriangleBVH> ownTree;
 	const TriangleBVH* bvh{nullptr};

@@ -544,8 +544,9 @@ no vertex moved; `repair = false` refuses such input instead).
   its inside: the edges of the face and the input around it are within the
   bound, the middle of the face is not. With it the input is followed under
   each new face from triangle to triangle. Where every point of the face has
-  an input triangle straight over or under it, within the bound of the plane
-  of the face, the face is within the bound; a band along its edges goes with
+  an input triangle straight over or under it, and that triangle is within
+  the bound of the plane of the face there or has that piece of the face
+  within the bound of one input triangle, the face is within the bound; a band along its edges goes with
   the edges, as wide as they leave of the bound. A face this does not show
   (the input ends or folds under it, or leaves the bound there while another
   part of it is near) is cut in pieces that are measured, and the collapse is

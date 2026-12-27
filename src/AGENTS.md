@@ -73,8 +73,9 @@ The `Mesh` class is split across several TUs by concern:
   With `wholeFaces` a face a collapse changes is shown within the tolerance all
   over (`WholeWithin`): the reference is followed under it from triangle to
   triangle across every edge that passes over it (`FollowUnder`), each triangle
-  within its tolerance of the plane of the face where it lies over it, and
-  counted around the middle of the face; a band along the sides, as deep as a
+  within its tolerance of the plane of the face where it lies over it, or with
+  that piece of the face within the tolerance of one triangle, and counted
+  around the middle of the face; a band along the sides, as deep as a
   border of what was followed comes, goes with the sides. A face that does not
   show is cut in pieces (`PiecesWithin`). `faceError` then bounds the whole face,
   which is what the `HeightGap` pass takes it for.
