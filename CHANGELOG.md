@@ -56,7 +56,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the pass began: each piece holds its side up to there, whichever of the two
   changes. A run against a given reference follows the reference edges once
   before its first collapse, so the mesh it starts from has them on record
-  too. The output of
+  too; one that runs out through the held outline of the mesh leaves by the
+  same edge of the outline after every collapse, so what lies beyond is
+  asked for no more of it than at the start. The output of
   a distance-bounded run differs from 0.5.3 by a few faces in a hundred; the
   quadric bound is unchanged. **Python:** no change to the interface;
   `simplify(bound="distance")`, `decimate_piece()` and `finish_seam()` return

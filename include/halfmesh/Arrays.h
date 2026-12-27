@@ -237,6 +237,10 @@ struct SimplifyArraysResult
 	// test builds only, distance bound: how many such records the chunks of
 	// the second round were handed with their faces
 	size_t numThroughCarried{0};
+	// test builds only, distance bound, with a reference given: the reference
+	// edges that left the mesh through its held outline before the first
+	// collapse, each of which leaves by the same edge of the outline after
+	size_t numOutlineExits{0};
 	// test builds only, distance bound, with SimplifyParams::checkEdgeRecordsForTest:
 	// the points sampled on input edges further than the tolerance from every
 	// face that holds an end of the edge or has it on record; with a reference

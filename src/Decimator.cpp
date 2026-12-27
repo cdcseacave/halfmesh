@@ -1444,6 +1444,7 @@ class DistanceBound
 		++checkId;
 		fan.clear();
 		beyond.clear();
+		recording = true;
 		Cut none;
 		for (uint32_t iR = 0; iR < reference.faces.size(); ++iR)
 			for (int c = 0; c < 3; ++c) {
@@ -1467,6 +1468,7 @@ class DistanceBound
 				if (holder[ra] == kOutside || ((holder[ra] & kPresent) && !(holder[rb] & kPresent)))
 					std::swap(ra, rb);
 				between.clear();
+				exited = kNoExit;
 				bool covered = false;
 				Cover start;
 				if (holder[ra] & kPresent) {
@@ -1485,6 +1487,7 @@ class DistanceBound
 						continue;
 					for (const FIndex iF : halfMesh.VAdjacentFaces(va)) {
 						between.clear();
+						exited = kNoExit;
 						if (CoverOfFace(iF, start) && EdgeWalk(ra, rb, none, start)) {
 							covered = true;
 							break;
@@ -1505,10 +1508,17 @@ class DistanceBound
 					least[one.slot] = std::min(least[one.slot], one.toleranceSq);
 				}
 				beyond.clear();
-				if (covered)
-					for (const uint32_t slot : between)
-						AddThrough(slot, ra, rb);
+				if (!covered)
+					continue;
+				for (const uint32_t slot : between)
+					AddThrough(slot, ra, rb);
+				if (exited != kNoExit)
+					exits.emplace(PairKey(ra, rb), exited);
 			}
+		recording = false;
+#ifdef HALFMESH_TEST_HOOKS
+		part.numExits = exits.size();
+#endif
 	}
 
 	// The rows follow the structure: `removed` left and the last vertex took its
@@ -1859,7 +1869,8 @@ class DistanceBound
 		if (!leaves && targetVertex == math::NO_ID && !CoverOfFace(slotFace[targetSlot], target))
 			return false;
 		const auto Frozen = [this](VIndex name) { return name < part.frozen.size() && part.frozen[name]; };
-		const Handover handover = leaves && part.handsOver ? HandoverOf(ra, rb) : Handover{};
+		const Handover handover = !leaves ? Handover{} : part.handsOver ? HandoverOf(ra, rb)
+		                                                                : ExitOf(ra, rb);
 		int entry = -1;
 		for (unsigned step = 0; step < kMostSteps; ++step) {
 			if (leaves) {
@@ -1982,17 +1993,40 @@ class DistanceBound
 	// beyond it, is handed over: at an edge of the outline, no further from it
 	// than the face beyond stood for already, at a point of the reference edge
 	// itself, or nowhere. See DecimatorPart::outlineEdges.
+	// A part with nothing known beyond its outline (DecimatorPart::unrecorded)
+	// has the edge of the outline each reference edge left by before the first
+	// collapse, `exit`: the outline stays, so the point of the reference edge
+	// nearest to it does, and what lies beyond is asked for no more of the
+	// edge than at the start.
 	struct Handover
 	{
 		uint32_t edge{math::NO_ID}; // into the outline edges
 		float most{0};
 		bool pointed{false};
 		Vertex point;
+		uint64_t exit{kNoExit};
 	};
-	bool HandsOverAt(const Handover& handover, VIndex va, VIndex vb, float gap) const
+	static constexpr uint64_t kNoExit = ~uint64_t(0);
+	Handover ExitOf(uint32_t ra, uint32_t rb) const
 	{
-		if (!part.handsOver)
-			return true;
+		Handover at;
+		if (part.unrecorded && !recording) {
+			const auto found = exits.find(PairKey(ra, rb));
+			if (found != exits.end())
+				at.exit = found->second;
+		}
+		return at;
+	}
+	bool HandsOverAt(const Handover& handover, VIndex va, VIndex vb, float gap)
+	{
+		if (!part.handsOver) {
+			if (!part.unrecorded)
+				return true;
+			const uint64_t side = PairKey(part.vertexId[va], part.vertexId[vb]);
+			if (recording)
+				exited = side;
+			return recording || handover.exit == side;
+		}
 		if (handover.edge == math::NO_ID)
 			return false;
 		const DecimatorPart::OutlineEdge& edge = part.outlineEdges[handover.edge];
@@ -2418,6 +2452,12 @@ class DistanceBound
 	std::vector<std::pair<uint64_t, uint32_t>> outlineThrough;
 	// the slots of the faces the last EdgeWalk() passed between the two ends
 	std::vector<uint32_t> between;
+	// with DecimatorPart::unrecorded: the edge of the outline each reference
+	// edge left by in RecordEdges(), by the ids of its two vertices; `exited`
+	// is the one the last walk left by while those are being recorded
+	std::unordered_map<uint64_t, uint64_t> exits;
+	uint64_t exited{kNoExit};
+	bool recording{false};
 	// what the candidate of the last Check() leaves on record, once committed
 	struct Passed
 	{

@@ -856,6 +856,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 #ifdef HALFMESH_TEST_HOOKS
 		result.numShortcuts = part.numShortcuts;
 		result.numThroughEdges = part.numThrough;
+		result.numOutlineExits = part.numExits;
 #endif
 		stage.error = std::move(part.error);
 		stage.faceError = std::move(part.faceError);

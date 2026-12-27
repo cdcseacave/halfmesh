@@ -53,7 +53,8 @@ The `Mesh` class is split across several TUs by concern:
   (`throughHead`): a collapse that changes the face follows the edge again from an
   end, or is refused. The driver carries the lists with the faces between rounds.
   A part given its lists without those records (`unrecorded`, the run against a given
-  reference) follows each edge once before its first collapse (`RecordEdges`).
+  reference) follows each edge once before its first collapse (`RecordEdges`); an edge
+  that leaves through the frozen outline does so by the same outline edge from then on.
   A piece that runs beside others (`handsOver`) follows an edge whose far end another
   piece holds up to the place where it is handed over (`HandoverOf`): the one outline
   edge with the edge on record on both sides, or a point both holders of its ends

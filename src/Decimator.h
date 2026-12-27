@@ -221,6 +221,9 @@ struct DecimatorPart
 	// out, distance bound, test builds only: the times a reference edge was
 	// put on record at a face it passes over between the faces at its ends
 	size_t numThrough{0};
+	// out, distance bound, test builds only, with `unrecorded`: the reference
+	// edges that left through the outline before the first collapse
+	size_t numExits{0};
 #endif
 
 	// stop at this many faces (1: the bound alone stops)

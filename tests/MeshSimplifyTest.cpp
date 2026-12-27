@@ -2568,6 +2568,13 @@ TEST(DecimatePiece, AReferenceGivesTheSeamTheWholeBound)
 		EXPECT_LE(value, boundSq * 1.001f);
 	EXPECT_TRUE(measured.BuildHalfEdges());
 	EXPECT_TRUE(measured.ValidateHalfMesh());
+	// the edges of the reference that run out of the strip are followed to
+	// its held outline before the first collapse, and leave there after
+	params.simplify.checkEdgeRecordsForTest = true;
+	const SimplifyArraysResult counted = SimplifyArrays(strip.vertices, strip.faces, params.simplify);
+	EXPECT_EQ(counted.faces.size(), measured.faces.size());
+	EXPECT_GT(counted.numOutlineExits, 0u);
+	EXPECT_EQ(counted.numEdgePointsAdrift, 0u);
 }
 
 // A hole across the cut is closed by the seam pass, and the reference has the
