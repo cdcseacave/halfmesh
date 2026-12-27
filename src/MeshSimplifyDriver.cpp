@@ -1336,6 +1336,12 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			std::vector<Side> sides;
 			std::vector<uint32_t> faceChunk;
 			if (distance) {
+				// (a chunk looks across the sides of its own faces only)
+				std::vector<uint8_t> ofPass(numStageVertices, 0);
+				for (const std::vector<FIndex>& chunk : chunks)
+					for (const FIndex f : chunk)
+						for (int c = 0; c < 3; ++c)
+							ofPass[stage.faces[f][c]] = outline[stage.faces[f][c]];
 				holderOf.assign(numVertices, NO_ID);
 				for (size_t f = 0; f < numStageFaces; ++f) {
 					const Face& face = stage.faces[f];
@@ -1343,12 +1349,16 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						if (stage.origin[face[c]] != NO_ID)
 							holderOf[stage.origin[face[c]]] = DecimatorPart::kOnVertex | face[c];
 						const VIndex a = face[c], b = face[(c + 1) % 3];
-						if (outline[a] && outline[b])
+						if (ofPass[a] && ofPass[b])
 							sides.push_back({(uint64_t(std::min(a, b)) << 32) | std::max(a, b), static_cast<FIndex>(f)});
 					}
+				}
+				// (a vertex of the working input is in the list of one face, and
+				// in none when a vertex sits on it)
+				ParallelForPool(pool, numStageFaces, [&](size_t f) {
 					for (VIndex r = stage.ownedHead[f]; r != NO_ID; r = ownedNext[r])
 						holderOf[r] = static_cast<uint32_t>(f);
-				}
+				});
 				std::sort(sides.begin(), sides.end(), [](const Side& x, const Side& y) { return x.key != y.key ? x.key < y.key : x.face < y.face; });
 				faceChunk.assign(numStageFaces, NO_ID);
 				for (size_t k = 0; k < numChunks; ++k)
