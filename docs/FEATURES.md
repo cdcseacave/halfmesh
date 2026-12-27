@@ -546,11 +546,12 @@ no vertex moved; `repair = false` refuses such input instead).
   each new face from triangle to triangle. Where every point of the face has
   an input triangle straight over or under it, and that triangle is within
   the bound of the plane of the face there or has that piece of the face
-  within the bound of one input triangle, the face is within the bound; a band along its edges goes with
-  the edges, as wide as they leave of the bound. A face this does not show
-  (the input ends or folds under it, or leaves the bound there while another
-  part of it is near) is cut in pieces that are measured, and the collapse is
-  refused when that fails too. The inside of an input face is still not
+  within the bound of one input triangle, the face is within the bound; a
+  band along its edges goes with the edges, as wide as they leave of the
+  bound, and a wider one is cut in pieces that are measured. A face this
+  does not show (the input ends or folds under it, or leaves the bound there
+  while another part of it is near) is cut in pieces whole, and the collapse
+  is refused when that fails too. The inside of an input face is still not
   measured against the output. It takes longer and keeps a few more faces.
 - `maxStep` (0 = no limit), `ErrorBound::Quadric` only: the furthest one
   collapse may move the surface, in tolerances (the square root of the smaller

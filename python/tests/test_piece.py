@@ -301,11 +301,16 @@ def test_piece_calls_pass_max_step_on_to_the_decimation():
 def test_piece_calls_pass_whole_faces_on_to_the_decimation():
     v, f = _wavy_grid(48)
     bound = np.full(len(v), 1e-5, np.float32)
-    sv, sf = hm.simplify(v, f, vertex_max_error=bound, bound="distance", whole_faces=True)[:2]
-    pv, pf = hm.decimate_piece(v, f, bound, bound="distance", whole_faces=True, close_holes=False)[:2]
-    assert np.array_equal(pv, sv) and np.array_equal(pf, sf)
-    assert len(pf) > len(hm.decimate_piece(v, f, bound, bound="distance", close_holes=False)[1])
-    assert np.array_equal(hm.finish_seam(v, f, bound, bound="distance", whole_faces=True, max_hole_edges=0)[1], pf)
+    sv, sf, simplified = hm.simplify(v, f, vertex_max_error=bound, bound="distance", whole_faces=True, return_info=True)
+    plain = hm.simplify(v, f, vertex_max_error=bound, bound="distance", return_info=True)[2]
+    # (the option shows in the faces kept or in the error the vertices carry)
+    spent, without = simplified["vertex_error"], plain["vertex_error"]
+    assert len(spent) != len(without) or not np.array_equal(spent, without)
+    for call in (lambda **more: hm.decimate_piece(v, f, bound, bound="distance", close_holes=False, return_info=True, **more),
+                 lambda **more: hm.finish_seam(v, f, bound, bound="distance", max_hole_edges=0, return_info=True, **more)):
+        pv, pf, info = call(whole_faces=True)
+        assert np.array_equal(pv, sv) and np.array_equal(pf, sf)
+        assert np.array_equal(info["vertex_error"], spent)
     with pytest.raises(ValueError, match="whole_faces holds the inside of each new face"):
         hm.finish_seam(v, f, bound, whole_faces=True)
 

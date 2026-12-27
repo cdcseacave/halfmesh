@@ -193,10 +193,14 @@ def test_simplify_max_step_shortens_the_tail_of_the_quadric_bound():
 def test_simplify_whole_faces_holds_the_inside_of_each_face():
     v, f = _wavy_grid(48)
     bound = np.full(len(v), 1e-5, np.float32)
-    plain = hm.simplify(v, f, vertex_max_error=bound, bound="distance")[:2]
+    pv, pf, plain = hm.simplify(v, f, vertex_max_error=bound, bound="distance", return_info=True)
     ov, of, info = hm.simplify(v, f, vertex_max_error=bound, bound="distance", whole_faces=True, return_info=True)
-    # each face is measured all over: that refuses a few collapses the edges alone let through
-    assert len(plain[1]) < len(of) < len(f) // 2
+    assert len(pf) <= len(of) < len(f) // 2
+    # each face is measured all over: a collapse the edges alone let through is refused, or the
+    # same mesh carries the error of the inside of its faces too
+    if np.array_equal(of, pf):
+        assert (info["vertex_error"] >= plain["vertex_error"]).all()
+        assert (info["vertex_error"] > plain["vertex_error"]).any()
     steps = 8
     weights = np.array([(i, j, steps - i - j) for i in range(steps + 1) for j in range(steps + 1 - i)], np.float64) / steps
     points = np.einsum("sk,fkc->fsc", weights, ov[of].astype(np.float64)).reshape(-1, 3)
@@ -205,7 +209,7 @@ def test_simplify_whole_faces_holds_the_inside_of_each_face():
     assert _distance_to_surface(v, ov, of).max() <= limit
     assert 0 < info["max_error"] <= 1
     assert (info["vertex_error"] <= 1e-5 * 1.001).all()
-    assert np.array_equal(hm.simplify(v, f, vertex_max_error=bound, bound="distance", whole_faces=False)[1], plain[1])
+    assert np.array_equal(hm.simplify(v, f, vertex_max_error=bound, bound="distance", whole_faces=False)[1], pf)
 
 
 def test_simplify_regularizer_decides_where_flat_ground_has_no_optimum():

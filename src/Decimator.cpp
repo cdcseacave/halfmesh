@@ -180,6 +180,10 @@ constexpr float kNearSides = 0.25f;
 // a border of the reference under a face may come this share of the way from
 // the sides to the middle
 constexpr float kMostBand = 0.99f;
+// A band wider than its sides leave of the tolerance is cut in pieces by
+// itself while it is no deeper than this share of the way to the middle of
+// the face; a deeper one costs more than the face cut whole.
+constexpr float kNarrowBand = 0.25f;
 // faces around one collapse that are compared as two height fields
 constexpr unsigned kMostFan = 24;
 // what a bound from such a comparison is held to be larger by, for its floats
@@ -2690,21 +2694,28 @@ class DistanceBound
 		}
 		return from <= to;
 	}
-	// How far from the sides such an edge comes. The distance to the nearest
-	// side is the lowest of three lines along it: it peaks at an end or where
-	// two of them meet.
-	static float Deepest(const Laid& a, const Laid& b, float from, float to)
+	// How far from each side such an edge comes where that side is the nearest
+	// one, or as near as another to within `tie`. The three distances are
+	// lines along the edge: each is the lowest over one stretch of it.
+	static void Deepest(const Laid& a, const Laid& b, float from, float to, float tie, float need[3])
 	{
-		const auto At = [&](float t) { return std::min({a.in[0] + (b.in[0] - a.in[0]) * t, a.in[1] + (b.in[1] - a.in[1]) * t, a.in[2] + (b.in[2] - a.in[2]) * t}); };
-		float deepest = std::max(At(from), At(to));
-		for (int i = 0; i < 3; ++i) {
-			const int j = (i + 1) % 3;
-			const float closing = (b.in[i] - a.in[i]) - (b.in[j] - a.in[j]);
-			const float t = closing != 0 ? (a.in[j] - a.in[i]) / closing : -1.f;
-			if (t > from && t < to)
-				deepest = std::max(deepest, At(t));
+		for (int side = 0; side < 3; ++side) {
+			const float rise = b.in[side] - a.in[side];
+			float lo = from, hi = to;
+			for (int other = 0; other < 3; ++other) {
+				if (other == side)
+					continue;
+				const float gap = a.in[other] - a.in[side] + tie, closing = (b.in[other] - a.in[other]) - rise;
+				if (closing > 0)
+					lo = std::max(lo, -gap / closing);
+				else if (closing < 0)
+					hi = std::min(hi, -gap / closing);
+				else if (gap < 0)
+					hi = -1;
+			}
+			if (lo <= hi)
+				need[side] = std::max({need[side], a.in[side] + rise * lo, a.in[side] + rise * hi});
 		}
-		return deepest;
 	}
 	// Whether a reference triangle is within its tolerance of the plane of the
 	// face wherever it lies over the face. `highest` is raised by what does
@@ -2731,13 +2742,14 @@ class DistanceBound
 	// across every edge that passes over the face. A triangle is taken when
 	// what of the face lies under it is within the tolerance: of the triangle
 	// straight over it, InSlab(), or of one triangle all of it. `need` is how
-	// far from the sides an edge comes that the walk did not cross: to a
-	// triangle not taken, or with none across. Further in than that no border
-	// of what was taken lies over the face, so the number of taken triangles
-	// over a point, those turned away counted as minus one, is the same
-	// everywhere: where it is not zero at the middle, every point has one
-	// over it. False when nothing shows that.
-	bool FollowUnder(const Frame& frame, const Vertex& middle, float floor, float& need, float& highest)
+	// far from each side an edge comes that the walk did not cross, to a
+	// triangle not taken or with none across, where that side is the nearest.
+	// Further in than that no border of what was taken lies over the face,
+	// and what is left of the face is seen whole from its middle, so the
+	// number of taken triangles over a point, those turned away counted as
+	// minus one, is the same all over it: where it is not zero at the
+	// middle, every point has one over it. False when nothing shows that.
+	bool FollowUnder(const Frame& frame, const Vertex& middle, float floor, float need[3], float& highest)
 	{
 		walkId += 2;
 		if (walkId < 2) {
@@ -2747,7 +2759,7 @@ class DistanceBound
 		walkStack.clear();
 		walkAnchor.clear();
 		walkLaid.clear();
-		need = 0;
+		need[0] = need[1] = need[2] = 0;
 		Laid laid[3];
 		const auto LayFace = [&](uint32_t f) {
 			for (int c = 0; c < 3; ++c)
@@ -2869,10 +2881,11 @@ class DistanceBound
 					taken = TakeLaid(other, f, walkAnchor[next]);
 				}
 				if (!taken)
-					need = std::max(need, Deepest(own[c], own[d], from, to));
+					Deepest(own[c], own[d], from, to, frame.margin, need);
 			}
 		}
-		need *= kGapMargin;
+		for (int side = 0; side < 3; ++side)
+			need[side] *= kGapMargin;
 		return turns != 0;
 	}
 	// Whether the face in `pieces[0]`, with the reference known at its corners
@@ -2883,7 +2896,8 @@ class DistanceBound
 	// A point of the face is no further from the reference than the nearest
 	// side is, and it from that side: a band along the sides goes with them,
 	// as wide as they leave of the tolerance. What lies further in has the
-	// reference straight under it, FollowUnder(), or is cut in pieces.
+	// reference straight under it, FollowUnder(); a wider band is cut in
+	// pieces, and so is a face that does not show.
 	bool WholeWithin(float known, float smallest, float floor, float& whole)
 	{
 		const Vertex* corner = pieces[0].x;
@@ -2919,28 +2933,62 @@ class DistanceBound
 			return true;
 		}
 		const float leastBefore = leastSeen, ratioBefore = ratio;
-		float need, highest = 0;
-		if (FollowUnder(frame, middle, floor, need, highest) && need <= std::min(slack, kMostBand * inner)) {
+		const float most = std::min(slack, kMostBand * inner);
+		float need[3], highest = 0;
+		const bool followed = FollowUnder(frame, middle, floor, need, highest);
+		if (followed && std::max({need[0], need[1], need[2]}) <= most) {
 #ifdef HALFMESH_TEST_HOOKS
 			++part.numFacesFollowed;
 #endif
-			whole = need > 0 ? std::max(known + need, highest) : highest;
+			const float deepest = std::max({need[0], need[1], need[2]});
+			whole = deepest > 0 ? std::max(known + deepest, highest) : highest;
 			return true;
 		}
-		leastSeen = leastBefore;
-		ratio = ratioBefore;
 		if (inner <= slack) {
+			leastSeen = leastBefore;
+			ratio = ratioBefore;
 			whole = known + inner;
 			return true;
 		}
 #ifdef HALFMESH_TEST_HOOKS
 		++part.numFacesCut;
 #endif
+		bool narrow = followed;
+		for (int side = 0; side < 3; ++side)
+			narrow = narrow && (need[side] <= most || need[side] <= kNarrowBand * inner);
 		// (what the pieces measure is the face's, not its sides')
 		const float before = sampled;
 		sampled = 0;
-		const bool within = PiecesWithin();
-		whole = sampled;
+		const Piece face = pieces[0];
+		bool within = true;
+		if (narrow) {
+			// the band of each side that needs more than the sides leave:
+			// between the side and where the lines from its ends to the
+			// middle are that deep
+			pieces.clear();
+			whole = highest;
+			for (int side = 0; side < 3 && within; ++side) {
+				if (need[side] <= most) {
+					if (need[side] > 0)
+						whole = std::max(whole, known + need[side]);
+					continue;
+				}
+				const int end = (side + 1) % 3;
+				const float share = need[side] / inner;
+				const Vertex in0 = face.x[side] + (middle - face.x[side]) * share, in1 = face.x[end] + (middle - face.x[end]) * share;
+				Hit hit0, hit1;
+				within = Query(in0, face.hit[side].face, hit0) && Query(in1, face.hit[end].face, hit1);
+				if (within) {
+					pieces.push_back({{face.x[side], face.x[end], in1}, {face.hit[side], face.hit[end], hit1}});
+					pieces.push_back({{face.x[side], in1, in0}, {face.hit[side], hit1, hit0}});
+				}
+			}
+		} else {
+			leastSeen = leastBefore;
+			ratio = ratioBefore;
+		}
+		within = within && PiecesWithin();
+		whole = std::max(whole, sampled);
 		sampled = before;
 		return within;
 	}

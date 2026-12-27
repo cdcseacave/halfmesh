@@ -75,9 +75,11 @@ The `Mesh` class is split across several TUs by concern:
   triangle across every edge that passes over it (`FollowUnder`), each triangle
   within its tolerance of the plane of the face where it lies over it, or with
   that piece of the face within the tolerance of one triangle, and counted
-  around the middle of the face; a band along the sides, as deep as a
-  border of what was followed comes, goes with the sides. A face that does not
-  show is cut in pieces (`PiecesWithin`). `faceError` then bounds the whole face,
+  around the middle of the face; a band along each side, as deep as a border
+  of what was followed comes where that side is the nearest, goes with the
+  sides, or is cut in pieces (`PiecesWithin`) where it is wider than the sides
+  leave of the tolerance and still narrow against the face. A face that does
+  not show is cut in pieces whole. `faceError` then bounds the whole face,
   which is what the `HeightGap` pass takes it for.
   A part given a reference and no record of how it lies against it (`unmeasured`)
   is measured whole before any collapse (`DistanceBound::Adopt`): each reference
