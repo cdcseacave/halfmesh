@@ -2893,12 +2893,15 @@ bool Decimate(DecimatorPart& part)
 		// held to this many tolerances of the faces before. Faces that fold
 		// over each other cannot be compared.
 		if (stepLimited) {
-			const float gap = HeightGap(halfMesh, vertices, iV0, iV1, candidate.keep, candidate.removed, candidate.keep != math::NO_ID ? candidate.keep : kNewVertex, p);
 			const float tolerance = !(bounds[iV0] > 0) ? tolerances[iV1] : !(bounds[iV1] > 0) ? tolerances[iV0]
 			                                                                                  : std::min(tolerances[iV0], tolerances[iV1]);
-			if (gap >= 0 ? gap * gap > part.maxStep * part.maxStep * tolerance : gap != kGapOpen) {
-				queue.pop();
-				continue;
+			// (the far steps are those of the collapses near the bound)
+			if (!(part.stepAbove > 0) || !WithinBound(quadric, static_cast<EdgeCost>(quadric * candidate.point), part.stepAbove * tolerance)) {
+				const float gap = HeightGap(halfMesh, vertices, iV0, iV1, candidate.keep, candidate.removed, candidate.keep != math::NO_ID ? candidate.keep : kNewVertex, p);
+				if (gap >= 0 ? gap * gap > part.maxStep * part.maxStep * tolerance : gap != kGapOpen) {
+					queue.pop();
+					continue;
+				}
 			}
 		}
 		if (leaveLimited) {

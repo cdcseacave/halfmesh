@@ -66,6 +66,8 @@ The `Mesh` class is split across several TUs by concern:
   on one collapse that keeps no record.
   `leaveWithin` is a cheaper limit for the first phase of a distance-bounded part: a
   vertex leaves its input place only while that place stays near the new faces.
+  That phase also runs with `maxStep`, for the collapses beyond `stepAbove` of the
+  bound alone: the strays the whole measurement would find come from those.
   A part given a reference and no record of how it lies against it (`unmeasured`)
   is measured whole before any collapse (`DistanceBound::Adopt`): each reference
   vertex goes to the nearest face, each reference edge and each edge of the part is

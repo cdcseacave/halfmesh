@@ -206,8 +206,9 @@ Notes:
   past the end while other sheets still cover its edges. The inside of any other new
   face and the inside of an input face are not measured. Each vertex is held to
   the smallest bound among its own and its neighbors'. A run without
-  `vertex_error` or a reference begins each part under the quadric bound, at a
-  quarter of each tolerance, and measures the result whole in the same way
+  `vertex_error` or a reference begins each part under the quadric bound, at
+  about a third of each tolerance with the collapses near that limit held to
+  half the tolerance a step, and measures the result whole in the same way
   before it goes on collapse by collapse. It keeps more faces and takes several
   times longer.
 

@@ -422,6 +422,32 @@ TEST(InternalsTest, AVertexLeavesItsPlaceOnlyWithinTheTolerance)
 	}
 }
 
+// The far steps are those of the collapses near the bound: with `stepAbove`
+// a collapse within that share of the bound goes without the step test.
+TEST(InternalsTest, TheStepIsTestedOnlyBeyondAShareOfTheBound)
+{
+	const auto Run = [](float maxStep, float stepAbove) {
+		halfmesh::detail::DecimatorPart part = GridPart(24, 1e-2f);
+		for (Mesh::Vertex& v : part.vertices)
+			v.z() = 0.15f * std::sin(1.7f * v.x()) * std::cos(1.3f * v.y());
+		part.maxStep = maxStep;
+		part.stepAbove = stepAbove;
+		EXPECT_TRUE(halfmesh::detail::Decimate(part));
+		return part;
+	};
+	const halfmesh::detail::DecimatorPart plain = Run(0, 0), every = Run(0.5f, 0), beyond = Run(0.5f, 0.25f), none = Run(0.5f, 1);
+	EXPECT_GT(every.faces.size(), plain.faces.size());
+	EXPECT_LT(beyond.faces.size(), every.faces.size());
+	EXPECT_GT(beyond.faces.size(), plain.faces.size());
+	// (every collapse the bound takes is within the whole of it)
+	ASSERT_EQ(none.faces.size(), plain.faces.size());
+	ASSERT_EQ(none.vertices.size(), plain.vertices.size());
+	for (size_t f = 0; f < plain.faces.size(); ++f)
+		EXPECT_TRUE(none.faces[f] == plain.faces[f]) << f;
+	for (size_t v = 0; v < plain.vertices.size(); ++v)
+		EXPECT_TRUE(none.vertices[v] == plain.vertices[v]) << v;
+}
+
 // A part that comes with a reference and no record of how it lies against it
 // is measured whole before any collapse: within the tolerance it goes on from
 // what it measured, and else names the reference vertices of the place.

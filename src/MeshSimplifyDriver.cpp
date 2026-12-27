@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <numeric>
 #include <unordered_map>
 
@@ -69,11 +70,15 @@ constexpr unsigned kJointRings = 2;
 // under the distance bound the islands of the last pass run in chunks of no
 // fewer faces than this: a face there costs what many cost under the quadric
 constexpr size_t kDistanceJointFaces = 256;
-// The share of each tolerance the first phase of a distance-bounded part is
-// decimated to under the quadric bound, a power of two for a bound to scale
-// there and back unchanged, and how often that phase is run before the part
-// is decimated in one.
-constexpr float kFirstShare = 0.25f;
+// The share of each squared tolerance the first phase of a distance-bounded
+// part is decimated to under the quadric bound, a power of two for a bound to
+// scale there and back unchanged, and how often that phase is run before the
+// part is decimated in one. A collapse of that phase beyond `kFirstFree` of
+// its bound is where the surface strays: it is held to `kFirstStep` of the
+// phase's tolerances a step, which the collapses within go without.
+constexpr float kFirstShare = 0.125f;
+constexpr float kFirstFree = 0.5f;
+constexpr float kFirstStep = std::numbers::sqrt2_v<float>;
 constexpr unsigned kMostAttempts = 5;
 // The reference of a chunk is gathered through maps addressed by index when a
 // pass has no more chunks than this, and those that run at a time need no more
@@ -309,11 +314,12 @@ bool DecimateInPhases(DecimatorPart& part, uint8_t& runs, bool& refused)
 		DecimatorPart first = part;
 		first.distance = false;
 		first.refTolerance.clear();
-		first.maxStep = 0;
-		first.leaveWithin = 1 / (kFirstShare * kFirstShare);
+		first.maxStep = kFirstStep;
+		first.stepAbove = kFirstFree;
+		first.leaveWithin = 1 / kFirstShare;
 		first.tolerance.resize(numLocal);
 		for (size_t i = 0; i < numLocal; ++i)
-			first.tolerance[i] = std::max(part.refTolerance[i], 0.f) * (kFirstShare * kFirstShare);
+			first.tolerance[i] = std::max(part.refTolerance[i], 0.f) * kFirstShare;
 		std::iota(first.vertexId.begin(), first.vertexId.end(), 0u);
 		if (!held.empty()) {
 			first.frozen.resize(numLocal, 0);
@@ -359,7 +365,7 @@ bool DecimateInPhases(DecimatorPart& part, uint8_t& runs, bool& refused)
 		second.chainHead = std::move(first.chainHead);
 		second.chainPool = std::move(first.chainPool);
 		for (DecimatorPart::ChainPoint& point : second.chainPool)
-			point.bound /= kFirstShare * kFirstShare;
+			point.bound /= kFirstShare;
 		if (detail::Decimate(second)) {
 			part = std::move(second);
 			runs = static_cast<uint8_t>(attempt + 1);
@@ -645,9 +651,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 	// test builds only: SimplifyArraysResult::numEdgePointsAdrift for a mesh
 	// against a reference, each vertex of it with the reference vertex it
 	// sits on and each face with the lists the kernel leaves. `heldOnly`: the
-	// reference goes on beyond the mesh, and an edge with an end nothing holds
-	// is not the mesh's to answer for.
-	const auto EdgePointsAdrift = [](std::span<const Vertex> refVertices, std::span<const Face> refFaces, std::span<const float> refTolerance, bool heldOnly, const std::vector<Vertex>& meshVertices, const std::vector<Face>& meshFaces, const std::vector<VIndex>& on, const std::vector<VIndex>& ownedHead, const std::vector<VIndex>& ownedNext, const std::vector<uint32_t>& throughHead, const std::vector<DecimatorPart::Through>& throughPool) {
+	// reference goes on beyond the mesh, and neither an edge with an end
+	// nothing holds nor a point the mesh as `given` was not within the
+	// tolerance of is the mesh's to answer for.
+	const auto EdgePointsAdrift = [](std::span<const Vertex> refVertices, std::span<const Face> refFaces, std::span<const float> refTolerance, bool heldOnly, std::span<const Vertex> givenVertices, std::span<const Face> givenFaces, const std::vector<Vertex>& meshVertices, const std::vector<Face>& meshFaces, const std::vector<VIndex>& on, const std::vector<VIndex>& ownedHead, const std::vector<VIndex>& ownedNext, const std::vector<uint32_t>& throughHead, const std::vector<DecimatorPart::Through>& throughPool) {
 		const auto Key = [](VIndex a, VIndex b) { return (uint64_t(std::min(a, b)) << 32) | std::max(a, b); };
 		// who holds each input vertex: a face, or the faces at the vertex on it
 		std::vector<FIndex> holder(refVertices.size(), NO_ID);
@@ -705,6 +712,11 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				for (size_t k = 0; k < cover.size() && !held; ++k) {
 					const Face& face = meshFaces[cover[k]];
 					held = math::DistanceBetweenTriangleAndPointSquared<Type>(meshVertices[face[0]], meshVertices[face[1]], meshVertices[face[2]], q, nullptr) <= most;
+				}
+				if (!held && heldOnly) {
+					held = true;
+					for (size_t k = 0; k < givenFaces.size() && held; ++k)
+						held = math::DistanceBetweenTriangleAndPointSquared<Type>(givenVertices[givenFaces[k][0]], givenVertices[givenFaces[k][1]], givenVertices[givenFaces[k][2]], q, nullptr) > most;
 				}
 				adrift += !held;
 			}
@@ -899,13 +911,13 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
 #ifdef HALFMESH_TEST_HOOKS
 		if (external && params.checkEdgeRecordsForTest) {
-			result.numEdgePointsAdrift = EdgePointsAdrift(checkVertices, checkFaces, checkTolerance, true, part.vertices, part.faces, part.refIndex, part.ownedHead, part.ownedNext, part.throughHead, part.throughPool);
+			result.numEdgePointsAdrift = EdgePointsAdrift(checkVertices, checkFaces, checkTolerance, true, vertices, faces, part.vertices, part.faces, part.refIndex, part.ownedHead, part.ownedNext, part.throughHead, part.throughPool);
 		} else if (distance && params.checkEdgeRecordsForTest) {
 			std::vector<VIndex> on(part.vertexId);
 			for (size_t v = 0; v < on.size(); ++v)
 				if (part.moved[v])
 					on[v] = NO_ID;
-			result.numEdgePointsAdrift = EdgePointsAdrift(vertices, faces, tolerance, false, part.vertices, part.faces, on, part.ownedHead, part.ownedNext, part.throughHead, part.throughPool);
+			result.numEdgePointsAdrift = EdgePointsAdrift(vertices, faces, tolerance, false, {}, {}, part.vertices, part.faces, on, part.ownedHead, part.ownedNext, part.throughHead, part.throughPool);
 		}
 #endif
 #ifdef HALFMESH_TEST_HOOKS
@@ -1817,7 +1829,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			DecimateRegion(false, true);
 #ifdef HALFMESH_TEST_HOOKS
 		if (distance && params.checkEdgeRecordsForTest)
-			result.numEdgePointsAdrift = EdgePointsAdrift(vertices, faces, tolerance, false, stage.vertices, stage.faces, stage.origin, stage.ownedHead, ownedNext, stage.throughHead, stage.throughPool);
+			result.numEdgePointsAdrift = EdgePointsAdrift(vertices, faces, tolerance, false, {}, {}, stage.vertices, stage.faces, stage.origin, stage.ownedHead, ownedNext, stage.throughHead, stage.throughPool);
 #endif
 		stage.chains.clear(); // nothing reads them after the last round
 		shared.reset();
