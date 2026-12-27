@@ -21,6 +21,7 @@
 #include <numbers>
 #include <numeric>
 #include <optional>
+#include <unordered_map>
 
 namespace halfmesh {
 namespace detail {
@@ -173,6 +174,10 @@ constexpr float kCosTurned = 0.9659258f;
 constexpr unsigned kMostFan = 24;
 // what a bound from such a comparison is held to be larger by, for its floats
 constexpr float kGapMargin = 1.001f;
+// one gap measured from either side of an edge: well inside that margin
+constexpr float kSameGap = 1.0001f;
+// halvings that find how far along an edge a face holds it
+constexpr int kReachSteps = 24;
 // faces a reference vertex is taken downhill over before the tree is asked
 constexpr unsigned kMostDownhill = 16;
 // HeightGap() of a collapse that moves a vertex on an open edge
@@ -471,6 +476,17 @@ class DistanceBound
 		slotStamp.assign(numFaces, 0);
 		slotFan.resize(numFaces);
 		witness.assign(numFaces, math::NO_ID);
+		startHolder = part.shared ? part.shared->holder : &part.refHolder;
+		ASSERT(!part.handsOver || (startHolder && startHolder->size() == numRef));
+		outlineAt.reserve(part.outlineEdges.size());
+		for (uint32_t i = 0; i < part.outlineEdges.size(); ++i)
+			outlineAt.emplace((uint64_t(part.outlineEdges[i].a) << 32) | part.outlineEdges[i].b, i);
+		if (part.handsOver) {
+			for (uint32_t i = 0; i < part.outlineEdges.size(); ++i)
+				for (uint32_t t = (*part.callerThroughHead)[part.outlineEdges[i].inside]; t != math::NO_ID; t = (*part.callerThroughPool)[t].next)
+					outlineThrough.push_back({PairKey((*part.callerThroughPool)[t].ra, (*part.callerThroughPool)[t].rb), i});
+			std::sort(outlineThrough.begin(), outlineThrough.end());
+		}
 		ASSERT(throughHead.empty() || throughHead.size() == numFaces);
 		if (throughHead.empty())
 			throughHead.assign(numFaces, math::NO_ID);
@@ -655,13 +671,39 @@ class DistanceBound
 						entry.error = std::max(entry.error, all);
 					ratio = std::max(ratio, all * all / tolerance);
 					sampled = 0;
-					// an edge that passed over a face before passes over one
-					// after, and which is not looked up
+					// An edge that passed over a face before passes over one
+					// after, and which is not looked up. One with an end that
+					// a face of the fan holds is followed, for the faces it
+					// passes over, and where that fails it passes over any.
+					const auto OverAny = [this](uint32_t ra, uint32_t rb) {
+						for (const FanFace& after : fan)
+							if (after.kept)
+								passes.push_back({after.slot, ra, rb});
+					};
 					for (const FanFace& before : fan)
 						for (uint32_t t = throughHead[before.slot]; t != math::NO_ID; t = throughPool[t].next)
-							for (const FanFace& after : fan)
-								if (after.kept)
-									passes.push_back({after.slot, throughPool[t].ra, throughPool[t].rb});
+							if (stamp[throughPool[t].ra] != checkId && stamp[throughPool[t].rb] != checkId)
+								OverAny(throughPool[t].ra, throughPool[t].rb);
+					for (const Point& point : points)
+						for (uint32_t at = refStart[point.ref]; at < refStart[point.ref + 1]; ++at) {
+							const Face& corners = reference.faces[refAt[at]];
+							const bool held[3] = {stamp[corners[0]] == checkId, stamp[corners[1]] == checkId, stamp[corners[2]] == checkId};
+							const int first = held[0] ? 0 : held[1] ? 1
+							                                        : 2;
+							if (corners[first] != point.ref)
+								continue;
+							for (int c = 0; c < 3; ++c) {
+								const int next = (c + 1) % 3;
+								if ((!held[c] && !held[next]) || (held[c] && held[next] && tentative[corners[c]] == tentative[corners[next]]))
+									continue;
+								const size_t known = passes.size(), measured = beyond.size();
+								if (!EdgeCovered(corners[c], corners[next])) {
+									passes.resize(known);
+									beyond.resize(measured);
+									OverAny(corners[c], corners[next]);
+								}
+							}
+						}
 #ifdef HALFMESH_TEST_HOOKS
 					passed = true;
 #endif
@@ -1739,6 +1781,7 @@ class DistanceBound
 		if (!leaves && targetVertex == math::NO_ID && !CoverOfFace(slotFace[targetSlot], target))
 			return false;
 		const auto Frozen = [this](VIndex name) { return name < part.frozen.size() && part.frozen[name]; };
+		const Handover handover = leaves && part.handsOver ? HandoverOf(ra, rb) : Handover{};
 		int entry = -1;
 		for (unsigned step = 0; step < kMostSteps; ++step) {
 			if (leaves) {
@@ -1750,6 +1793,19 @@ class DistanceBound
 					if (entry >= 0)
 						between.push_back(current.slot);
 					return true;
+				}
+				// at the point where the edge is handed over: the face holds it
+				// up to there, or the faces before it did
+				if (handover.pointed) {
+					const float gapSq = DistanceSq(current, handover.point);
+					if (gapSq <= toleranceSq) {
+						RecordIn(current, std::sqrt(gapSq), spent, toleranceSq);
+						if (entry >= 0)
+							between.push_back(current.slot);
+						return true;
+					}
+					if ((handover.point - x).dot(xb - x) <= 0)
+						return true;
 				}
 			} else if (targetVertex != math::NO_ID ? HasCorner(current, targetVertex) : current.slot == targetSlot) {
 				return true;
@@ -1769,11 +1825,10 @@ class DistanceBound
 				if (!(distanceSq <= toleranceSq))
 					continue;
 				if (!Across(current, c, tried, triedEntry)) {
-					// Out through the frozen outline: the faces beyond it are
-					// not this piece's and do not change, and what they held
-					// of the edge from a point this close to that side on,
-					// they hold.
-					if (leaves && Frozen(current.name[c]) && Frozen(current.name[(c + 1) % 3])) {
+					// Out through the frozen outline, at an edge where the edge
+					// may be handed over: the face beyond holds what is left
+					// of it from a point this close to that side on.
+					if (leaves && Frozen(current.name[c]) && Frozen(current.name[(c + 1) % 3]) && HandsOverAt(handover, current.name[c], current.name[(c + 1) % 3], std::sqrt(distanceSq) + spent)) {
 						RecordIn(current, std::sqrt(distanceSq), spent, toleranceSq);
 						if (entry >= 0)
 							between.push_back(current.slot);
@@ -1843,6 +1898,141 @@ class DistanceBound
 			}
 		}
 		return false;
+	}
+	static uint64_t PairKey(uint32_t a, uint32_t b) { return a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a; }
+	// Where the reference edge from `ra`, held in the piece, to `rb`, held
+	// beyond it, is handed over: at an edge of the outline, no further from it
+	// than the face beyond stood for already, at a point of the reference edge
+	// itself, or nowhere. See DecimatorPart::outlineEdges.
+	struct Handover
+	{
+		uint32_t edge{math::NO_ID}; // into the outline edges
+		float most{0};
+		bool pointed{false};
+		Vertex point;
+	};
+	bool HandsOverAt(const Handover& handover, VIndex va, VIndex vb, float gap) const
+	{
+		if (!part.handsOver)
+			return true;
+		if (handover.edge == math::NO_ID)
+			return false;
+		const DecimatorPart::OutlineEdge& edge = part.outlineEdges[handover.edge];
+		const uint32_t a = part.vertexId[va], b = part.vertexId[vb];
+		return gap <= handover.most && ((a == edge.a && b == edge.b) || (a == edge.b && b == edge.a));
+	}
+	Handover HandoverOf(uint32_t ra, uint32_t rb) const
+	{
+		Handover none;
+		const uint32_t inside = (*startHolder)[ra], beyond = (*startHolder)[rb];
+		if (inside == math::NO_ID || beyond == math::NO_ID || ((inside | beyond) & DecimatorPart::kOnVertex))
+			return none;
+		const std::vector<Face>& faces = *part.callerFaces;
+		const std::vector<float>& errors = *part.callerFaceError;
+		const uint64_t key = part.shared ? PairKey(ra, rb) : PairKey(part.refId[ra], part.refId[rb]);
+		const auto OnRecord = [&](uint32_t face) {
+			if (face == inside || face == beyond)
+				return true;
+			for (uint32_t t = (*part.callerThroughHead)[face]; t != math::NO_ID; t = (*part.callerThroughPool)[t].next)
+				if (PairKey((*part.callerThroughPool)[t].ra, (*part.callerThroughPool)[t].rb) == key)
+					return true;
+			return false;
+		};
+		// the edges of the outline with the edge on record on both sides
+		uint32_t found[2];
+		unsigned count = 0;
+		const auto Take = [&](uint32_t edge) {
+			if (count < 2 && !(count == 1 && found[0] == edge) && OnRecord(part.outlineEdges[edge].beyond))
+				found[count++] = edge;
+		};
+		for (auto other = std::lower_bound(outlineThrough.begin(), outlineThrough.end(), std::pair<uint64_t, uint32_t>(key, 0)); other != outlineThrough.end() && other->first == key; ++other)
+			Take(other->second);
+		const Face& holds = faces[inside];
+		for (int c = 0; c < 3; ++c) {
+			const auto side = outlineAt.find(PairKey(holds[c], holds[(c + 1) % 3]));
+			if (side != outlineAt.end() && part.outlineEdges[side->second].inside == inside)
+				Take(side->second);
+		}
+		if (count > 1)
+			return none;
+		const std::vector<Vertex>& positions = *part.callerVertices;
+		const float toleranceSq = std::min(refTolerance[ra], refTolerance[rb]);
+		const float spent = refSpent.empty() ? 0.f : std::max(refSpent[ra], refSpent[rb]);
+		if (count == 0) {
+			// None. The two holders may hold the whole edge between them as they
+			// were: each from its end up to some point. Then it is handed over
+			// at the point half way between the two, which the piece beyond
+			// finds too, the edge taken from its lower end.
+			const bool swapped = part.shared ? ra > rb : part.refId[ra] > part.refId[rb];
+			const Vertex& x0 = reference.vertices[swapped ? rb : ra];
+			const Vertex& x1 = reference.vertices[swapped ? ra : rb];
+			const auto Reach = [&](uint32_t face, const Vertex& from, const Vertex& to) {
+				const Face& corners = faces[face];
+				const float most = errors[face] * kSameGap;
+				const auto Within = [&](Type t) {
+					const float distanceSq = math::DistanceBetweenTriangleAndPointSquared<Type>(positions[corners[0]], positions[corners[1]], positions[corners[2]], Vertex(from + (to - from) * t), nullptr);
+					return (t <= 0 || distanceSq <= toleranceSq) && std::sqrt(distanceSq) + spent <= most;
+				};
+				if (!Within(0))
+					return Type(-1);
+				if (Within(1))
+					return Type(1);
+				Type low = 0, high = 1;
+				for (int i = 0; i < kReachSteps; ++i) {
+					const Type middle = (low + high) / 2;
+					(Within(middle) ? low : high) = middle;
+				}
+				return low;
+			};
+			const Type reach0 = Reach(swapped ? beyond : inside, x0, x1);
+			const Type reach1 = reach0 < 0 ? Type(-1) : Reach(swapped ? inside : beyond, x1, x0);
+			if (reach1 < 0 || reach0 + reach1 < 1)
+				return none;
+			Handover at;
+			at.pointed = true;
+			at.point = x0 + (x1 - x0) * ((reach0 + (1 - reach1)) / 2);
+			return at;
+		}
+		// one: the face beyond it holds the edge up to the far end, or up to a
+		// point from which the holder of that end does
+		const uint32_t next = part.outlineEdges[found[0]].beyond;
+		Handover at;
+		at.edge = found[0];
+		at.most = errors[next] * kSameGap;
+		if (next == beyond)
+			return at;
+		const Vertex& xa = reference.vertices[ra];
+		const Vertex& xb = reference.vertices[rb];
+		const Face& nearFace = faces[next];
+		const Face& farFace = faces[beyond];
+		// (a point of the edge this near a side of one face, and that near the other)
+		const auto Joins = [&](const Face& one, float mostOne, const Face& other, float mostOther, bool sharedOnly) {
+			for (int c = 0; c < 3; ++c) {
+				const VIndex a = one[c], b = one[(c + 1) % 3];
+				const bool shared = (a == other[0] || a == other[1] || a == other[2]) && (b == other[0] || b == other[1] || b == other[2]);
+				if (sharedOnly && !shared)
+					continue;
+				Type s, u;
+				ClosestOnSegments(xa, xb, positions[a], positions[b], s, u);
+				const Vertex q = xa + (xb - xa) * s;
+				const float gapSq = (q - (positions[a] + (positions[b] - positions[a]) * u)).squaredNorm();
+				if (!(gapSq <= toleranceSq) || !(std::sqrt(gapSq) + spent <= mostOne))
+					continue;
+				if (shared && std::sqrt(gapSq) + spent <= mostOther)
+					return true;
+				const float distanceSq = math::DistanceBetweenTriangleAndPointSquared<Type>(positions[other[0]], positions[other[1]], positions[other[2]], q, nullptr);
+				if (distanceSq <= toleranceSq && std::sqrt(distanceSq) + spent <= mostOther)
+					return true;
+			}
+			return false;
+		};
+		// Two faces that run in different pieces meet at a side: the piece of the
+		// far end then hands the edge over at that side.
+		const bool together = (*part.callerFaceChunk)[next] == (*part.callerFaceChunk)[beyond];
+		const float mostFar = errors[beyond] * kSameGap;
+		if (Joins(nearFace, at.most, farFace, mostFar, !together) || (together && Joins(farFace, mostFar, nearFace, at.most, false)))
+			return at;
+		return none;
 	}
 	bool EdgeWithin(uint32_t ra, uint32_t rb, Cut& cut)
 	{
@@ -2141,6 +2331,13 @@ class DistanceBound
 	// whether `faceError` bounds both directions, and a collapse may be passed on it
 	bool shortcut{false};
 	uint32_t throughFree{math::NO_ID};
+	// with DecimatorPart::handsOver: who held each reference vertex when the
+	// pass began, and the edges of the outline by their two vertices
+	const std::vector<uint32_t>* startHolder{nullptr};
+	std::unordered_map<uint64_t, uint32_t> outlineAt;
+	// the edges on record at the faces inside the outline as the pass began,
+	// each with the edge of the outline its face is at, in their order
+	std::vector<std::pair<uint64_t, uint32_t>> outlineThrough;
 	// the slots of the faces the last EdgeWalk() passed between the two ends
 	std::vector<uint32_t> between;
 	// what the candidate of the last Check() leaves on record, once committed

@@ -186,6 +186,9 @@ struct SimplifyParams
 	// test builds only, distance bound: every part is measured collapse by
 	// collapse from the start, with no first phase under the quadric bound
 	bool onePhaseForTest{false};
+	// test builds only, distance bound: the result counts the points of input
+	// edges that nothing on record holds, SimplifyArraysResult::numEdgePointsAdrift
+	bool checkEdgeRecordsForTest{false};
 #endif
 };
 
@@ -234,6 +237,10 @@ struct SimplifyArraysResult
 	// test builds only, distance bound: how many such records the chunks of
 	// the second round were handed with their faces
 	size_t numThroughCarried{0};
+	// test builds only, distance bound, with SimplifyParams::checkEdgeRecordsForTest:
+	// the points sampled on input edges further than the tolerance from every
+	// face that holds an end of the edge or has it on record
+	size_t numEdgePointsAdrift{0};
 #endif
 };
 

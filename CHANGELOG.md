@@ -51,7 +51,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   collapse that changes the face that replaced one of its end vertices, and by
   each that changes a face the edge passes over in between: the edge is on
   record at such a face, and the record goes with the face from one round of
-  a run in parts to the next. The output of
+  a run in parts to the next. An edge that two pieces of the second round hold
+  between them is handed over at one place, which both find from the mesh as
+  the pass began: each piece holds its side up to there, whichever of the two
+  changes. The output of
   a distance-bounded run differs from 0.5.3 by a few faces in a hundred; the
   quadric bound is unchanged. **Python:** no change to the interface;
   `simplify(bound="distance")`, `decimate_piece()` and `finish_seam()` return
@@ -92,7 +95,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   them both ways. Added to what the faces before stood for, it bounds the
   distance to the input: a collapse that stays within the tolerance by that
   sum is accepted without the two-sided measurement, which is what takes the
-  time. The bound holds as before. A run is faster, most where the surface is
+  time. It still follows the input edges at the vertices that change hands,
+  for the record of the faces they pass over. The bound holds as before. A run is faster, most where the surface is
   flat; `vertexError` and `maxError` are upper bounds of what was spent where a
   collapse was passed this way. **Python:** no change to the interface;
   `bound="distance"` is faster and returns slightly different faces.

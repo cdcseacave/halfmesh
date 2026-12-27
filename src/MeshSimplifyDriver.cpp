@@ -15,6 +15,7 @@
 #include <halfmesh/Mesh.h>
 #include <halfmesh/TriangleBVH.h>
 #include <halfmesh/Util/Assert.h>
+#include <halfmesh/Util/Geometry.h>
 #include <halfmesh/Util/Log.h>
 #include <halfmesh/Util/Maths.h>
 #include "Decimator.h"
@@ -575,6 +576,73 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		part.regularize = params.regularize > 0 ? params.regularize : 0.f;
 		part.distance = distance;
 	};
+#ifdef HALFMESH_TEST_HOOKS
+	// test builds only: SimplifyArraysResult::numEdgePointsAdrift for a mesh
+	// against the working input, each vertex of it with the input vertex it
+	// sits on and each face with the lists the kernel leaves
+	const auto EdgePointsAdrift = [&](const std::vector<Vertex>& meshVertices, const std::vector<Face>& meshFaces, const std::vector<VIndex>& on, const std::vector<VIndex>& ownedHead, const std::vector<VIndex>& ownedNext, const std::vector<uint32_t>& throughHead, const std::vector<DecimatorPart::Through>& throughPool) {
+		const auto Key = [](VIndex a, VIndex b) { return (uint64_t(std::min(a, b)) << 32) | std::max(a, b); };
+		// who holds each input vertex: a face, or the faces at the vertex on it
+		std::vector<FIndex> holder(numVertices, NO_ID);
+		std::vector<VIndex> sits(numVertices, NO_ID);
+		std::vector<std::pair<VIndex, FIndex>> around;
+		std::vector<std::pair<uint64_t, FIndex>> records;
+		for (size_t f = 0; f < meshFaces.size(); ++f) {
+			if (!ownedHead.empty())
+				for (VIndex r = ownedHead[f]; r != NO_ID; r = ownedNext[r])
+					holder[r] = static_cast<FIndex>(f);
+			if (!throughHead.empty())
+				for (uint32_t t = throughHead[f]; t != NO_ID; t = throughPool[t].next)
+					records.emplace_back(Key(throughPool[t].ra, throughPool[t].rb), static_cast<FIndex>(f));
+			for (int c = 0; c < 3; ++c) {
+				around.emplace_back(meshFaces[f][c], static_cast<FIndex>(f));
+				if (on[meshFaces[f][c]] != NO_ID)
+					sits[on[meshFaces[f][c]]] = meshFaces[f][c];
+			}
+		}
+		std::sort(around.begin(), around.end());
+		std::sort(records.begin(), records.end());
+		std::vector<uint64_t> edges;
+		for (const Face& face : faces)
+			for (int c = 0; c < 3; ++c)
+				edges.push_back(Key(face[c], face[(c + 1) % 3]));
+		std::sort(edges.begin(), edges.end());
+		edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+		constexpr int kPieces = 8;
+		constexpr float kSlack = 1.001f;
+		size_t adrift = 0;
+		std::vector<FIndex> cover;
+		for (const uint64_t edge : edges) {
+			const VIndex ends[2] = {static_cast<VIndex>(edge >> 32), static_cast<VIndex>(edge & 0xffffffffu)};
+			const float within = std::min(tolerance[ends[0]], tolerance[ends[1]]);
+			if (!(within > 0))
+				continue;
+			cover.clear();
+			for (const VIndex end : ends) {
+				if (holder[end] != NO_ID)
+					cover.push_back(holder[end]);
+				if (sits[end] != NO_ID)
+					for (auto at = std::lower_bound(around.begin(), around.end(), std::pair<VIndex, FIndex>(sits[end], 0)); at != around.end() && at->first == sits[end]; ++at)
+						cover.push_back(at->second);
+			}
+			for (auto at = std::lower_bound(records.begin(), records.end(), std::pair<uint64_t, FIndex>(edge, 0)); at != records.end() && at->first == edge; ++at)
+				cover.push_back(at->second);
+			for (int i = 0; i <= kPieces; ++i) {
+				const Vertex q = vertices[ends[0]] + (vertices[ends[1]] - vertices[ends[0]]) * (Type(i) / kPieces);
+				// (between the tolerances of its ends, as the distance to a face is between the two)
+				const float reach = std::sqrt(tolerance[ends[0]]) + (std::sqrt(tolerance[ends[1]]) - std::sqrt(tolerance[ends[0]])) * (float(i) / kPieces);
+				const float most = reach * reach * kSlack;
+				bool held = false;
+				for (size_t k = 0; k < cover.size() && !held; ++k) {
+					const Face& face = meshFaces[cover[k]];
+					held = math::DistanceBetweenTriangleAndPointSquared<Type>(meshVertices[face[0]], meshVertices[face[1]], meshVertices[face[2]], q, nullptr) <= most;
+				}
+				adrift += !held;
+			}
+		}
+		return adrift;
+	};
+#endif
 	const auto SetTolerances = [&](DecimatorPart& part) {
 		const size_t numLocal = part.vertexId.size();
 		if (distance) {
@@ -748,6 +816,15 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		uint8_t phaseRuns = 0;
 		if (!DecimatePart(part, false, phases, &phaseRuns))
 			REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
+#ifdef HALFMESH_TEST_HOOKS
+		if (distance && params.checkEdgeRecordsForTest) {
+			std::vector<VIndex> on(part.vertexId);
+			for (size_t v = 0; v < on.size(); ++v)
+				if (part.moved[v])
+					on[v] = NO_ID;
+			result.numEdgePointsAdrift = EdgePointsAdrift(part.vertices, part.faces, on, part.ownedHead, part.ownedNext, part.throughHead, part.throughPool);
+		}
+#endif
 #ifdef HALFMESH_TEST_HOOKS
 		result.numPhasedParts = phaseRuns > 0;
 		result.numPhaseRuns = phaseRuns;
@@ -1061,6 +1138,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		std::vector<uint32_t> faceGroup(stage.faces.size());
 		for (size_t p = 0; p < numParts; ++p)
 			std::fill(faceGroup.begin() + faceBase[p], faceGroup.begin() + faceBase[p + 1], static_cast<uint32_t>(p));
+		// distance bound: who holds each vertex of the working input as a pass begins
+		std::vector<uint32_t> holderOf;
 		// One pass over the region the seeds reach. True when it ran in chunks
 		// that shared vertices: those are then the seeds of the next pass,
 		// which the last one never leaves.
@@ -1221,6 +1300,63 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			prepares = prepares && !params.gatherReferenceForTest;
 			result.numSharedPasses += shares;
 #endif
+			// What a chunk is told of the mesh beyond its outline: who holds each
+			// vertex of the working input as the pass begins, a face or the
+			// vertex that sits on it, and the sides of the faces between two
+			// frozen vertices, by which a chunk finds the face across its outline.
+			struct Side
+			{
+				uint64_t key;
+				FIndex face;
+			};
+			std::vector<Side> sides;
+			std::vector<uint32_t> faceChunk;
+			if (distance) {
+				holderOf.assign(numVertices, NO_ID);
+				for (size_t f = 0; f < numStageFaces; ++f) {
+					const Face& face = stage.faces[f];
+					for (int c = 0; c < 3; ++c) {
+						if (stage.origin[face[c]] != NO_ID)
+							holderOf[stage.origin[face[c]]] = DecimatorPart::kOnVertex | face[c];
+						const VIndex a = face[c], b = face[(c + 1) % 3];
+						if (outline[a] && outline[b])
+							sides.push_back({(uint64_t(std::min(a, b)) << 32) | std::max(a, b), static_cast<FIndex>(f)});
+					}
+					for (VIndex r = stage.ownedHead[f]; r != NO_ID; r = ownedNext[r])
+						holderOf[r] = static_cast<uint32_t>(f);
+				}
+				std::sort(sides.begin(), sides.end(), [](const Side& x, const Side& y) { return x.key != y.key ? x.key < y.key : x.face < y.face; });
+				faceChunk.assign(numStageFaces, NO_ID);
+				for (size_t k = 0; k < numChunks; ++k)
+					for (const FIndex f : chunks[k])
+						faceChunk[f] = static_cast<uint32_t>(k);
+			}
+			const auto TakeOutline = [&](DecimatorPart& part, size_t k) {
+				part.handsOver = true;
+				part.callerFaces = &stage.faces;
+				part.callerVertices = &stage.vertices;
+				part.callerFaceChunk = &faceChunk;
+				part.callerFaceError = &stage.faceError;
+				part.callerThroughHead = &stage.throughHead;
+				part.callerThroughPool = &stage.throughPool;
+				std::vector<DecimatorPart::OutlineEdge>& edges = part.outlineEdges;
+				for (const FIndex f : chunks[k]) {
+					const Face& face = stage.faces[f];
+					for (int c = 0; c < 3; ++c) {
+						const VIndex a = std::min(face[c], face[(c + 1) % 3]), b = std::max(face[c], face[(c + 1) % 3]);
+						if (!outline[a] || !outline[b])
+							continue;
+						const uint64_t key = (uint64_t(a) << 32) | b;
+						const auto first = std::lower_bound(sides.begin(), sides.end(), key, [](const Side& side, uint64_t at) { return side.key < at; });
+						// (an edge of two faces: one more would be a pinch)
+						if (sides.end() - first < 2 || first[1].key != key || (sides.end() - first > 2 && first[2].key == key))
+							continue;
+						const Side& other = first[0].face == f ? first[1] : first[0];
+						if (faceChunk[other.face] != k)
+							edges.push_back({a, b, f, other.face});
+					}
+				}
+			};
 			std::vector<DecimatorPart> regionParts(numChunks);
 			std::vector<uint8_t> regionOk(numChunks, 0);
 			// the edges on record at the faces of a chunk, in the indices of its reference
@@ -1255,6 +1391,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					shared->start = &atStart;
 					shared->at = &atFaces;
 					shared->ownedNext = &ownedNext;
+					shared->holder = &holderOf;
 					detail::PrepareSharedReference(*shared);
 					return;
 				}
@@ -1319,6 +1456,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						part.faceError[i] = stage.faceError[part.faceId[i]];
 					}
 					TakeThrough(part, [](VIndex id) { return id; });
+					TakeOutline(part, k);
 				} else if (distance) {
 					// The reference of the chunk: the faces of the working input at
 					// the vertices its faces stand for or still sit on, and at the
@@ -1416,6 +1554,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						part.faceError[i] = stage.faceError[part.faceId[i]];
 					}
 					TakeThrough(part, [&refLocal](VIndex id) { return refLocal.At(id); });
+					TakeOutline(part, k);
+					part.refHolder.resize(numRef);
+					for (size_t r = 0; r < numRef; ++r)
+						part.refHolder[r] = holderOf[refGlobal[r]];
 				} else if (hasSpent) {
 					part.tolerance.resize(numLocal);
 					part.spent.resize(numLocal);
@@ -1436,6 +1578,11 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			std::vector<float> regionError;
 			std::vector<VIndex> regionOwned;
 			std::vector<uint32_t> regionThrough;
+			// (a pass that no other follows leaves its lists unread)
+			bool lists = chunked;
+#ifdef HALFMESH_TEST_HOOKS
+			lists = lists || params.checkEdgeRecordsForTest;
+#endif
 			std::vector<DecimatorPart::ChainPoint> chain;
 			size_t numRefused = 0;
 			for (size_t k = 0; k < numChunks; ++k) {
@@ -1503,15 +1650,15 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						continue;
 					regionError.push_back(part.faceError[i]);
 					// the list of the face, in the indices of the working input again
-					VIndex head = shares && chunked ? part.ownedHead[i] : VIndex(NO_ID);
-					for (uint32_t r = chunked && !shares ? part.ownedHead[i] : uint32_t(NO_ID); r != NO_ID; r = part.ownedNext[r]) {
+					VIndex head = shares && lists ? part.ownedHead[i] : VIndex(NO_ID);
+					for (uint32_t r = lists && !shares ? part.ownedHead[i] : uint32_t(NO_ID); r != NO_ID; r = part.ownedNext[r]) {
 						const VIndex id = part.refId[r];
 						ownedNext[id] = head;
 						head = id;
 					}
 					regionOwned.push_back(head);
 					uint32_t through = NO_ID;
-					for (uint32_t t = chunked ? part.throughHead[i] : uint32_t(NO_ID); t != NO_ID; t = part.throughPool[t].next) {
+					for (uint32_t t = lists ? part.throughHead[i] : uint32_t(NO_ID); t != NO_ID; t = part.throughPool[t].next) {
 						const DecimatorPart::Through& one = part.throughPool[t];
 						stage.throughPool.push_back({shares ? one.ra : part.refId[one.ra], shares ? one.rb : part.refId[one.rb], through});
 						through = static_cast<uint32_t>(stage.throughPool.size() - 1);
@@ -1568,6 +1715,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		};
 		if (numSeeds > 0 && DecimateRegion(true, false) && (!shared || DecimateRegion(false, false)))
 			DecimateRegion(false, true);
+#ifdef HALFMESH_TEST_HOOKS
+		if (distance && params.checkEdgeRecordsForTest)
+			result.numEdgePointsAdrift = EdgePointsAdrift(stage.vertices, stage.faces, stage.origin, stage.ownedHead, ownedNext, stage.throughHead, stage.throughPool);
+#endif
 		stage.chains.clear(); // nothing reads them after the last round
 		shared.reset();
 		atStart = std::vector<FIndex>();

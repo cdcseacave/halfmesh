@@ -46,10 +46,17 @@ The `Mesh` class is split across several TUs by concern:
   A collapse whose faces before and after are two height fields closer together than
   what `faceError` leaves of the smallest tolerance involved is passed before any of
   that (`HeightGap`); `faceError` is a bound both ways for it, so a face a followed
-  edge only crosses has its own raised too.
+  edge only crosses has its own raised too. Such a collapse still follows the edges
+  at the vertices it re-homes, for the records below; one it cannot follow goes on
+  record at every face of the fan.
   A face a followed edge crosses without holding an end of it has the edge on record
   (`throughHead`): a collapse that changes the face follows the edge again from an
   end, or is refused. The driver carries the lists with the faces between rounds.
+  A piece that runs beside others (`handsOver`) follows an edge whose far end another
+  piece holds up to the place where it is handed over (`HandoverOf`): the one outline
+  edge with the edge on record on both sides, or a point both holders of its ends
+  reached, found from the mesh as the pass began so that the other piece finds the
+  same; what that mesh held beyond it is checked against `faceError` as it was.
   Under that bound the quadrics only order and place: they are built again around each
   collapse from the faces as they are (the driver carries none between rounds).
   The quadric bound uses the same `HeightGap` for `SimplifyParams::maxStep`, a limit
@@ -70,13 +77,15 @@ The `Mesh` class is split across several TUs by concern:
 - `MeshSimplifyDriver.cpp` — `SimplifyArrays`: repair, locks and tolerances, one kernel on
   the whole mesh or spatial parts in parallel plus a second round across their borders
   (`DecimateRegion`: chunks of the border strip in parallel, then the rings around the
-  vertices the chunks shared). Under the distance bound, where the first round left few
-  faces, the later passes share the working input as one reference and those rings run
-  in chunks of their own before the last pass. A part of the first round under that
-  bound begins under the quadric bound at a share of each tolerance and is then
-  measured whole (`DecimateInPhases`), again with a place held where it strayed. With a reference given (`SetReference`): one kernel on
-  the whole mesh against the caller's surface, cut down to what lies around the mesh,
-  each reference vertex held by the nearest face within its tolerance.
+  vertices the chunks shared). Under the distance bound a chunk is told of the mesh
+  beyond its outline as the pass began (holders, faces, their errors and records), and
+  where the first round left few faces, the later passes share the working input as one
+  reference and those rings run in chunks of their own before the last pass. A part of
+  the first round under that bound begins under the quadric bound at a share of each
+  tolerance and is then measured whole (`DecimateInPhases`), again with a place held
+  where it strayed. With a reference given (`SetReference`): one kernel on the whole
+  mesh against the caller's surface, cut down to what lies around the mesh, each
+  reference vertex held by the nearest face within its tolerance.
 - `MeshPiece.cpp` — `Mesh::DecimatePiece`: repair, hole closing, component removal and
   bounded `Simplify` as one call, carrying the per-vertex arguments through the stages.
 - `MeshRemesh.cpp` — `RemeshIsotropic` (flip/collapse/relocate/refine + fairing); parallel

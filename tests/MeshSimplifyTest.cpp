@@ -1647,8 +1647,12 @@ TEST(SimplifyDistance, AnEdgeIsOnRecordAtTheFacesItPassesOver)
 	params.vertexMaxError = bound;
 	params.bound = ErrorBound::Distance;
 	params.partFaces = 1u << 30;
+	params.checkEdgeRecordsForTest = true;
 	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
 	EXPECT_GT(output.numThroughEdges, 0u);
+	EXPECT_GT(output.numShortcuts, 0u);
+	// also after a collapse that was passed without a measurement
+	EXPECT_EQ(output.numEdgePointsAdrift, 0u);
 	EXPECT_LT(output.faces.size(), input.faces.size() / 2);
 	Mesh mesh;
 	mesh.vertices = output.vertices;
@@ -1694,8 +1698,11 @@ TEST(SimplifyDistance, HoldsAcrossThePartBordersForAnyThreadCount)
 	const std::vector<float> bound(input.vertices.size(), boundSq);
 	Mesh::SimplifyParams params = PartitionedParams(bound, 1);
 	params.bound = ErrorBound::Distance;
+	params.checkEdgeRecordsForTest = true;
 	const SimplifyArraysResult one = SimplifyArrays(input.vertices, input.faces, params);
 	EXPECT_GT(one.numShortcuts, 0u);
+	// an edge two pieces of the second round hold between them is held whole
+	EXPECT_EQ(one.numEdgePointsAdrift, 0u);
 	for (const unsigned threads : {2u, 8u}) {
 		params.threads = threads;
 		const SimplifyArraysResult more = SimplifyArrays(input.vertices, input.faces, params);
@@ -2112,7 +2119,9 @@ TEST(SimplifyPartitioned, AnOpenSheetGoesThroughTheChunksOfTheSecondRound)
 		// parts large enough for the first round to leave few faces
 		params.partFaces = 8192;
 		params.gatherReferenceForTest = tried.gather;
+		params.checkEdgeRecordsForTest = true;
 		const SimplifyArraysResult one = SimplifyArrays(input.vertices, input.faces, params);
+		EXPECT_EQ(one.numEdgePointsAdrift, 0u);
 		EXPECT_GT(one.numChunks, 1u);
 		EXPECT_GE(one.numJointChunks, 1u);
 		// the pass in between and the last one

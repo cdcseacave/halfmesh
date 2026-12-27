@@ -43,6 +43,9 @@ struct SharedReference
 	// of the test
 	std::optional<TriangleBVH> tree;
 	float shortest{0}, reach{0}, smallest{0};
+	// in, with DecimatorPart::outlineEdges: per vertex who held it when the
+	// pass began, as DecimatorPart::refHolder has it
+	const std::vector<uint32_t>* holder{nullptr};
 };
 void PrepareSharedReference(SharedReference& shared);
 
@@ -152,6 +155,38 @@ struct DecimatorPart
 	};
 	std::vector<uint32_t> throughHead;
 	std::vector<Through> throughPool;
+	// In, distance bound, for a piece that runs beside others cut from the same
+	// mesh (`handsOver`): that mesh as the pass began, by the caller's ids. The
+	// edges of the outline of the piece with a face of the mesh on the other
+	// side, each with the face on either side; per reference vertex who held
+	// it, a face or a vertex with kOnVertex set, NO_ID: nobody; the faces and
+	// vertices of the mesh, and per face the piece it runs in (NO_ID: none),
+	// the largest deviation measured on it and the edges on record at it, by
+	// the ids of the working input.
+	// A reference edge with an end held beyond the outline is followed to the
+	// place where it is handed over, and the mesh as it was holds the rest.
+	// Both pieces find that place from the mesh as it was, so the edge stays
+	// held from end to end whichever of the two changes. It is the one edge of
+	// the outline with the reference edge on record on both sides, where the
+	// faces beyond held the rest of it; with no such edge, a point both
+	// holders of its ends reached. An edge with neither is not handed over.
+	// Without `handsOver` a frozen edge of the outline is one the caller's
+	// mesh goes on behind, and any such edge is handed over there.
+	static constexpr uint32_t kOnVertex = 0x80000000u;
+	struct OutlineEdge
+	{
+		uint32_t a, b; // its vertices, a < b
+		uint32_t inside, beyond;
+	};
+	bool handsOver{false};
+	std::vector<OutlineEdge> outlineEdges;
+	std::vector<uint32_t> refHolder;
+	const std::vector<HalfMesh::Face>* callerFaces{nullptr};
+	const std::vector<HalfMesh::Vertex>* callerVertices{nullptr};
+	const std::vector<uint32_t>* callerFaceChunk{nullptr};
+	const std::vector<float>* callerFaceError{nullptr};
+	const std::vector<uint32_t>* callerThroughHead{nullptr};
+	const std::vector<Through>* callerThroughPool{nullptr};
 	// false when `faceError` was not left by a run of this kernel: it then says
 	// how far the held reference vertices are from each face, and nothing of how
 	// far the face is from the reference
