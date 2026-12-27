@@ -410,7 +410,7 @@ class DistanceBound
 {
 	public:
 	DistanceBound(DecimatorPart& part, const HalfMesh& halfMesh, std::vector<uint32_t>& faceSlot) :
-	    part(part), halfMesh(halfMesh), faceSlot(faceSlot), refTolerance(part.shared ? *part.shared->tolerance : part.refTolerance), refSpent(part.shared ? *part.shared->spent : part.refSpent), refIndex(part.refIndex), ownedHead(part.ownedHead), ownedNext(part.shared ? *part.shared->ownedNext : part.ownedNext), faceError(part.faceError), reference(part.shared ? part.shared->mesh : ownReference), refStart(part.shared ? *part.shared->start : ownStart), refAt(part.shared ? *part.shared->at : ownAt)
+	    part(part), halfMesh(halfMesh), faceSlot(faceSlot), refTolerance(part.shared ? *part.shared->tolerance : part.refTolerance), refSpent(part.shared ? *part.shared->spent : part.refSpent), refIndex(part.refIndex), ownedHead(part.ownedHead), ownedNext(part.shared ? *part.shared->ownedNext : part.ownedNext), faceError(part.faceError), throughHead(part.throughHead), throughPool(part.throughPool), reference(part.shared ? part.shared->mesh : ownReference), refStart(part.shared ? *part.shared->start : ownStart), refAt(part.shared ? *part.shared->at : ownAt)
 	{
 		const size_t numVertices = part.vertices.size(), numFaces = part.faces.size();
 		const bool own = !part.shared && part.refVertices.empty();
@@ -471,7 +471,9 @@ class DistanceBound
 		slotStamp.assign(numFaces, 0);
 		slotFan.resize(numFaces);
 		witness.assign(numFaces, math::NO_ID);
-		throughHead.assign(numFaces, math::NO_ID);
+		ASSERT(throughHead.empty() || throughHead.size() == numFaces);
+		if (throughHead.empty())
+			throughHead.assign(numFaces, math::NO_ID);
 		// The smallest tolerance among what each face stands for. A face of the
 		// reference stands for itself; one that comes from an earlier run may
 		// stand for anything in the part.
@@ -1413,16 +1415,18 @@ class DistanceBound
 	void Finish()
 	{
 		const size_t numFaces = faceSlot.size();
-		std::vector<uint32_t> heads(numFaces), ids(numFaces);
+		std::vector<uint32_t> heads(numFaces), ids(numFaces), throughs(numFaces);
 		std::vector<float> errors(numFaces);
 		for (size_t f = 0; f < numFaces; ++f) {
 			heads[f] = ownedHead[faceSlot[f]];
 			errors[f] = faceError[faceSlot[f]];
 			ids[f] = part.faceId[faceSlot[f]];
+			throughs[f] = throughHead[faceSlot[f]];
 		}
 		ownedHead = std::move(heads);
 		faceError = std::move(errors);
 		part.faceId = std::move(ids);
+		throughHead = std::move(throughs);
 	}
 
 #ifdef HALFMESH_TEST_HOOKS
@@ -2071,6 +2075,12 @@ class DistanceBound
 	std::vector<uint32_t>& ownedHead;
 	std::vector<uint32_t>& ownedNext;
 	std::vector<float>& faceError;
+	// A reference edge that a face holds a piece of without holding an end of
+	// it: the edge was followed over the face, between the faces that hold its
+	// ends. By slot, a list; a collapse that changes the face tests the edge
+	// again, as it does the edges at the reference vertices the face holds.
+	std::vector<uint32_t>& throughHead;
+	std::vector<DecimatorPart::Through>& throughPool;
 	// the reference: the part's own, or the one it shares
 	Mesh ownReference;
 	const Mesh& reference;
@@ -2130,17 +2140,6 @@ class DistanceBound
 	float leastSeen{0};
 	// whether `faceError` bounds both directions, and a collapse may be passed on it
 	bool shortcut{false};
-	// A reference edge that a face holds a piece of without holding an end of
-	// it: the edge was followed over the face, between the faces that hold its
-	// ends. By slot, a list; a collapse that changes the face tests the edge
-	// again, as it does the edges at the reference vertices the face holds.
-	struct Through
-	{
-		uint32_t ra, rb;
-		uint32_t next;
-	};
-	std::vector<Through> throughPool;
-	std::vector<uint32_t> throughHead;
 	uint32_t throughFree{math::NO_ID};
 	// the slots of the faces the last EdgeWalk() passed between the two ends
 	std::vector<uint32_t> between;

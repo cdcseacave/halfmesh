@@ -49,7 +49,7 @@ The `Mesh` class is split across several TUs by concern:
   edge only crosses has its own raised too.
   A face a followed edge crosses without holding an end of it has the edge on record
   (`throughHead`): a collapse that changes the face follows the edge again from an
-  end, or is refused.
+  end, or is refused. The driver carries the lists with the faces between rounds.
   Under that bound the quadrics only order and place: they are built again around each
   collapse from the faces as they are (the driver carries none between rounds).
   The quadric bound uses the same `HeightGap` for `SimplifyParams::maxStep`, a limit

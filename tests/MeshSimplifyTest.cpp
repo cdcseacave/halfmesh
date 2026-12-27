@@ -1619,6 +1619,8 @@ TEST(SimplifyDistance, AFirstPhaseThatStraysIsRunAgainWithThePlaceHeld)
 	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
 	EXPECT_GT(output.numPhasedParts, 0u);
 	EXPECT_GT(output.numPhaseRuns, output.numPhasedParts);
+	// (the edges on record at the faces of a part go with them into the next round)
+	EXPECT_GT(output.numThroughCarried, 0u);
 	EXPECT_LT(output.faces.size(), input.faces.size() / 2);
 	Mesh mesh;
 	mesh.vertices = output.vertices;

@@ -141,6 +141,17 @@ struct DecimatorPart
 	// largest deviation measured on each face, a distance, the error spent
 	// before at what the face replaced included. Empty: none yet.
 	std::vector<float> faceError;
+	// in and out, distance bound: the reference edges that pass over a face
+	// between the faces that hold their ends, a list per face (its head, NO_ID:
+	// none) linked through `throughPool`, by the indices of the reference. The
+	// kernel tests such an edge again when the face changes. Empty: none.
+	struct Through
+	{
+		uint32_t ra, rb;
+		uint32_t next;
+	};
+	std::vector<uint32_t> throughHead;
+	std::vector<Through> throughPool;
 	// false when `faceError` was not left by a run of this kernel: it then says
 	// how far the held reference vertices are from each face, and nothing of how
 	// far the face is from the reference

@@ -431,6 +431,10 @@ struct Stage
 	// working-input vertices it stands for, a list linked through `ownedNext`
 	std::vector<float> faceError;
 	std::vector<VIndex> ownedHead;
+	// distance bound: per face the edges of the working input that pass over it
+	// between the faces that hold their ends, a list linked through `throughPool`
+	std::vector<uint32_t> throughHead;
+	std::vector<DecimatorPart::Through> throughPool;
 };
 
 } // namespace
@@ -923,6 +927,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		if (distance) {
 			stage.faceError.assign(faceBase[numParts], 0.f);
 			stage.ownedHead.assign(faceBase[numParts], NO_ID);
+			stage.throughHead.assign(faceBase[numParts], NO_ID);
 			ownedNext.assign(numVertices, NO_ID);
 		} else {
 			stage.error.assign(vertexBase[numParts], 0.f);
@@ -956,6 +961,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		borderQuadrics = std::vector<Quadric>();
 		typedef std::vector<std::pair<VIndex, std::vector<DecimatorPart::ChainPoint>>> PartChains;
 		std::vector<PartChains> partChains(numParts);
+		// (face of the stage, and the two ends in the working input)
+		std::vector<std::vector<std::array<uint32_t, 3>>> partThrough(numParts);
 		ParallelForPool(pool, numParts, [&](size_t p) {
 			DecimatorPart& part = parts[p];
 			std::vector<VIndex> stageIndex(part.vertexId.size());
@@ -995,6 +1002,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					ownedNext[id] = stage.ownedHead[faceBase[p] + i];
 					stage.ownedHead[faceBase[p] + i] = id;
 				}
+				for (uint32_t t = part.throughHead.empty() ? uint32_t(NO_ID) : part.throughHead[i]; t != NO_ID; t = part.throughPool[t].next)
+					partThrough[p].push_back({static_cast<uint32_t>(faceBase[p] + i), part.refId[part.throughPool[t].ra], part.refId[part.throughPool[t].rb]});
 			}
 			for (size_t i = 0; i < part.chainHead.size(); ++i) {
 				if (part.chainHead[i] == NO_ID)
@@ -1010,6 +1019,12 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			for (auto& [vertex, chain] : chains)
 				stage.chains.emplace(vertex, std::move(chain));
 		partChains = std::vector<PartChains>();
+		for (const std::vector<std::array<uint32_t, 3>>& throughs : partThrough)
+			for (const std::array<uint32_t, 3>& through : throughs) {
+				stage.throughPool.push_back({through[1], through[2], stage.throughHead[through[0]]});
+				stage.throughHead[through[0]] = static_cast<uint32_t>(stage.throughPool.size() - 1);
+			}
+		partThrough = std::vector<std::vector<std::array<uint32_t, 3>>>();
 		parts = std::vector<DecimatorPart>();
 		vertexPart = std::vector<VIndex>();
 		vertexSlot = std::vector<VIndex>();
@@ -1208,6 +1223,22 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 #endif
 			std::vector<DecimatorPart> regionParts(numChunks);
 			std::vector<uint8_t> regionOk(numChunks, 0);
+			// the edges on record at the faces of a chunk, in the indices of its reference
+			const auto TakeThrough = [&stage](DecimatorPart& part, const auto& local) {
+				part.throughHead.assign(part.faceId.size(), NO_ID);
+				for (size_t i = 0; i < part.faceId.size(); ++i)
+					for (uint32_t t = stage.throughHead[part.faceId[i]]; t != NO_ID; t = stage.throughPool[t].next) {
+						part.throughPool.push_back({local(stage.throughPool[t].ra), local(stage.throughPool[t].rb), part.throughHead[i]});
+						part.throughHead[i] = static_cast<uint32_t>(part.throughPool.size() - 1);
+					}
+			};
+#ifdef HALFMESH_TEST_HOOKS
+			if (distance)
+				for (const std::vector<FIndex>& chunk : chunks)
+					for (const FIndex f : chunk)
+						for (uint32_t t = stage.throughHead[f]; t != NO_ID; t = stage.throughPool[t].next)
+							++result.numThroughCarried;
+#endif
 			// the largest first: one long chunk started last would run alone
 			std::vector<size_t> bySize(numChunks);
 			std::iota(bySize.begin(), bySize.end(), size_t(0));
@@ -1287,6 +1318,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						part.ownedHead[i] = stage.ownedHead[part.faceId[i]];
 						part.faceError[i] = stage.faceError[part.faceId[i]];
 					}
+					TakeThrough(part, [](VIndex id) { return id; });
 				} else if (distance) {
 					// The reference of the chunk: the faces of the working input at
 					// the vertices its faces stand for or still sit on, and at the
@@ -1315,6 +1347,14 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						// a face is listed by the first of its vertices to get here
 						IndexMap listed(8 * numLocal, wide ? numFaces : 0);
 						for (size_t ring = 0, known = 0; ring < 3; ++ring) {
+							// (the ends of the edges that pass over its faces: the
+							// vertices alone, with a face each to come by)
+							if (ring == 2)
+								for (const FIndex f : part.faceId)
+									for (uint32_t t = stage.throughHead[f]; t != NO_ID; t = stage.throughPool[t].next) {
+										Mark(stage.throughPool[t].ra);
+										Mark(stage.throughPool[t].rb);
+									}
 							for (const VIndex v : frontier)
 								for (FIndex at = atStart[v]; at < atStart[v + 1]; ++at) {
 									bool added;
@@ -1375,6 +1415,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						part.ownedHead[i] = head;
 						part.faceError[i] = stage.faceError[part.faceId[i]];
 					}
+					TakeThrough(part, [&refLocal](VIndex id) { return refLocal.At(id); });
 				} else if (hasSpent) {
 					part.tolerance.resize(numLocal);
 					part.spent.resize(numLocal);
@@ -1394,6 +1435,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			std::vector<FIndex> regionOrigin;
 			std::vector<float> regionError;
 			std::vector<VIndex> regionOwned;
+			std::vector<uint32_t> regionThrough;
 			std::vector<DecimatorPart::ChainPoint> chain;
 			size_t numRefused = 0;
 			for (size_t k = 0; k < numChunks; ++k) {
@@ -1407,6 +1449,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						if (distance) {
 							regionError.push_back(stage.faceError[f]);
 							regionOwned.push_back(stage.ownedHead[f]);
+							regionThrough.push_back(stage.throughHead[f]);
 						}
 					}
 					continue;
@@ -1467,6 +1510,13 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						head = id;
 					}
 					regionOwned.push_back(head);
+					uint32_t through = NO_ID;
+					for (uint32_t t = chunked ? part.throughHead[i] : uint32_t(NO_ID); t != NO_ID; t = part.throughPool[t].next) {
+						const DecimatorPart::Through& one = part.throughPool[t];
+						stage.throughPool.push_back({shares ? one.ra : part.refId[one.ra], shares ? one.rb : part.refId[one.rb], through});
+						through = static_cast<uint32_t>(stage.throughPool.size() - 1);
+					}
+					regionThrough.push_back(through);
 				}
 			}
 			regionParts = std::vector<DecimatorPart>();
@@ -1484,6 +1534,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					if (distance) {
 						stage.faceError[kept] = stage.faceError[f];
 						stage.ownedHead[kept] = stage.ownedHead[f];
+						stage.throughHead[kept] = stage.throughHead[f];
 					}
 					++kept;
 				}
@@ -1493,6 +1544,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				if (distance) {
 					stage.faceError.resize(kept + regionFaces.size());
 					stage.ownedHead.resize(kept + regionFaces.size());
+					stage.throughHead.resize(kept + regionFaces.size());
 				}
 				for (size_t i = 0; i < regionFaces.size(); ++i) {
 					stage.faces[kept + i] = regionFaces[i];
@@ -1501,6 +1553,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					if (distance) {
 						stage.faceError[kept + i] = regionError[i];
 						stage.ownedHead[kept + i] = regionOwned[i];
+						stage.throughHead[kept + i] = regionThrough[i];
 					}
 				}
 			}

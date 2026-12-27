@@ -231,6 +231,9 @@ struct SimplifyArraysResult
 	// test builds only, distance bound: the times an input edge was put on
 	// record at a face it passes over between the faces that hold its ends
 	size_t numThroughEdges{0};
+	// test builds only, distance bound: how many such records the chunks of
+	// the second round were handed with their faces
+	size_t numThroughCarried{0};
 #endif
 };
 
