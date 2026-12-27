@@ -2469,8 +2469,8 @@ bool Decimate(DecimatorPart& part)
 		const auto ShapeFits = [&](const Candidate& tried, const Vertex& at) {
 			return (foldGuarded || halfMesh.EIsCollapseValidGeometrically(iE, at, vertices)) && (!guarded || GuardsPass(tried, iV0, iV1, at));
 		};
-		// under the distance bound two vertices that cannot merge at their optimal
-		// point may still merge at one of them
+		// under the distance bound two vertices merge at one of them or at their
+		// optimal point, whichever the bound takes
 		const bool endsToTry = distanceBound && candidate.valid && candidate.keep == math::NO_ID;
 		const bool fits = candidate.valid && ShapeFits(candidate, p);
 		if (!fits && !endsToTry) {
@@ -2580,10 +2580,12 @@ bool Decimate(DecimatorPart& part)
 		VIndex source = candidate.keep != math::NO_ID ? candidate.keep : SameBits(p, vertices[iV0]) ? iV0
 		                                                             : SameBits(p, vertices[iV1])   ? iV1
 		                                                                                            : math::NO_ID;
-		if (distanceBound && !(fits && distanceBound->Check(iV0, iV1, candidate.keep, candidate.removed, source, p))) {
+		if (distanceBound) {
+			// At an end first, the one with the lower error before the other:
+			// half as many faces change as at the optimal point, and with them
+			// what there is to measure.
 			bool found = false;
 			if (endsToTry) {
-				// the end with the lower error first
 				const bool first0 = quadric * Quadric::Point3(vertices[iV0].cast<real>()) <= quadric * Quadric::Point3(vertices[iV1].cast<real>());
 				for (int end = 0; end < 2 && !found; ++end) {
 					Candidate tried{};
@@ -2599,7 +2601,7 @@ bool Decimate(DecimatorPart& part)
 					found = true;
 				}
 			}
-			if (!found) {
+			if (!found && !(fits && distanceBound->Check(iV0, iV1, candidate.keep, candidate.removed, source, p))) {
 				queue.pop();
 				continue;
 			}

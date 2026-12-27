@@ -77,6 +77,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the faces as they are. The same measured bound is then met with a few faces
   in a hundred fewer. The quadric bound is unchanged. **Python:** no change to
   the interface; `bound="distance"` returns fewer faces.
+- **The distance bound merges two vertices at one of them first.** Under
+  `ErrorBound::Distance` two interior vertices merged at their optimal point,
+  and at one of them only when the bound refused that. A merge at an endpoint
+  changes the faces around the other endpoint alone, about half as many, and
+  the measurement is over the faces that change: the endpoints are now tried
+  first, the one with the lower error before the other, and the optimal point
+  after them. A run is faster and returns a few faces in a hundred more; the
+  bound holds as before, and the quadric bound is unchanged. **Python:** no
+  change to the interface; `bound="distance"` returns different faces.
 - **The distance bound passes a collapse it can prove without measuring.**
   Where the faces before a collapse and the faces after it are two height
   fields over the same outline, their largest gap bounds the distance between
