@@ -241,7 +241,8 @@ void SplitPinchedVertices(DecimatorPart& part, bool cut)
 // first phase is run again with the input vertices around it frozen. False,
 // with the part as it came, when the structure refuses the part or the phases
 // do not come to an end; else `runs` is how often the first phase was run.
-bool DecimateInPhases(DecimatorPart& part, uint8_t& runs)
+// `refused`: the structure would not take the part as it came.
+bool DecimateInPhases(DecimatorPart& part, uint8_t& runs, bool& refused)
 {
 	const size_t numLocal = part.vertices.size();
 	std::vector<uint8_t> held;
@@ -262,8 +263,10 @@ bool DecimateInPhases(DecimatorPart& part, uint8_t& runs)
 			for (size_t i = 0; i < numLocal; ++i)
 				first.frozen[i] = first.frozen[i] || held[i];
 		}
-		if (!detail::Decimate(first))
+		if (!detail::Decimate(first)) {
+			refused = true;
 			return false;
+		}
 		const size_t numLeft = first.vertices.size();
 		DecimatorPart second;
 		second.maxNormalChange = part.maxNormalChange;
@@ -325,12 +328,14 @@ bool DecimatePart(DecimatorPart& part, bool cut, bool phases = false, uint8_t* p
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		if (attempt == 1)
 			SplitPinchedVertices(part, cut);
-		if (phases && DecimateInPhases(part, runs)) {
+		bool refused = false;
+		if (phases && DecimateInPhases(part, runs, refused)) {
 			if (phaseRuns)
 				*phaseRuns = runs;
 			return true;
 		}
-		if (detail::Decimate(part))
+		// (what the structure refused of the first phase it refuses here too)
+		if (!refused && detail::Decimate(part))
 			return true;
 	}
 	part.moved.resize(part.vertices.size(), 0);

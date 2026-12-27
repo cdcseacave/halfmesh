@@ -570,6 +570,22 @@ class DistanceBound
 				fan.push_back(entry);
 			}
 		}
+		// A candidate that was refused is tried again when a face near it
+		// changes, and often the same reference vertex refuses it again: the one
+		// that last found no face of a fan is asked first, before any is listed.
+		// It decides as the loop below would, so it only refuses sooner.
+		for (const FanFace& face : fan) {
+			const uint32_t r = witness[face.slot];
+			if (r == math::NO_ID)
+				continue;
+			// (one that another face holds by now has nothing to say here)
+			bool stays = holder[r] != face.slot;
+			for (uint32_t i = 0; i < fan.size() && !stays; ++i)
+				stays = fan[i].kept && DistanceSq(fan[i], reference.vertices[r]) <= refTolerance[r];
+			if (!stays)
+				return false;
+			witness[face.slot] = math::NO_ID;
+		}
 		// A point is no nearer to a face than to its plane, or to a sphere around
 		// it: a face that cannot beat the best so far is not measured. A little
 		// under, to stay a lower bound in floats.
@@ -591,22 +607,6 @@ class DistanceBound
 				if (found == neighbors.end())
 					neighbors.push_back(neighbor);
 			}
-		}
-		// A candidate that was refused is tried again when a face near it
-		// changes, and often the same reference vertex refuses it again: the one
-		// that last found no face of a fan is asked first, before any is listed.
-		// It decides as the loop below would, so it only refuses sooner.
-		for (const FanFace& face : fan) {
-			const uint32_t r = witness[face.slot];
-			if (r == math::NO_ID)
-				continue;
-			// (one that another face holds by now has nothing to say here)
-			bool stays = holder[r] != face.slot;
-			for (uint32_t i = 0; i < fan.size() && !stays; ++i)
-				stays = fan[i].kept && DistanceSq(fan[i], reference.vertices[r]) <= refTolerance[r];
-			if (!stays)
-				return false;
-			witness[face.slot] = math::NO_ID;
 		}
 		// Input to output. A reference vertex is held by one face, which it stays
 		// within its tolerance of: the vertices the changed faces held, and the
@@ -2541,7 +2541,7 @@ bool Decimate(DecimatorPart& part)
 	// turn too far, and the worst corner must not get worse once it is bad.
 	const auto GuardsPass = [&](const Candidate& candidate, VIndex v0, VIndex v1, const Vertex& p) {
 		const Vector to = p.cast<double>();
-		double worstOld = -1, worstNew = -1;
+		double worstNew = -1;
 		const VIndex movers[2] = {candidate.keep == math::NO_ID ? v0 : candidate.removed, candidate.keep == math::NO_ID ? v1 : math::NO_ID};
 		for (const VIndex mover : movers) {
 			if (mover == math::NO_ID)
@@ -2550,13 +2550,9 @@ bool Decimate(DecimatorPart& part)
 				const Face face = halfMesh.F(iF);
 				const bool has0 = face[0] == v0 || face[1] == v0 || face[2] == v0;
 				const bool has1 = face[0] == v1 || face[1] == v1 || face[2] == v1;
-				const Vector a = vertices[face[0]].cast<double>(), b = vertices[face[1]].cast<double>(), c = vertices[face[2]].cast<double>();
-				if (has0 && has1) {
-					if (mover == v0 || candidate.keep != math::NO_ID)
-						worstOld = std::max(worstOld, MaxCornerCos(a, b, c));
+				if (has0 && has1)
 					continue; // the collapse removes it
-				}
-				worstOld = std::max(worstOld, MaxCornerCos(a, b, c));
+				const Vector a = vertices[face[0]].cast<double>(), b = vertices[face[1]].cast<double>(), c = vertices[face[2]].cast<double>();
 				const Vector na = face[0] == mover ? to : a, nb = face[1] == mover ? to : b, nc = face[2] == mover ? to : c;
 				const Vector normalOld = (b - a).cross(c - a), normalNew = (nb - na).cross(nc - na);
 				const double lenOld = normalOld.norm(), lenNew = normalNew.norm();
@@ -2567,7 +2563,23 @@ bool Decimate(DecimatorPart& part)
 				worstNew = std::max(worstNew, MaxCornerCos(na, nb, nc));
 			}
 		}
-		return !(worstNew > cosMinAngle && worstNew > worstOld);
+		if (!(worstNew > cosMinAngle))
+			return true;
+		// a bad corner: no worse than the worst there was
+		double worstOld = -1;
+		for (const VIndex mover : movers) {
+			if (mover == math::NO_ID)
+				continue;
+			for (const FIndex iF : halfMesh.VAdjacentFaces(mover)) {
+				const Face face = halfMesh.F(iF);
+				const bool has0 = face[0] == v0 || face[1] == v0 || face[2] == v0;
+				const bool has1 = face[0] == v1 || face[1] == v1 || face[2] == v1;
+				if (has0 && has1 && mover != v0 && candidate.keep == math::NO_ID)
+					continue; // the faces of the edge are counted once
+				worstOld = std::max(worstOld, MaxCornerCos(vertices[face[0]].cast<double>(), vertices[face[1]].cast<double>(), vertices[face[2]].cast<double>()));
+			}
+		}
+		return !(worstNew > worstOld);
 	};
 	// The open edge next to a vertex, on either side: the vertex it comes from
 	// and the vertex it goes to, in the winding of its face.
