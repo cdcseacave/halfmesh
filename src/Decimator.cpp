@@ -1433,6 +1433,84 @@ class DistanceBound
 		return offending.empty();
 	}
 
+	// A part that comes with its lists and no record of the reference edges
+	// that pass over its faces, DecimatorPart::unrecorded: each edge with an
+	// end the part holds is followed once, as Adopt() follows it, and goes on
+	// record at the faces it passes over. Nothing is refused here: an edge
+	// that is not followed to its end is followed again by the collapse that
+	// takes an end of it, which is then refused.
+	void RecordEdges()
+	{
+		++checkId;
+		fan.clear();
+		beyond.clear();
+		Cut none;
+		for (uint32_t iR = 0; iR < reference.faces.size(); ++iR)
+			for (int c = 0; c < 3; ++c) {
+				const Face& corners = reference.faces[iR];
+				uint32_t ra = corners[c], rb = corners[(c + 1) % 3];
+				if (holder[ra] == kOutside && holder[rb] == kOutside)
+					continue;
+				if (holder[ra] == holder[rb] && !(holder[ra] & kPresent))
+					continue;
+				// each edge once: from its lower end, or as the only side on it
+				if (ra > rb) {
+					bool opposite = false;
+					for (uint32_t at = refStart[ra]; at < refStart[ra + 1] && !opposite; ++at) {
+						const Face& other = reference.faces[refAt[at]];
+						opposite = (other[0] == rb && other[1] == ra) || (other[1] == rb && other[2] == ra) || (other[2] == rb && other[0] == ra);
+					}
+					if (opposite)
+						continue;
+				}
+				// from an end the part holds, a face before a vertex
+				if (holder[ra] == kOutside || ((holder[ra] & kPresent) && !(holder[rb] & kPresent)))
+					std::swap(ra, rb);
+				between.clear();
+				bool covered = false;
+				Cover start;
+				if (holder[ra] & kPresent) {
+					// from a vertex: an edge of the part passes over no face, and
+					// one that leaves at the frozen outline lies in faces that
+					// are not the part's
+					const VIndex va = holder[ra] & ~kPresent;
+					bool along = holder[rb] == kOutside && !part.frozen.empty() && part.frozen[va];
+					if (holder[rb] != kOutside)
+						for (const FIndex iF : halfMesh.VAdjacentFaces(va)) {
+							const Face face = halfMesh.F(iF);
+							const VIndex vb = holder[rb] & ~kPresent;
+							along = along || face[0] == vb || face[1] == vb || face[2] == vb;
+						}
+					if (along)
+						continue;
+					for (const FIndex iF : halfMesh.VAdjacentFaces(va)) {
+						between.clear();
+						if (CoverOfFace(iF, start) && EdgeWalk(ra, rb, none, start)) {
+							covered = true;
+							break;
+						}
+					}
+				} else if (holder[rb] == kOutside || (holder[rb] & kPresent)) {
+					covered = CoverOfFace(slotFace[holder[ra]], start) && ((holder[rb] != kOutside && HasCorner(start, holder[rb] & ~kPresent)) || EdgeWalk(ra, rb, none, start));
+				} else {
+					covered = CoverOfFace(slotFace[holder[ra]], start) && EdgeWalk(ra, rb, none, start);
+					if (!covered) {
+						between.clear();
+						std::swap(ra, rb);
+						covered = CoverOfFace(slotFace[holder[ra]], start) && EdgeWalk(ra, rb, none, start);
+					}
+				}
+				for (const Beyond& one : beyond) {
+					faceError[one.slot] = std::max(faceError[one.slot], one.error);
+					least[one.slot] = std::min(least[one.slot], one.toleranceSq);
+				}
+				beyond.clear();
+				if (covered)
+					for (const uint32_t slot : between)
+						AddThrough(slot, ra, rb);
+			}
+	}
+
 	// The rows follow the structure: `removed` left and the last vertex took its
 	// index, the survivor is `vertexMoved`, and the last faces took the indices
 	// of those that went.
@@ -2429,6 +2507,8 @@ bool Decimate(DecimatorPart& part)
 		halfMesh.faceMirror.values = &faceSlot;
 		if (part.unmeasured && !distanceBound->Adopt(part.offending))
 			return false;
+		if (part.unrecorded)
+			distanceBound->RecordEdges();
 	} else {
 		halfMesh.faceMirror.values = &part.faceId;
 	}

@@ -1796,8 +1796,12 @@ TEST(SimplifyDistance, AReferenceMeasuresALaterPassAgainstTheFirstInput)
 	params.referenceVertices = raw.vertices;
 	params.referenceFaces = raw.faces;
 	params.referenceMaxError = rawBound;
+	params.checkEdgeRecordsForTest = true;
 	const SimplifyArraysResult second = SimplifyArrays(first.vertices, first.faces, params);
 	ASSERT_FALSE(second.unchanged);
+	// the edges of the reference that pass over a face are on record from the start
+	EXPECT_GT(second.numThroughEdges, 0u);
+	EXPECT_EQ(second.numEdgePointsAdrift, 0u);
 	EXPECT_LT(second.faces.size(), subtractedFaces);
 	EXPECT_GT(second.maxError, 0.f);
 	EXPECT_LE(second.maxError, 1.f);

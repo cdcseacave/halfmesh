@@ -239,7 +239,8 @@ struct SimplifyArraysResult
 	size_t numThroughCarried{0};
 	// test builds only, distance bound, with SimplifyParams::checkEdgeRecordsForTest:
 	// the points sampled on input edges further than the tolerance from every
-	// face that holds an end of the edge or has it on record
+	// face that holds an end of the edge or has it on record; with a reference
+	// given, on its edges with both ends held
 	size_t numEdgePointsAdrift{0};
 #endif
 };

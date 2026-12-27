@@ -54,7 +54,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   a run in parts to the next. An edge that two pieces of the second round hold
   between them is handed over at one place, which both find from the mesh as
   the pass began: each piece holds its side up to there, whichever of the two
-  changes. The output of
+  changes. A run against a given reference follows the reference edges once
+  before its first collapse, so the mesh it starts from has them on record
+  too. The output of
   a distance-bounded run differs from 0.5.3 by a few faces in a hundred; the
   quadric bound is unchanged. **Python:** no change to the interface;
   `simplify(bound="distance")`, `decimate_piece()` and `finish_seam()` return

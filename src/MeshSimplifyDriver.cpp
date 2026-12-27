@@ -583,13 +583,15 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 	};
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only: SimplifyArraysResult::numEdgePointsAdrift for a mesh
-	// against the working input, each vertex of it with the input vertex it
-	// sits on and each face with the lists the kernel leaves
-	const auto EdgePointsAdrift = [&](const std::vector<Vertex>& meshVertices, const std::vector<Face>& meshFaces, const std::vector<VIndex>& on, const std::vector<VIndex>& ownedHead, const std::vector<VIndex>& ownedNext, const std::vector<uint32_t>& throughHead, const std::vector<DecimatorPart::Through>& throughPool) {
+	// against a reference, each vertex of it with the reference vertex it
+	// sits on and each face with the lists the kernel leaves. `heldOnly`: the
+	// reference goes on beyond the mesh, and an edge with an end nothing holds
+	// is not the mesh's to answer for.
+	const auto EdgePointsAdrift = [](std::span<const Vertex> refVertices, std::span<const Face> refFaces, std::span<const float> refTolerance, bool heldOnly, const std::vector<Vertex>& meshVertices, const std::vector<Face>& meshFaces, const std::vector<VIndex>& on, const std::vector<VIndex>& ownedHead, const std::vector<VIndex>& ownedNext, const std::vector<uint32_t>& throughHead, const std::vector<DecimatorPart::Through>& throughPool) {
 		const auto Key = [](VIndex a, VIndex b) { return (uint64_t(std::min(a, b)) << 32) | std::max(a, b); };
 		// who holds each input vertex: a face, or the faces at the vertex on it
-		std::vector<FIndex> holder(numVertices, NO_ID);
-		std::vector<VIndex> sits(numVertices, NO_ID);
+		std::vector<FIndex> holder(refVertices.size(), NO_ID);
+		std::vector<VIndex> sits(refVertices.size(), NO_ID);
 		std::vector<std::pair<VIndex, FIndex>> around;
 		std::vector<std::pair<uint64_t, FIndex>> records;
 		for (size_t f = 0; f < meshFaces.size(); ++f) {
@@ -608,7 +610,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		std::sort(around.begin(), around.end());
 		std::sort(records.begin(), records.end());
 		std::vector<uint64_t> edges;
-		for (const Face& face : faces)
+		for (const Face& face : refFaces)
 			for (int c = 0; c < 3; ++c)
 				edges.push_back(Key(face[c], face[(c + 1) % 3]));
 		std::sort(edges.begin(), edges.end());
@@ -619,8 +621,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		std::vector<FIndex> cover;
 		for (const uint64_t edge : edges) {
 			const VIndex ends[2] = {static_cast<VIndex>(edge >> 32), static_cast<VIndex>(edge & 0xffffffffu)};
-			const float within = std::min(tolerance[ends[0]], tolerance[ends[1]]);
+			const float within = std::min(refTolerance[ends[0]], refTolerance[ends[1]]);
 			if (!(within > 0))
+				continue;
+			if (heldOnly && ((holder[ends[0]] == NO_ID && sits[ends[0]] == NO_ID) || (holder[ends[1]] == NO_ID && sits[ends[1]] == NO_ID)))
 				continue;
 			cover.clear();
 			for (const VIndex end : ends) {
@@ -633,9 +637,9 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			for (auto at = std::lower_bound(records.begin(), records.end(), std::pair<uint64_t, FIndex>(edge, 0)); at != records.end() && at->first == edge; ++at)
 				cover.push_back(at->second);
 			for (int i = 0; i <= kPieces; ++i) {
-				const Vertex q = vertices[ends[0]] + (vertices[ends[1]] - vertices[ends[0]]) * (Type(i) / kPieces);
+				const Vertex q = refVertices[ends[0]] + (refVertices[ends[1]] - refVertices[ends[0]]) * (Type(i) / kPieces);
 				// (between the tolerances of its ends, as the distance to a face is between the two)
-				const float reach = std::sqrt(tolerance[ends[0]]) + (std::sqrt(tolerance[ends[1]]) - std::sqrt(tolerance[ends[0]])) * (float(i) / kPieces);
+				const float reach = std::sqrt(refTolerance[ends[0]]) + (std::sqrt(refTolerance[ends[1]]) - std::sqrt(refTolerance[ends[0]])) * (float(i) / kPieces);
 				const float most = reach * reach * kSlack;
 				bool held = false;
 				for (size_t k = 0; k < cover.size() && !held; ++k) {
@@ -745,6 +749,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		part.ownedHead.assign(numFaces, NO_ID);
 		part.faceError.assign(numFaces, 0.f);
 		part.faceErrorBothWays = false;
+		part.unrecorded = true;
 		part.refIndex.assign(numVertices, NO_ID);
 		for (size_t r = 0; r < numRef; ++r) {
 			if (holder[r] == NO_ID || local[r] == NO_ID)
@@ -819,15 +824,28 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		else
 			SetTolerances(part);
 		uint8_t phaseRuns = 0;
+#ifdef HALFMESH_TEST_HOOKS
+		// (the kernel takes the part's reference: a copy for the check after it)
+		std::vector<Vertex> checkVertices;
+		std::vector<Face> checkFaces;
+		std::vector<float> checkTolerance;
+		if (external && params.checkEdgeRecordsForTest) {
+			checkVertices = part.refVertices;
+			checkFaces = part.refFaces;
+			checkTolerance = part.refTolerance;
+		}
+#endif
 		if (!DecimatePart(part, false, phases, &phaseRuns))
 			REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
 #ifdef HALFMESH_TEST_HOOKS
-		if (distance && params.checkEdgeRecordsForTest) {
+		if (external && params.checkEdgeRecordsForTest) {
+			result.numEdgePointsAdrift = EdgePointsAdrift(checkVertices, checkFaces, checkTolerance, true, part.vertices, part.faces, part.refIndex, part.ownedHead, part.ownedNext, part.throughHead, part.throughPool);
+		} else if (distance && params.checkEdgeRecordsForTest) {
 			std::vector<VIndex> on(part.vertexId);
 			for (size_t v = 0; v < on.size(); ++v)
 				if (part.moved[v])
 					on[v] = NO_ID;
-			result.numEdgePointsAdrift = EdgePointsAdrift(part.vertices, part.faces, on, part.ownedHead, part.ownedNext, part.throughHead, part.throughPool);
+			result.numEdgePointsAdrift = EdgePointsAdrift(vertices, faces, tolerance, false, part.vertices, part.faces, on, part.ownedHead, part.ownedNext, part.throughHead, part.throughPool);
 		}
 #endif
 #ifdef HALFMESH_TEST_HOOKS
@@ -1722,7 +1740,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			DecimateRegion(false, true);
 #ifdef HALFMESH_TEST_HOOKS
 		if (distance && params.checkEdgeRecordsForTest)
-			result.numEdgePointsAdrift = EdgePointsAdrift(stage.vertices, stage.faces, stage.origin, stage.ownedHead, ownedNext, stage.throughHead, stage.throughPool);
+			result.numEdgePointsAdrift = EdgePointsAdrift(vertices, faces, tolerance, false, stage.vertices, stage.faces, stage.origin, stage.ownedHead, ownedNext, stage.throughHead, stage.throughPool);
 #endif
 		stage.chains.clear(); // nothing reads them after the last round
 		shared.reset();

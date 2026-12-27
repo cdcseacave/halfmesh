@@ -201,6 +201,13 @@ struct DecimatorPart
 	// place in `offending`, and the part is not to be used again.
 	bool unmeasured{false};
 	std::vector<uint32_t> offending;
+	// With a reference and the lists given (`ownedHead`, `ownedNext`) and no
+	// record of the reference edges that pass over a face without an end on
+	// it: before any collapse each edge with an end the part holds is followed
+	// once and goes on record at the faces it passes over. One that is not
+	// followed to its end is on record nowhere, and no collapse takes an end
+	// of it.
+	bool unrecorded{false};
 	// out, quadric bound: per vertex, the root of the mean squared distance to
 	// the planes it merged, plus `spent`
 	std::vector<float> error;
