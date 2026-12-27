@@ -108,6 +108,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   reference of each chunk is gathered through a flat table, and the last pass
   runs its islands in parallel from a smaller size on. **Python:** no change
   to the interface.
+- **A bounded run in parts wastes less on a piece that pinches.** Most parts
+  of a large mesh touch themselves at a vertex of their outline, which the
+  half-edge structure refuses: such a part was built once in vain and then
+  repaired whole. The outline vertices are now split by their fans before the
+  first build, in one pass over the faces of the part, and a pass of the
+  second round under the distance bound lists who holds each input vertex on
+  all threads. Both bounds are faster on a mesh of many parts, the quadric
+  bound the more; the output is the same. **Python:** no change to the
+  interface.
 - **A distance-bounded run sets up and refuses faster.** Each kernel builds
   its tree over the reference with `TriangleBVH::Split::Morton`, a chunk of the
   second round whose reference is most of the input gathers it through tables

@@ -19,6 +19,7 @@
 #include <halfmesh/Util/Log.h>
 #include <halfmesh/Util/Maths.h>
 #include "Decimator.h"
+#include "FanSplit.h"
 #include "ParallelFor.h"
 
 #include <algorithm>
@@ -182,23 +183,75 @@ uint32_t SpreadBits(uint32_t x)
 // vertex rows included. A piece cut from a manifold mesh can pinch only at the
 // vertices of its outline. With `cut` the copies are frozen and named in
 // `copyOf`, so they neither move apart nor come to share a neighbor.
-void SplitPinchedVertices(DecimatorPart& part, bool cut)
+// `outlineOnly`: only the frozen vertices are looked at, which is all of the
+// above for a cut piece and costs a pass over its faces; the copies come out
+// as the repair of the whole piece numbers them.
+void SplitPinchedVertices(DecimatorPart& part, bool cut, bool outlineOnly = false)
 {
-	RepairParams params;
-	params.weldVertices = params.dropDegenerateFaces = params.dropDuplicateFaces = params.dropUnreferencedVertices = false;
-	params.threads = 1;
-	RepairResult split = RepairArrays(part.vertices, part.faces, params);
-	if (split.unchanged)
-		return;
-	ASSERT(split.faces.size() == part.faces.size());
-	const auto gather = [&split](auto& values) {
+	const size_t numBefore = part.vertices.size();
+	// the vertex each one is a copy of, itself for one that was there
+	std::vector<VIndex> origins;
+	if (outlineOnly) {
+		// the corners at each frozen vertex, in face order
+		std::vector<std::pair<VIndex, uint32_t>> at;
+		for (size_t f = 0; f < part.faces.size(); ++f)
+			for (int k = 0; k < 3; ++k)
+				if (part.frozen[part.faces[f][k]])
+					at.emplace_back(part.faces[f][k], static_cast<uint32_t>(f * 3 + k));
+		std::sort(at.begin(), at.end());
+		detail::FanSplitter splitter;
+		std::vector<detail::FanCorner> ring;
+		std::vector<uint32_t> fan;
+		std::vector<VIndex> copySource;
+		for (size_t begin = 0; begin < at.size();) {
+			size_t end = begin + 1;
+			while (end < at.size() && at[end].first == at[begin].first)
+				++end;
+			if (end - begin > 1) {
+				// (on the faces as the splits before left them, see FanSplit.h)
+				ring.clear();
+				for (size_t i = begin; i < end; ++i) {
+					const Face& face = part.faces[at[i].second / 3];
+					const int k = static_cast<int>(at[i].second % 3);
+					ring.push_back({face[(k + 1) % 3], face[(k + 2) % 3]});
+				}
+				fan.resize(ring.size());
+				const unsigned numFans = splitter.Label(ring, fan.data());
+				if (numFans > 1) {
+					const VIndex base = static_cast<VIndex>(numBefore + copySource.size());
+					copySource.insert(copySource.end(), numFans - 1, at[begin].first);
+					for (size_t i = begin; i < end; ++i)
+						if (fan[i - begin] != 0)
+							part.faces[at[i].second / 3][at[i].second % 3] = base + fan[i - begin] - 1;
+				}
+			}
+			begin = end;
+		}
+		if (copySource.empty())
+			return;
+		origins.resize(numBefore);
+		std::iota(origins.begin(), origins.end(), VIndex(0));
+		origins.insert(origins.end(), copySource.begin(), copySource.end());
+	} else {
+		RepairParams params;
+		params.weldVertices = params.dropDegenerateFaces = params.dropDuplicateFaces = params.dropUnreferencedVertices = false;
+		params.threads = 1;
+		RepairResult split = RepairArrays(part.vertices, part.faces, params);
+		if (split.unchanged)
+			return;
+		ASSERT(split.faces.size() == part.faces.size());
+		part.faces = std::move(split.faces);
+		origins = std::move(split.vertexOrigins);
+	}
+	const auto gather = [&origins](auto& values) {
 		if (values.empty())
 			return;
-		std::remove_reference_t<decltype(values)> out(split.vertexOrigins.size());
+		std::remove_reference_t<decltype(values)> out(origins.size());
 		for (size_t v = 0; v < out.size(); ++v)
-			out[v] = values[split.vertexOrigins[v]];
+			out[v] = values[origins[v]];
 		values = std::move(out);
 	};
+	gather(part.vertices);
 	gather(part.bound);
 	gather(part.quadrics);
 	gather(part.lines);
@@ -215,21 +268,25 @@ void SplitPinchedVertices(DecimatorPart& part, bool cut)
 		gather(part.refTolerance);
 		gather(part.refSpent);
 	}
-	part.vertices = std::move(split.vertices);
-	part.faces = std::move(split.faces);
 	if (!cut)
 		return;
 	const size_t numLocal = part.vertices.size();
-	std::vector<uint32_t> count(numLocal, 0);
-	for (const VIndex origin : split.vertexOrigins)
+	std::vector<uint32_t> count(numBefore, 0);
+	for (const VIndex origin : origins)
 		++count[origin];
+	// (a copy of a copy keeps the name the first split gave)
+	const std::vector<VIndex> named = std::move(part.copyOf);
 	part.frozen.resize(numLocal, 0);
 	part.copyOf.assign(numLocal, NO_ID);
-	for (size_t v = 0; v < numLocal; ++v)
-		if (count[split.vertexOrigins[v]] > 1) {
+	for (size_t v = 0; v < numLocal; ++v) {
+		const VIndex origin = origins[v];
+		if (!named.empty() && named[origin] != NO_ID)
+			part.copyOf[v] = named[origin];
+		else if (count[origin] > 1)
+			part.copyOf[v] = origin;
+		if (part.copyOf[v] != NO_ID)
 			part.frozen[v] = 1;
-			part.copyOf[v] = split.vertexOrigins[v];
-		}
+	}
 }
 
 // A part under the distance bound that is its own reference and starts with
@@ -325,6 +382,9 @@ bool DecimatePart(DecimatorPart& part, bool cut, bool phases = false, uint8_t* p
 {
 	uint8_t runs = 0;
 	ASSERT(!phases || (part.distance && !part.shared && part.refVertices.empty() && part.refSpent.empty() && part.seed.empty() && part.ownedHead.empty()));
+	// (most pieces of a large mesh pinch somewhere along their outline)
+	if (cut && !part.frozen.empty())
+		SplitPinchedVertices(part, cut, true);
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		if (attempt == 1)
 			SplitPinchedVertices(part, cut);
