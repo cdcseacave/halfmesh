@@ -15,6 +15,8 @@
 #include <halfmesh/Mesh.h>
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -486,6 +488,53 @@ TEST(HalfMeshTest, TwoTriangles_EdgeFlip)
 	hm.EnumerateHoles(holes);
 	ASSERT_EQ(holes.size(), 1u);
 	EXPECT_EQ(holes[0].size(), 4u);
+}
+
+// The pairs are numbered in the order the walk over the faces first meets
+// their edges, the even half-edge leaving the tail of that corner: also around
+// a vertex of many faces, and whatever the order of the faces.
+TEST(HalfMeshTest, Build_NumbersPairsInFirstEncounterOrder)
+{
+	// two apexes over a rim of 48: vertex 0 and vertex 1 are each on 96 corners
+	const uint32_t rim = 48;
+	std::vector<std::array<uint32_t, 3>> triangles;
+	for (uint32_t i = 0; i < rim; ++i) {
+		triangles.push_back({0u, 2 + i, 2 + (i + 1) % rim});
+		triangles.push_back({1u, 2 + (i + 1) % rim, 2 + i});
+	}
+	std::vector<std::array<uint32_t, 3>> shuffled(triangles.size());
+	for (size_t i = 0; i < triangles.size(); ++i)
+		shuffled[i] = triangles[(i * 37) % triangles.size()];
+	const Mesh m = BuildMesh(rim + 2, shuffled);
+	HalfMesh hm;
+	ASSERT_TRUE(hm.Build(m));
+	std::map<std::pair<uint32_t, uint32_t>, HalfMesh::HIndex> pairs;
+	std::vector<HalfMesh::VIndex> tails;
+	std::vector<HalfMesh::FIndex> ofFace;
+	std::vector<HalfMesh::HIndex> nexts, firstOfFace, atVertex(rim + 2);
+	for (uint32_t f = 0; f < shuffled.size(); ++f) {
+		HalfMesh::HIndex around[3];
+		for (int c = 0; c < 3; ++c) {
+			const uint32_t tail = shuffled[f][c], head = shuffled[f][(c + 1) % 3];
+			const auto [at, created] = pairs.try_emplace({std::min(tail, head), std::max(tail, head)}, static_cast<HalfMesh::HIndex>(tails.size()));
+			if (created) {
+				atVertex[tail] = at->second;
+				tails.insert(tails.end(), {tail, head});
+				ofFace.resize(tails.size());
+				nexts.resize(tails.size());
+			}
+			around[c] = tails[at->second] == tail ? at->second : at->second + 1;
+			ofFace[around[c]] = f;
+		}
+		for (int c = 0; c < 3; ++c)
+			nexts[around[c]] = around[(c + 1) % 3];
+		firstOfFace.push_back(around[0]);
+	}
+	EXPECT_EQ(hm.heVertices, tails);
+	EXPECT_EQ(hm.heFaces, ofFace);
+	EXPECT_EQ(hm.heNexts, nexts);
+	EXPECT_EQ(hm.fHalfedges, firstOfFace);
+	EXPECT_EQ(hm.vHalfedges, atVertex);
 }
 
 // ---------------------------------------------------------------------------

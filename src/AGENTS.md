@@ -11,7 +11,7 @@ quality/invariant bounds in `tests/` (see `tests/AGENTS.md`).
 
 ## TU map
 The `Mesh` class is split across several TUs by concern:
-- `HalfMesh.cpp` — half-edge build/connectivity (flat open-addressing edge pairing),
+- `HalfMesh.cpp` — half-edge build/connectivity (edges paired through the corners listed at their lower vertex),
   parity-agnostic `ConnectBorders`, `EnumerateHoles`, `ConnectedComponents`, edge
   collapse (`ERemove`) + validity predicates, and the in-place face ops `FAdd` /
   `FAddDisk` / `FRemoveBulk` (undo-log rollback, pinch splitting).

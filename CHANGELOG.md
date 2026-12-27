@@ -42,6 +42,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **A half-edge build is faster.** `HalfMesh::Build` found the pair of each
+  edge by probing a hash table at random. It now lists the corners at the
+  lower vertex of their edge, in the order of the walk over the faces, and
+  reads the lists end to end. The structure it builds is the same, index for
+  index, so every result is unchanged; the build takes less time and no more
+  memory. Every operation that builds half-edges gains, hole closing on a
+  large mesh with few holes the most. **Python:** no change.
 - **The distance bound tests input edges whole, and is faster.**
   `ErrorBound::Distance` held the quarter points of every input edge; it now
   follows each input edge at a changed vertex across the faces that replace
