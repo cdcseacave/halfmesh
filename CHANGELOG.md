@@ -42,6 +42,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **The second round of a distance-bounded run in parts gathers the input with
+  less work.** Each chunk of that round is measured against the input under
+  it, which is many times the chunk where the surface is flat. What belongs to
+  it was collected in hash tables and sorted; it is now marked in sets of one
+  bit per vertex and face, which take memory only where the chunk has some and
+  are read back in order. A run on a large mesh is faster, most where flat
+  places keep few faces; the output is the same. **Python:** no change.
 - **A half-edge build is faster.** `HalfMesh::Build` found the pair of each
   edge by probing a hash table at random. It now lists the corners at the
   lower vertex of their edge, in the order of the walk over the faces, and
@@ -127,9 +134,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   collapse was passed this way. **Python:** no change to the interface;
   `bound="distance"` is faster and returns slightly different faces.
 - **The second round of a distance-bounded run in parts sets up faster.** The
-  reference of each chunk is gathered through a flat table, and the last pass
-  runs its islands in parallel from a smaller size on. **Python:** no change
-  to the interface.
+  reference of each chunk is gathered without a node per vertex, and the last
+  pass runs its islands in parallel from a smaller size on. **Python:** no
+  change to the interface.
 - **A bounded run in parts wastes less on a piece that pinches.** Most parts
   of a large mesh touch themselves at a vertex of their outline, which the
   half-edge structure refuses: such a part was built once in vain and then
@@ -149,11 +156,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   surface with many open edges is faster for it, with about as many faces.
   **Python:** no change of interface.
 - **A distance-bounded run sets up and refuses faster.** Each kernel builds
-  its tree over the reference with `TriangleBVH::Split::Morton`, a chunk of the
-  second round whose reference is most of the input gathers it through tables
-  addressed by index, and a candidate that the same input vertex refuses again
-  is refused before the others are measured. A run in parts is faster, most
-  where the mesh keeps few faces. The bound holds as before; the output of a
+  its tree over the reference with `TriangleBVH::Split::Morton`, and a
+  candidate that the same input vertex refuses again is refused before the
+  others are measured. A run in parts is faster, most where the mesh keeps few
+  faces. The bound holds as before; the output of a
   distance-bounded run differs slightly, where two input faces are equally
   near a point. **Python:** no change to the interface;
   `bound="distance"` returns slightly different faces.

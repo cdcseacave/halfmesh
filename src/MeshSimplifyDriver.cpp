@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -80,11 +81,6 @@ constexpr float kFirstShare = 0.125f;
 constexpr float kFirstFree = 0.5f;
 constexpr float kFirstStep = std::numbers::sqrt2_v<float>;
 constexpr unsigned kMostAttempts = 5;
-// The reference of a chunk is gathered through maps addressed by index when a
-// pass has no more chunks than this, and those that run at a time need no more
-// slots than that between them.
-constexpr size_t kWideChunks = 64;
-constexpr size_t kWideSlots = size_t(8) << 20;
 // Under the distance bound, where the first round left no more than one face
 // in this many, a face stands for much of the input and a pass costs by its
 // reference: the passes after the first are then run against the working
@@ -97,30 +93,18 @@ constexpr size_t kSharedShare = 8;
 constexpr size_t kSharedVertices = size_t(1) << 19;
 constexpr size_t kSharedEntries = size_t(16) << 20;
 constexpr VIndex kBorder = NO_ID - 1;
-// a vertex chosen for a reference before it has its index there
-constexpr VIndex kMarked = NO_ID - 1;
 
 double Seconds(std::chrono::steady_clock::time_point since)
 {
 	return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
 }
 
-// The index a chunk gives each vertex it takes from the stage or the input:
-// open addressing, since the reference of a chunk has too many vertices for a
-// node each.
+// The index a chunk gives each vertex it takes from the stage: open addressing.
 class IndexMap
 {
 	public:
-	// With `universe` given every key below it has its own slot: for a map that
-	// comes to hold a good share of them.
-	explicit IndexMap(size_t expected, size_t universe = 0) :
-	    direct(universe > 0)
+	explicit IndexMap(size_t expected)
 	{
-		if (direct) {
-			keys.assign(universe, NO_ID);
-			values.resize(universe);
-			return;
-		}
 		size_t size = 64;
 		while (size < 2 * expected)
 			size *= 2;
@@ -131,7 +115,7 @@ class IndexMap
 	// holds until the next call.
 	VIndex& Emplace(VIndex key, VIndex fresh, bool* added = nullptr)
 	{
-		if (!direct && 2 * (count + 1) > keys.size())
+		if (2 * (count + 1) > keys.size())
 			Grow();
 		const size_t place = Place(key);
 		const bool isNew = keys[place] == NO_ID;
@@ -144,18 +128,10 @@ class IndexMap
 			*added = isNew;
 		return values[place];
 	}
-	VIndex At(VIndex key) const
-	{
-		const size_t place = Place(key);
-		ASSERT(keys[place] == key);
-		return values[place];
-	}
 
 	private:
 	size_t Place(VIndex key) const
 	{
-		if (direct)
-			return key;
 		const size_t mask = keys.size() - 1;
 		size_t place = (key * 0x9E3779B1u) & mask;
 		while (keys[place] != NO_ID && keys[place] != key)
@@ -172,7 +148,75 @@ class IndexMap
 	}
 	std::vector<VIndex> keys, values;
 	size_t count{0};
-	bool direct{false};
+};
+
+// The vertices or the faces of the input that a chunk has in its reference, a
+// bit each: a face on a flat place stands for so much of the input that a map
+// with an entry each leaves the cache. The bits are in blocks that are there
+// once something in them is: a chunk is not to pay for the input elsewhere.
+class IndexSet
+{
+	public:
+	explicit IndexSet(size_t universe) :
+	    blockOf((universe + kBlockIds - 1) / kBlockIds, NO_ID) {}
+	// whether it is new
+	bool Add(uint32_t id)
+	{
+		uint32_t& block = blockOf[id / kBlockIds];
+		if (block == NO_ID) {
+			block = static_cast<uint32_t>(blocks.size());
+			blocks.emplace_back();
+		}
+		uint64_t& word = blocks[block].words[id % kBlockIds / 64];
+		const uint64_t bit = uint64_t(1) << (id % 64);
+		const bool isNew = !(word & bit);
+		word |= bit;
+		return isNew;
+	}
+	// in ascending order
+	template <class Fn>
+	void ForEach(Fn&& fn) const
+	{
+		for (size_t b = 0; b < blockOf.size(); ++b) {
+			if (blockOf[b] == NO_ID)
+				continue;
+			const Block& block = blocks[blockOf[b]];
+			for (uint32_t w = 0; w < kBlockWords; ++w)
+				for (uint64_t word = block.words[w]; word != 0; word &= word - 1)
+					fn(static_cast<uint32_t>(b * kBlockIds + w * 64 + std::countr_zero(word)));
+		}
+	}
+	// Once all are in: how many there are, and a place for each, Rank(), which
+	// follows the blocks as they came and not the ids.
+	size_t Count()
+	{
+		uint32_t count = 0;
+		for (Block& block : blocks)
+			for (uint32_t w = 0; w < kBlockWords; ++w) {
+				block.before[w] = count;
+				count += std::popcount(block.words[w]);
+			}
+		return count;
+	}
+	uint32_t Rank(uint32_t id) const
+	{
+		ASSERT(blockOf[id / kBlockIds] != NO_ID);
+		const Block& block = blocks[blockOf[id / kBlockIds]];
+		const uint32_t w = id % kBlockIds / 64;
+		const uint64_t bit = uint64_t(1) << (id % 64);
+		ASSERT(block.words[w] & bit);
+		return block.before[w] + std::popcount(block.words[w] & (bit - 1));
+	}
+
+	private:
+	static constexpr uint32_t kBlockIds = 4096, kBlockWords = kBlockIds / 64;
+	struct Block
+	{
+		std::array<uint64_t, kBlockWords> words{};
+		std::array<uint32_t, kBlockWords> before{};
+	};
+	std::vector<uint32_t> blockOf;
+	std::vector<Block> blocks;
 };
 
 // Spread the low kCellBits bits of x so that two zero bits follow each.
@@ -1389,11 +1433,6 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			(first ? result.numChunks : result.numJointChunks) += static_cast<unsigned>(chunks.size());
 #endif
 			const size_t numChunks = chunks.size();
-			// A few chunks of a mesh that keeps few faces each have most of the
-			// input for a reference: they share it when it is there, and else
-			// their maps go by index, when the chunks that run at a time can
-			// afford one slot per vertex and face.
-			const bool wide = distance && numChunks <= kWideChunks && (numVertices + numFaces) * std::min<size_t>(numChunks, pool.get_thread_count()) <= kWideSlots;
 			const bool shares = shared && numChunks * numVertices <= kSharedEntries;
 			bool prepares = distance && first && chunked && numVertices <= kSharedVertices && numStageFaces * kSharedShare <= numFaces;
 #ifdef HALFMESH_TEST_HOOKS
@@ -1573,12 +1612,10 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					// face each descends from, which lies near it also when it holds
 					// no vertex; then two more rings, since a face is measured against
 					// what lies next to it too. In the order of the working input.
-					IndexMap refLocal(4 * numLocal, wide ? numVertices : 0);
+					IndexSet refSet(numVertices);
 					std::vector<VIndex> frontier;
 					const auto Mark = [&](VIndex v) {
-						bool added;
-						refLocal.Emplace(v, kMarked, &added);
-						if (added)
+						if (refSet.Add(v))
 							frontier.push_back(v);
 					};
 					for (size_t i = 0; i < numLocal; ++i)
@@ -1590,48 +1627,45 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						for (VIndex r = stage.ownedHead[f]; r != NO_ID; r = ownedNext[r])
 							Mark(r);
 					}
+					// a face is listed by the first of its vertices to get here
+					IndexSet listed(numFaces);
 					std::vector<FIndex> taken;
-					{
-						// a face is listed by the first of its vertices to get here
-						IndexMap listed(8 * numLocal, wide ? numFaces : 0);
-						for (size_t ring = 0, known = 0; ring < 3; ++ring) {
-							// (the ends of the edges that pass over its faces: the
-							// vertices alone, with a face each to come by)
-							if (ring == 2)
-								for (const FIndex f : part.faceId)
-									for (uint32_t t = stage.throughHead[f]; t != NO_ID; t = stage.throughPool[t].next) {
-										Mark(stage.throughPool[t].ra);
-										Mark(stage.throughPool[t].rb);
-									}
-							for (const VIndex v : frontier)
-								for (FIndex at = atStart[v]; at < atStart[v + 1]; ++at) {
-									bool added;
-									listed.Emplace(atFaces[at], 0, &added);
-									if (added)
-										taken.push_back(atFaces[at]);
+					for (size_t ring = 0; ring < 3; ++ring) {
+						// (the ends of the edges that pass over its faces: the
+						// vertices alone, with a face each to come by)
+						if (ring == 2)
+							for (const FIndex f : part.faceId)
+								for (uint32_t t = stage.throughHead[f]; t != NO_ID; t = stage.throughPool[t].next) {
+									Mark(stage.throughPool[t].ra);
+									Mark(stage.throughPool[t].rb);
 								}
-							frontier.clear();
-							for (; ring < 2 && known < taken.size(); ++known)
-								for (int c = 0; c < 3; ++c)
-									Mark(faces[taken[known]][c]);
-						}
+						taken.clear();
+						for (const VIndex v : frontier)
+							for (FIndex at = atStart[v]; at < atStart[v + 1]; ++at)
+								if (listed.Add(atFaces[at]))
+									taken.push_back(atFaces[at]);
+						frontier.clear();
+						for (const FIndex f : taken)
+							for (int c = 0; c < 3; ++c)
+								Mark(faces[f][c]);
 					}
-					std::sort(taken.begin(), taken.end());
-					std::vector<VIndex> refGlobal;
-					for (const FIndex f : taken) {
+					// the vertices in the order the faces name them
+					std::vector<VIndex> refGlobal, refOrder(refSet.Count(), NO_ID);
+					refGlobal.reserve(refOrder.size());
+					part.refFaces.reserve(listed.Count());
+					const auto RefLocal = [&](VIndex v) { return refOrder[refSet.Rank(v)]; };
+					listed.ForEach([&](FIndex f) {
 						Face face = faces[f];
 						for (int c = 0; c < 3; ++c) {
-							// (a vertex of the last ring is met here first)
-							VIndex& index = refLocal.Emplace(face[c], kMarked);
-							if (index == kMarked) {
+							VIndex& index = refOrder[refSet.Rank(face[c])];
+							if (index == NO_ID) {
 								index = static_cast<VIndex>(refGlobal.size());
 								refGlobal.push_back(face[c]);
 							}
 							face[c] = index;
 						}
 						part.refFaces.push_back(face);
-					}
-					taken = std::vector<FIndex>();
+					});
 					const size_t numRef = refGlobal.size();
 					part.refId = refGlobal;
 					part.refVertices.resize(numRef);
@@ -1648,7 +1682,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					part.refIndex.resize(numLocal);
 					for (size_t i = 0; i < numLocal; ++i) {
 						const VIndex origin = stage.origin[part.vertexId[i]];
-						part.refIndex[i] = origin != NO_ID ? refLocal.At(origin) : NO_ID;
+						part.refIndex[i] = origin != NO_ID ? RefLocal(origin) : NO_ID;
 					}
 					part.ownedHead.resize(part.faceId.size());
 					part.faceError.resize(part.faceId.size());
@@ -1656,14 +1690,14 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						// the list of the face, in the indices of this reference
 						uint32_t head = NO_ID;
 						for (VIndex r = stage.ownedHead[part.faceId[i]]; r != NO_ID; r = ownedNext[r]) {
-							const uint32_t sample = refLocal.At(r);
+							const uint32_t sample = RefLocal(r);
 							part.ownedNext[sample] = head;
 							head = sample;
 						}
 						part.ownedHead[i] = head;
 						part.faceError[i] = stage.faceError[part.faceId[i]];
 					}
-					TakeThrough(part, [&refLocal](VIndex id) { return refLocal.At(id); });
+					TakeThrough(part, [&RefLocal](VIndex id) { return RefLocal(id); });
 					TakeOutline(part, k);
 					part.refHolder.resize(numRef);
 					for (size_t r = 0; r < numRef; ++r)
