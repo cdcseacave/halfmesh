@@ -382,6 +382,7 @@ bool DecimateInPhases(DecimatorPart& part, uint8_t& runs, bool& refused)
 		second.targetFaces = part.targetFaces;
 		second.distance = true;
 		second.unmeasured = true;
+		second.wholeFaces = part.wholeFaces;
 		second.refVertices = part.vertices;
 		second.refFaces = part.faces;
 		second.refId = part.vertexId;
@@ -690,6 +691,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		part.maxStep = params.maxStep > 0 ? params.maxStep : 0.f;
 		part.regularize = params.regularize > 0 ? params.regularize : 0.f;
 		part.distance = distance;
+		part.wholeFaces = distance && params.wholeFaces;
 	};
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only: SimplifyArraysResult::numEdgePointsAdrift for a mesh
@@ -975,6 +977,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		result.numOutlineExits = part.numExits;
 		result.numTurnedFaces = part.numTurned;
 		result.numWholeFaces = part.numWhole;
+		result.numFollowedFaces = part.numFacesFollowed;
+		result.numCutFaces = part.numFacesCut;
 #endif
 		stage.error = std::move(part.error);
 		stage.faceError = std::move(part.faceError);
@@ -1160,6 +1164,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			result.numThroughEdges += part.numThrough;
 			result.numTurnedFaces += part.numTurned;
 			result.numWholeFaces += part.numWhole;
+			result.numFollowedFaces += part.numFacesFollowed;
+			result.numCutFaces += part.numFacesCut;
 #endif
 		}
 		size_t numSeeds = 0;
@@ -1541,6 +1547,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					shared->at = &atFaces;
 					shared->ownedNext = &ownedNext;
 					shared->holder = &holderOf;
+					shared->wholeFaces = distance && params.wholeFaces;
 					detail::PrepareSharedReference(*shared);
 					return;
 				}
@@ -1751,6 +1758,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				result.numThroughEdges += part.numThrough;
 				result.numTurnedFaces += part.numTurned;
 				result.numWholeFaces += part.numWhole;
+				result.numFollowedFaces += part.numFacesFollowed;
+				result.numCutFaces += part.numFacesCut;
 #endif
 				// the survivors go back into the slots their ids name; an outline
 				// vertex did not change, and may be there twice

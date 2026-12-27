@@ -539,8 +539,8 @@ void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result)
 			return;
 		}
 		const SimplifyParams defaults;
-		if (params.maxNormalChange != defaults.maxNormalChange || params.minAngle != defaults.minAngle || params.maxStep != defaults.maxStep || params.regularize != defaults.regularize || params.threads != defaults.threads)
-			REPORT_WARNING("Simplify: maxNormalChange, minAngle, maxStep, regularize and threads apply only with a bound or a lock; ignored");
+		if (params.maxNormalChange != defaults.maxNormalChange || params.minAngle != defaults.minAngle || params.maxStep != defaults.maxStep || params.wholeFaces || params.regularize != defaults.regularize || params.threads != defaults.threads)
+			REPORT_WARNING("Simplify: maxNormalChange, minAngle, maxStep, wholeFaces, regularize and threads apply only with a bound or a lock; ignored");
 		Simplify(params.target);
 		return;
 	}

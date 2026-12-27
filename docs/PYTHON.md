@@ -127,7 +127,7 @@ other value raises `ValueError`.
 smoothing/less noise at the cost of more (recoverable) surface flattening.
 `iterations <= 0` raises `ValueError`.
 
-### `simplify(vertices, faces, target=1.0, aggressiveness=0.0, vertex_max_error=None, *, locked=None, lock_boundary=False, lock_boundary_mask=None, bound="quadric", vertex_error=None, min_angle=5.0, max_normal_change=75.0, max_step=0.0, regularize=1e-3, threads=0, reference_vertices=None, reference_faces=None, reference_max_error=None, on_non_manifold="repair", return_info=False) -> (v, f) | (v, f, vertex_max_error) | (v, f, info)`
+### `simplify(vertices, faces, target=1.0, aggressiveness=0.0, vertex_max_error=None, *, locked=None, lock_boundary=False, lock_boundary_mask=None, bound="quadric", vertex_error=None, min_angle=5.0, max_normal_change=75.0, max_step=0.0, whole_faces=False, regularize=1e-3, threads=0, reference_vertices=None, reference_faces=None, reference_max_error=None, on_non_manifold="repair", return_info=False) -> (v, f) | (v, f, vertex_max_error) | (v, f, info)`
 
 QEM (quadric error metric) edge-collapse decimation. `target` is
 **dual-magnitude**:
@@ -204,7 +204,8 @@ Notes:
   vertex of an open input edge lies over the face, such an edge passes over
   it, or nothing of the input lies under its middle): there the face may reach
   past the end while other sheets still cover its edges. The inside of any other new
-  face and the inside of an input face are not measured. Each vertex is held to
+  face is not measured unless `whole_faces` is set (below), and the inside of an
+  input face is not measured. Each vertex is held to
   the smallest bound among its own and its neighbors'. A run without
   `vertex_error` or a reference begins each part under the quadric bound, at
   about a third of each tolerance with the collapses near that limit held to
@@ -267,6 +268,16 @@ not read, and passing one of them off its default raises `ValueError`.
   sum: the largest errors get smaller, for some more faces, and are still not
   bounded (`bound="distance"` bounds them, and raises `ValueError` when given
   a `max_step`).
+- `whole_faces` (`bound="distance"` only; with another bound it raises
+  `ValueError`): every face a collapse changes is shown within the bound of
+  the input all over, not along its edges alone. Without it, on a body a few
+  tolerances thick a run of collapses can fold the body nearly flat and leave
+  a face that cuts through its inside: the edges of the face and the input
+  around it are within the bound, the middle of the face is not. With it the
+  input is followed under each new face from triangle to triangle, and a face
+  it cannot be followed under is cut in pieces that are measured. The inside
+  of an input face is still not measured against the output. It takes longer
+  and keeps a few more faces.
 - `regularize` (finite, `>= 0`): weight of a term that places a merged vertex
   near its edge where the planes leave it free, as on flat ground. The bound is
   tested without it.
@@ -320,7 +331,7 @@ applies to a call with `vertex_max_error` or a lock, and a non-zero value raises
 `float32` / `uint32` C-contiguous input in place, without a copy: do not write
 to it from another thread during the call. The returned arrays own the result.
 
-### `decimate_piece(vertices, faces, vertex_max_error, *, locked=None, lock_boundary=False, lock_boundary_mask=None, bound="quadric", vertex_error=None, min_angle=5.0, max_normal_change=75.0, max_step=0.0, regularize=1e-3, threads=0, close_holes=True, max_hole_edges=30, max_perimeter=None, max_diameter=None, exclude=None, only=None, fill="refine_fair", min_component_faces=0, min_component_area=None, keep=None, reference_vertices=None, reference_faces=None, reference_max_error=None, return_info=False) -> (v, f, vertex_max_error) | (v, f, info)`
+### `decimate_piece(vertices, faces, vertex_max_error, *, locked=None, lock_boundary=False, lock_boundary_mask=None, bound="quadric", vertex_error=None, min_angle=5.0, max_normal_change=75.0, max_step=0.0, whole_faces=False, regularize=1e-3, threads=0, close_holes=True, max_hole_edges=30, max_perimeter=None, max_diameter=None, exclude=None, only=None, fill="refine_fair", min_component_faces=0, min_component_area=None, keep=None, reference_vertices=None, reference_faces=None, reference_max_error=None, return_info=False) -> (v, f, vertex_max_error) | (v, f, info)`
 
 The post-process of one piece of a larger mesh (a tile) in one call: `repair`,
 `close_holes`, `remove_small_components` and the bounded `simplify`, in that
@@ -334,7 +345,7 @@ vertices through the stages:
 
 - `vertex_max_error`, `vertex_error`, `locked`, `lock_boundary`,
   `lock_boundary_mask`, `bound`, `min_angle`, `max_normal_change`, `max_step`,
-  `regularize` and `threads`: as in `simplify`. `threads` bounds the repair, the hole
+  `whole_faces`, `regularize` and `threads`: as in `simplify`. `threads` bounds the repair, the hole
   filling and the decimation.
 - `reference_vertices`, `reference_faces`, `reference_max_error`: as in
   `simplify`. The fill of a hole closed here is not in the reference: it joins
@@ -353,7 +364,7 @@ A vertex a hole fill adds takes the smallest positive bound of its hole's rim
 `vertex_error`, `max_error`, `holes_closed` and `components_removed`. Bad
 arguments raise `ValueError`.
 
-### `finish_seam(vertices, faces, vertex_max_error, *, vertex_error=None, held=None, bound="quadric", max_hole_edges=30, max_perimeter=None, max_diameter=None, fill="refine_fair", min_angle=5.0, max_normal_change=75.0, max_step=0.0, regularize=1e-3, threads=0, reference_vertices=None, reference_faces=None, reference_max_error=None, return_info=False) -> (v, f, vertex_max_error) | (v, f, info)`
+### `finish_seam(vertices, faces, vertex_max_error, *, vertex_error=None, held=None, bound="quadric", max_hole_edges=30, max_perimeter=None, max_diameter=None, fill="refine_fair", min_angle=5.0, max_normal_change=75.0, max_step=0.0, whole_faces=False, regularize=1e-3, threads=0, reference_vertices=None, reference_faces=None, reference_max_error=None, return_info=False) -> (v, f, vertex_max_error) | (v, f, info)`
 
 Finish the seam of pieces that were decimated with their shared cut locked: pass
 the strip of faces around the cut, welded along it, and the cut is decimated

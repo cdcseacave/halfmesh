@@ -70,6 +70,14 @@ The `Mesh` class is split across several TUs by concern:
   vertex leaves its input place only while that place stays near the new faces.
   That phase also runs with `maxStep`, for the collapses beyond `stepAbove` of the
   bound alone: the strays the whole measurement would find come from those.
+  With `wholeFaces` a face a collapse changes is shown within the tolerance all
+  over (`WholeWithin`): the reference is followed under it from triangle to
+  triangle across every edge that passes over it (`FollowUnder`), each triangle
+  within its tolerance of the plane of the face where it lies over it, and
+  counted around the middle of the face; a band along the sides, as deep as a
+  border of what was followed comes, goes with the sides. A face that does not
+  show is cut in pieces (`PiecesWithin`). `faceError` then bounds the whole face,
+  which is what the `HeightGap` pass takes it for.
   A part given a reference and no record of how it lies against it (`unmeasured`)
   is measured whole before any collapse (`DistanceBound::Adopt`): each reference
   vertex goes to the nearest face, each reference edge and each edge of the part is

@@ -99,8 +99,8 @@ enum class ErrorBound : uint8_t {
 // What Simplify may collapse and when it stops. The per-vertex arrays have one
 // entry per input vertex; on input that needs the implicit repair a copy of a
 // split vertex takes its source's entries. Through Mesh::Simplify,
-// maxNormalChange, minAngle, maxStep, regularize and threads apply only with a
-// bound or a lock.
+// maxNormalChange, minAngle, maxStep, wholeFaces, regularize and threads apply
+// only with a bound or a lock.
 struct SimplifyParams
 {
 	// faces to keep: in (0,1) a fraction of the input, > 1 a count, 1 no face
@@ -162,6 +162,14 @@ struct SimplifyParams
 	// of some faces, and are still not bounded. ErrorBound::Distance bounds
 	// them.
 	float maxStep{0};
+	// Distance bound only: every face a collapse changes is shown within the
+	// bound of the input all over. Without it a new face is measured along
+	// its edges, and whole only at an open edge where the input ends under
+	// it: on a body a few tolerances thick a face can then cut through the
+	// inside, further from the input than the bound while its edges and the
+	// input around it are within it. It takes longer and keeps a few more
+	// faces.
+	bool wholeFaces{false};
 	// Weight of the regularizer against one face plane; 0 disables. It adds to
 	// each vertex the squared distance to the line through it along its normal,
 	// so that where the surface is flat and the planes say nothing, short edges
@@ -245,6 +253,9 @@ struct SimplifyArraysResult
 	// found turned against the input, and how many of those the input ended
 	// under, which were tested whole
 	size_t numTurnedFaces{0}, numWholeFaces{0};
+	// test builds only, distance bound with SimplifyParams::wholeFaces: the
+	// faces the input was followed under, and those cut in pieces instead
+	size_t numFollowedFaces{0}, numCutFaces{0};
 	// test builds only, distance bound, with SimplifyParams::checkEdgeRecordsForTest:
 	// the points sampled on input edges further than the tolerance from every
 	// face that holds an end of the edge or has it on record; with a reference

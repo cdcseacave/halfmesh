@@ -113,6 +113,7 @@ def test_simplify_info_reports_spent_error_only_with_a_bound():
         (dict(max_step=-1.0), "max_step"),
         (dict(max_step=float("inf")), "max_step"),
         (dict(max_step=1.0, bound="distance"), "max_step limits a collapse under bound='quadric'"),
+        (dict(whole_faces=True), "whole_faces holds the inside of each new face"),
     ],
 )
 def test_simplify_rejects_bad_bound_arguments(kwargs, match):
@@ -187,6 +188,24 @@ def test_simplify_max_step_shortens_the_tail_of_the_quadric_bound():
     assert len(plain[1]) < len(limited[1]) < len(f) // 2
     assert _distance_to_surface(v, *limited).max() < _distance_to_surface(v, *plain).max()
     assert np.array_equal(hm.simplify(v, f, vertex_max_error=bound, max_step=0.0)[1], plain[1])
+
+
+def test_simplify_whole_faces_holds_the_inside_of_each_face():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    plain = hm.simplify(v, f, vertex_max_error=bound, bound="distance")[:2]
+    ov, of, info = hm.simplify(v, f, vertex_max_error=bound, bound="distance", whole_faces=True, return_info=True)
+    # each face is measured all over: that refuses a few collapses the edges alone let through
+    assert len(plain[1]) < len(of) < len(f) // 2
+    steps = 8
+    weights = np.array([(i, j, steps - i - j) for i in range(steps + 1) for j in range(steps + 1 - i)], np.float64) / steps
+    points = np.einsum("sk,fkc->fsc", weights, ov[of].astype(np.float64)).reshape(-1, 3)
+    limit = np.sqrt(1e-5) * 1.001
+    assert _distance_to_surface(points, v, f).max() <= limit
+    assert _distance_to_surface(v, ov, of).max() <= limit
+    assert 0 < info["max_error"] <= 1
+    assert (info["vertex_error"] <= 1e-5 * 1.001).all()
+    assert np.array_equal(hm.simplify(v, f, vertex_max_error=bound, bound="distance", whole_faces=False)[1], plain[1])
 
 
 def test_simplify_regularizer_decides_where_flat_ground_has_no_optimum():

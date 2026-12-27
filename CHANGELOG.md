@@ -9,6 +9,18 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **The distance bound can hold the inside of every new face.**
+  `ErrorBound::Distance` measures a new face along its edges, and whole only
+  at an open edge where the input ends under it. On a body a few tolerances
+  thick a run of collapses can then fold the body nearly flat and leave a face
+  that cuts through its inside, further from the input than the bound while
+  its edges and the input around it are within it. With
+  `SimplifyParams::wholeFaces` (off by default) every face a collapse changes
+  is shown within the bound all over: the input is followed under the face
+  from triangle to triangle, and a face it cannot be followed under is cut in
+  pieces that are measured. It takes longer and keeps a few more faces.
+  **Python:** `simplify()`, `decimate_piece()` and `finish_seam()` take
+  `whole_faces`; with a bound other than `"distance"` it raises `ValueError`.
 - **A later distance-bounded pass can be measured against the first input.**
   `SimplifyParams::referenceVertices`, `referenceFaces` and
   `referenceMaxError` give the surface the distances are measured against in

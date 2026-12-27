@@ -1716,6 +1716,66 @@ TEST(SimplifyDistance, AFaceIsTestedWholeWhereTheInputEndsUnderIt)
 	EXPECT_TRUE(mesh.ValidateHalfMesh());
 }
 
+// SimplifyParams::wholeFaces: the inside of every face is within the bound of
+// the input too. Without it a face can cut through a body a few tolerances
+// thick, with its edges and the input around it within the bound.
+TEST(SimplifyDistance, WholeFacesHoldTheInsideOfEachFace)
+{
+	const std::string path = TestMeshPath();
+	if (!std::filesystem::exists(path))
+		GTEST_SKIP() << "tests/data/mesh.ply not found at: " << path;
+	Mesh input;
+	ASSERT_TRUE(input.Load(path));
+	std::vector<float> lengths;
+	for (const Mesh::Face& face : input.faces)
+		for (int c = 0; c < 3; ++c)
+			lengths.push_back((input.vertices[face[c]] - input.vertices[face[(c + 1) % 3]]).norm());
+	std::nth_element(lengths.begin(), lengths.begin() + lengths.size() / 2, lengths.end());
+	const float tolerance = 2 * lengths[lengths.size() / 2];
+	const std::vector<float> bound(input.vertices.size(), tolerance * tolerance);
+	const TriangleBVH bvh(input);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	// the furthest point of a grid over each face of the output from the input
+	const auto Furthest = [&](const SimplifyArraysResult& output) {
+		const int steps = 16;
+		double furthest = 0;
+		for (const Mesh::Face& face : output.faces)
+			for (int i = 0; i <= steps; ++i)
+				for (int j = 0; i + j <= steps; ++j) {
+					const Mesh::Vertex p = (output.vertices[face[0]] * static_cast<float>(i) + output.vertices[face[1]] * static_cast<float>(j) + output.vertices[face[2]] * static_cast<float>(steps - i - j)) / static_cast<float>(steps);
+					furthest = std::max(furthest, static_cast<double>(bvh.NearestPoint(p).dist));
+				}
+		return furthest;
+	};
+	const SimplifyArraysResult plain = SimplifyArrays(input.vertices, input.faces, params);
+	params.wholeFaces = true;
+	const SimplifyArraysResult whole = SimplifyArrays(input.vertices, input.faces, params);
+	// what the option is for: on this mesh the edges alone leave a face out
+	EXPECT_GT(Furthest(plain), tolerance * 1.05);
+	EXPECT_LE(Furthest(whole), tolerance * 1.001);
+	EXPECT_EQ(plain.numFollowedFaces, 0u);
+	// most faces have the input straight under them; the rest are cut in pieces
+	EXPECT_GT(whole.numFollowedFaces, whole.faces.size());
+	EXPECT_GT(whole.numCutFaces, 0u);
+	EXPECT_LT(whole.numCutFaces, whole.numFollowedFaces);
+	EXPECT_GE(whole.faces.size(), plain.faces.size());
+	EXPECT_LT(whole.faces.size(), plain.faces.size() + plain.faces.size() / 20);
+	EXPECT_LE(whole.maxError, 1.f);
+	Mesh mesh;
+	mesh.vertices = whole.vertices;
+	mesh.faces = whole.faces;
+	EXPECT_LE(DeviationFrom(input, mesh).vertices, tolerance * 1.001);
+	EXPECT_TRUE(mesh.BuildHalfEdges());
+	EXPECT_TRUE(mesh.ValidateHalfMesh());
+	// the parts and their borders decide the same for any thread count
+	params.threads = 1;
+	const SimplifyArraysResult serial = SimplifyArrays(input.vertices, input.faces, params);
+	EXPECT_EQ(serial.faces.size(), whole.faces.size());
+	EXPECT_TRUE(std::equal(serial.vertices.begin(), serial.vertices.end(), whole.vertices.begin(), whole.vertices.end()));
+}
+
 // The quadric bound does not hold the distance: the distance bound is what
 // makes the difference, at the price of some faces.
 TEST(SimplifyDistance, HoldsWhereTheQuadricBoundDoesNot)

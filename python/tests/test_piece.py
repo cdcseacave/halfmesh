@@ -111,6 +111,7 @@ def test_decimate_piece_distance_bound_and_locked_everything():
         (dict(regularize=-1.0), "regularize"),
         (dict(max_step=-1.0), "max_step"),
         (dict(max_step=1.0, bound="distance"), "max_step limits a collapse under bound='quadric'"),
+        (dict(whole_faces=True), "whole_faces holds the inside of each new face"),
     ],
 )
 def test_decimate_piece_rejects_bad_arguments(kwargs, match):
@@ -295,6 +296,18 @@ def test_piece_calls_pass_max_step_on_to_the_decimation():
     assert np.array_equal(pv, sv) and np.array_equal(pf, sf)
     assert len(pf) > len(hm.decimate_piece(v, f, bound, close_holes=False)[1])
     assert np.array_equal(hm.finish_seam(v, f, bound, max_step=1.0, max_hole_edges=0)[1], pf)
+
+
+def test_piece_calls_pass_whole_faces_on_to_the_decimation():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    sv, sf = hm.simplify(v, f, vertex_max_error=bound, bound="distance", whole_faces=True)[:2]
+    pv, pf = hm.decimate_piece(v, f, bound, bound="distance", whole_faces=True, close_holes=False)[:2]
+    assert np.array_equal(pv, sv) and np.array_equal(pf, sf)
+    assert len(pf) > len(hm.decimate_piece(v, f, bound, bound="distance", close_holes=False)[1])
+    assert np.array_equal(hm.finish_seam(v, f, bound, bound="distance", whole_faces=True, max_hole_edges=0)[1], pf)
+    with pytest.raises(ValueError, match="whole_faces holds the inside of each new face"):
+        hm.finish_seam(v, f, bound, whole_faces=True)
 
 
 def test_decimate_piece_does_not_weld_coincident_vertices():

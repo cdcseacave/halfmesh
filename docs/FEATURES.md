@@ -497,8 +497,9 @@ no vertex moved; `repair = false` refuses such input instead).
   of its corners is tested whole where the input ends under it (a vertex of an
   open input edge lies over the face, such an edge passes over it, or nothing
   of the input lies under its middle): there the face may reach past the end
-  while other sheets still cover its edges. The inside of any other new face and the
-  inside of an input face are not measured. Each vertex is held to the smallest
+  while other sheets still cover its edges. The inside of any other new face is
+  not measured unless `wholeFaces` is set (below), and the inside of an input
+  face is not measured. Each vertex is held to the smallest
   bound among its own and its neighbours'. A collapse is passed without a
   measurement when the faces before it and after it lie closer together than
   what the faces before it have left of the bound: both surfaces are then
@@ -536,6 +537,20 @@ no vertex moved; `repair = false` refuses such input instead).
   smallest new angle is below the limit and below the smallest angle of the
   faces it replaces. `regularize` (1e-3) places a merged vertex near its edge
   where the planes leave it free; the bound is tested without it.
+- `wholeFaces` (off by default), `ErrorBound::Distance` only: every face a
+  collapse changes is shown within the bound of the input all over, not along
+  its edges alone. Without it, on a body a few tolerances thick a run of
+  collapses can fold the body nearly flat and leave a face that cuts through
+  its inside: the edges of the face and the input around it are within the
+  bound, the middle of the face is not. With it the input is followed under
+  each new face from triangle to triangle. Where every point of the face has
+  an input triangle straight over or under it, within the bound of the plane
+  of the face, the face is within the bound; a band along its edges goes with
+  the edges, as wide as they leave of the bound. A face this does not show
+  (the input ends or folds under it, or leaves the bound there while another
+  part of it is near) is cut in pieces that are measured, and the collapse is
+  refused when that fails too. The inside of an input face is still not
+  measured against the output. It takes longer and keeps a few more faces.
 - `maxStep` (0 = no limit), `ErrorBound::Quadric` only: the furthest one
   collapse may move the surface, in tolerances (the square root of the smaller
   bound of its two vertices). The quadric bound holds a mean over the planes a

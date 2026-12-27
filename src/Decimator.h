@@ -46,6 +46,11 @@ struct SharedReference
 	// in, with DecimatorPart::outlineEdges: per vertex who held it when the
 	// pass began, as DecimatorPart::refHolder has it
 	const std::vector<uint32_t>* holder{nullptr};
+	// in: a part will run with DecimatorPart::wholeFaces. `across` is then
+	// set by PrepareSharedReference(): the face across each side of each
+	// face, NO_ID where the side has no single face running the other way
+	bool wholeFaces{false};
+	std::vector<uint32_t> across;
 };
 void PrepareSharedReference(SharedReference& shared);
 
@@ -201,6 +206,12 @@ struct DecimatorPart
 	// place in `offending`, and the part is not to be used again.
 	bool unmeasured{false};
 	std::vector<uint32_t> offending;
+	// Distance bound: a face a collapse changes is shown within the tolerance
+	// of the reference all over, not along its sides alone, and `faceError`
+	// then bounds the whole face. Under each such face the reference is
+	// followed from triangle to triangle; one it cannot be followed under is
+	// cut in pieces that are measured.
+	bool wholeFaces{false};
 	// With a reference and the lists given (`ownedHead`, `ownedNext`) and no
 	// record of the reference edges that pass over a face without an end on
 	// it: before any collapse each edge with an end the part holds is followed
@@ -228,6 +239,9 @@ struct DecimatorPart
 	// was found turned against the reference, and how many of those the
 	// reference ended under, which were tested whole
 	size_t numTurned{0}, numWhole{0};
+	// out, distance bound, test builds only, with `wholeFaces`: the faces
+	// the reference was followed under, and those cut in pieces instead
+	size_t numFacesFollowed{0}, numFacesCut{0};
 	// out, distance bound, test builds only: the times a collapse was measured
 	size_t numMeasured{0};
 #endif
