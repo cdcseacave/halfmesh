@@ -209,8 +209,9 @@ Notes:
   `vertex_error` or a reference begins each part under the quadric bound, at
   about a third of each tolerance with the collapses near that limit held to
   half the tolerance a step, and measures the result whole in the same way
-  before it goes on collapse by collapse. It keeps more faces and takes several
-  times longer.
+  before it goes on collapse by collapse. A collapse whose best point lies a
+  tolerance or more off the faces around it, in the mean, is not tried. It
+  keeps more faces and takes several times longer.
 
 #### Spending one bound over several passes
 

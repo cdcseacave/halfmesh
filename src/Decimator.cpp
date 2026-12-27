@@ -533,6 +533,7 @@ class DistanceBound
 		passes.clear();
 #ifdef HALFMESH_TEST_HOOKS
 		passed = false;
+		++part.numMeasured;
 #endif
 		ratio = 0;
 		leastSeen = std::numeric_limits<float>::max();
@@ -2727,8 +2728,10 @@ bool Decimate(DecimatorPart& part)
 		// a vertex on an open edge leaves only along that edge
 		if (candidate.removed != math::NO_ID && halfMesh.VIsBoundary(candidate.removed) && !halfMesh.EIsBoundary(iE))
 			return candidate;
-		// the distance bound is tested when the edge is popped
-		candidate.valid = distanceBound || WithinBound(planes, regularized ? static_cast<EdgeCost>(planes * candidate.point) : candidate.cost, bound);
+		// The distance bound is tested when the edge is popped. Its quadrics are
+		// those of the faces as they are: a point a tolerance off them in the
+		// mean is one that test hardly ever takes, and it is not asked.
+		candidate.valid = WithinBound(planes, regularized ? static_cast<EdgeCost>(planes * candidate.point) : candidate.cost, bound);
 		return candidate;
 	};
 	// the largest cosine of a triangle's corners: its smallest angle

@@ -487,6 +487,39 @@ TEST(InternalsTest, AnUnmeasuredPartIsMeasuredAgainstItsReference)
 	}
 }
 
+// Under the distance bound the quadrics are those of the faces as they are. A
+// candidate whose best point is a tolerance off them in the mean is left out
+// before the measured test, which a gentler surface still gets.
+TEST(InternalsTest, ACandidateFarFromItsPlanesIsNotMeasured)
+{
+	const int n = 12;
+	const float tolerance = 0.05f;
+	// (the two ends of every edge, the diagonals too, at different heights)
+	const float levels[2][2] = {{1.f, -1.f}, {-1.f / 3, 1.f / 3}};
+	const auto Run = [&](float height) {
+		halfmesh::detail::DecimatorPart part = GridPart(n, tolerance * tolerance);
+		for (int y = 0; y <= n; ++y)
+			for (int x = 0; x <= n; ++x)
+				part.vertices[y * (n + 1) + x].z() = height * levels[y % 2][x % 2];
+		part.distance = true;
+		part.unmeasured = true;
+		part.refVertices = part.vertices;
+		part.refFaces = part.faces;
+		part.refId = part.vertexId;
+		part.refTolerance.assign(part.vertices.size(), tolerance * tolerance);
+		part.refIndex = part.vertexId;
+		part.moved.assign(part.vertices.size(), 0);
+		EXPECT_TRUE(halfmesh::detail::Decimate(part));
+		return part;
+	};
+	const size_t numFaces = size_t(2) * n * n;
+	const halfmesh::detail::DecimatorPart rough = Run(10 * tolerance), gentle = Run(tolerance / 8);
+	EXPECT_EQ(rough.numMeasured, 0u);
+	EXPECT_EQ(rough.faces.size(), numFaces);
+	EXPECT_GT(gentle.numMeasured, 0u);
+	EXPECT_LT(gentle.faces.size(), numFaces);
+}
+
 TEST(InternalsTest, ParallelForEachRunsEveryIndexOnce)
 {
 	BS::light_thread_pool pool(4);

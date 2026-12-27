@@ -228,6 +228,8 @@ struct DecimatorPart
 	// was found turned against the reference, and how many of those the
 	// reference ended under, which were tested whole
 	size_t numTurned{0}, numWhole{0};
+	// out, distance bound, test builds only: the times a collapse was measured
+	size_t numMeasured{0};
 #endif
 
 	// stop at this many faces (1: the bound alone stops)

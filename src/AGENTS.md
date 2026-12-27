@@ -62,6 +62,8 @@ The `Mesh` class is split across several TUs by concern:
   same; what that mesh held beyond it is checked against `faceError` as it was.
   Under that bound the quadrics only order and place: they are built again around each
   collapse from the faces as they are (the driver carries none between rounds).
+  They also leave out a candidate before the measured test: one whose point is, in
+  the mean over those planes, a tolerance or more off them.
   The quadric bound uses the same `HeightGap` for `SimplifyParams::maxStep`, a limit
   on one collapse that keeps no record.
   `leaveWithin` is a cheaper limit for the first phase of a distance-bounded part: a

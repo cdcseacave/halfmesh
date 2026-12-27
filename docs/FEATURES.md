@@ -506,7 +506,9 @@ no vertex moved; `repair = false` refuses such input instead).
   a reference begins each part under the quadric bound, at about a third of
   each tolerance with the collapses near that limit held to half the tolerance
   a step, and measures the result whole in the same way before it goes on
-  collapse by collapse. It keeps more faces and takes several times longer.
+  collapse by collapse. A collapse whose best point lies a tolerance or more
+  off the faces around it, in the mean, is not tried. It keeps more faces and
+  takes several times longer.
 - `vertexError`: the error an earlier pass spent at each vertex (squared), so
   that the passes together stay within the bound. `SimplifyResult::vertexError`
   returns it and `maxError` the largest ratio of a distance, measured or bounded

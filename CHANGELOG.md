@@ -108,6 +108,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   after them. A run is faster and returns a few faces in a hundred more; the
   bound holds as before, and the quadric bound is unchanged. **Python:** no
   change to the interface; `bound="distance"` returns different faces.
+- **The distance bound does not measure a collapse far from its faces.** Under
+  `ErrorBound::Distance` every candidate went to the measured test. One whose
+  best point lies, in the mean over the planes of the faces around it, a
+  tolerance or more off them is now left out before that test, which hardly
+  ever took one. A run is faster and returns about one face in a hundred more;
+  the bound holds as before, and the quadric bound is unchanged. **Python:** no
+  change to the interface; `bound="distance"` returns different faces.
 - **The distance bound passes a collapse it can prove without measuring.**
   Where the faces before a collapse and the faces after it are two height
   fields over the same outline, their largest gap bounds the distance between
