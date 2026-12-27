@@ -1708,6 +1708,13 @@ class DistanceBound
 		uint32_t spoke[3];
 		Vertex corner[3];
 	};
+	// a face next to another, and the half-edge of it along the edge they share
+	struct Side
+	{
+		FIndex face;
+		uint32_t slot;
+		HIndex twin;
+	};
 	static float DistanceSq(const FanFace& face, const Vertex& q)
 	{
 		return math::DistanceBetweenTriangleAndPointSquared<Type>(face.corner[0], face.corner[1], face.corner[2], q, nullptr);
@@ -1758,6 +1765,16 @@ class DistanceBound
 		return true;
 	}
 	static bool HasCorner(const Cover& cover, VIndex name) { return cover.name[0] == name || cover.name[1] == name || cover.name[2] == name; }
+	// the same for the face beyond a side
+	bool CornerAt(const Side& side, VIndex name) const
+	{
+		if (slotStamp[side.slot] == checkId) {
+			const FanFace& entry = fan[slotFan[side.slot]];
+			return entry.name[0] == name || entry.name[1] == name || entry.name[2] == name;
+		}
+		const Face face = halfMesh.F(side.face);
+		return face[0] == name || face[1] == name || face[2] == name;
+	}
 	// records what a face of the fan was measured to stand for
 	void RecordIn(const Cover& cover, float distance, float spent, float toleranceSq)
 	{
@@ -1855,31 +1872,33 @@ class DistanceBound
 #endif
 	}
 	// The face on the other side of the edge that leaves corner `c` of a face,
-	// after the collapse, and the corner of it at which the same edge leaves;
-	// false at an open edge.
-	bool Across(const Cover& from, int c, Cover& to, int& entry) const
+	// after the collapse; false at an open edge.
+	bool Beside(const Cover& from, int c, Side& to) const
 	{
-		HIndex twin = halfMesh.HeTwin(halfMesh.FHalfEdgeNth(from.face, c));
-		if (halfMesh.HeIsBoundary(twin))
+		to.twin = halfMesh.HeTwin(halfMesh.FHalfEdgeNth(from.face, c));
+		if (halfMesh.HeIsBoundary(to.twin))
 			return false;
-		FIndex face = halfMesh.HeFace(twin);
-		const uint32_t slot = faceSlot[face];
-		if (slotStamp[slot] == checkId && !fan[slotFan[slot]].kept) {
-			// a face of the edge closes: on through its other side
-			const HIndex next = halfMesh.HeNext(twin);
-			const VIndex tail = halfMesh.HeVertex(next), head = halfMesh.HeHeadVertex(next);
-			const bool closing = (tail == ends[0] || tail == ends[1]) && (head == ends[0] || head == ends[1]);
-			twin = halfMesh.HeTwin(closing ? halfMesh.HeNext(next) : next);
-			if (halfMesh.HeIsBoundary(twin))
-				return false;
-			face = halfMesh.HeFace(twin);
-		}
-		if (!CoverOfFace(face, to))
+		to.face = halfMesh.HeFace(to.twin);
+		to.slot = faceSlot[to.face];
+		if (slotStamp[to.slot] != checkId || fan[slotFan[to.slot]].kept)
+			return true;
+		// a face of the edge closes: on through its other side
+		const HIndex next = halfMesh.HeNext(to.twin);
+		const VIndex tail = halfMesh.HeVertex(next), head = halfMesh.HeHeadVertex(next);
+		const bool closing = (tail == ends[0] || tail == ends[1]) && (head == ends[0] || head == ends[1]);
+		to.twin = halfMesh.HeTwin(closing ? halfMesh.HeNext(next) : next);
+		if (halfMesh.HeIsBoundary(to.twin))
 			return false;
-		const HIndex start = halfMesh.FHalfedge(face);
-		entry = start == twin ? 0 : halfMesh.HeNext(start) == twin ? 1
-		                                                           : 2;
-		return true;
+		to.face = halfMesh.HeFace(to.twin);
+		to.slot = faceSlot[to.face];
+		return slotStamp[to.slot] != checkId || fan[slotFan[to.slot]].kept;
+	}
+	// the corner of a face at which the half-edge leaves
+	int CornerOf(const Side& side) const
+	{
+		const HIndex start = halfMesh.FHalfedge(side.face);
+		return start == side.twin ? 0 : halfMesh.HeNext(start) == side.twin ? 1
+		                                                                    : 2;
 	}
 	// The reference edge from a vertex a face of the fan holds, followed over
 	// the faces after the collapse to the face that holds its other end, or to
@@ -1891,6 +1910,10 @@ class DistanceBound
 	// The faces in between are listed in `between`: each holds a piece of the
 	// edge and no end of it, which goes on record for a later collapse that
 	// changes the face.
+	// Its helpers are small, and each step calls several: all inlined.
+#ifdef __GNUC__
+	[[gnu::flatten]]
+#endif
 	bool EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& start)
 	{
 		between.clear();
@@ -1944,21 +1967,45 @@ class DistanceBound
 			} else if (targetVertex != math::NO_ID ? HasCorner(current, targetVertex) : current.slot == targetSlot) {
 				return true;
 			}
-			Cover next{}, tried{};
-			int nextEntry = -1, triedEntry, chosen = -1, score = -1;
+			Side next{};
+			int chosen = -1, score = -1;
 			float gapSq = 0;
 			Type where = 0, along = 0;
-			for (int c = 0; c < 3; ++c) {
-				if (c == entry)
-					continue;
+			const auto Nearest = [&](int c, Type& s, Type& u) {
 				const Vertex& e0 = current.corner[c];
 				const Vertex& e1 = current.corner[(c + 1) % 3];
-				Type s, u;
 				ClosestOnSegments(x, xb, e0, e1, s, u);
-				const float distanceSq = ((x + (xb - x) * s) - (e0 + (e1 - e0) * u)).squaredNorm();
+				return ((x + (xb - x) * s) - (e0 + (e1 - e0) * u)).squaredNorm();
+			};
+			// A side towards the face looked for comes before any other, as ranked
+			// below: where there is one and it is near enough, the others need no
+			// measuring.
+			if (targetSlot != math::NO_ID) {
+				int towards = -1;
+				unsigned count = 0;
+				for (int c = 0; c < 3; ++c) {
+					Side side{};
+					if (c != entry && Beside(current, c, side) && side.slot == targetSlot) {
+						++count;
+						towards = c;
+						next = side;
+					}
+				}
+				if (count == 1) {
+					gapSq = Nearest(towards, where, along);
+					if (gapSq <= toleranceSq)
+						chosen = towards;
+				}
+			}
+			for (int c = 0; c < 3 && (chosen < 0 || score >= 0); ++c) {
+				if (c == entry)
+					continue;
+				Type s, u;
+				const float distanceSq = Nearest(c, s, u);
 				if (!(distanceSq <= toleranceSq))
 					continue;
-				if (!Across(current, c, tried, triedEntry)) {
+				Side tried;
+				if (!Beside(current, c, tried)) {
 					// Out through the frozen outline, at an edge where the edge
 					// may be handed over: the face beyond holds what is left
 					// of it from a point this close to that side on.
@@ -1972,7 +2019,7 @@ class DistanceBound
 				}
 				// towards the face looked for, then where the edge runs over
 				// the side and not past an end of it
-				const bool there = !leaves && (targetVertex != math::NO_ID ? HasCorner(tried, targetVertex) : tried.slot == targetSlot);
+				const bool there = !leaves && (targetVertex != math::NO_ID ? CornerAt(tried, targetVertex) : tried.slot == targetSlot);
 				const int rank = (there ? 4 : 0) + (u > 0 && u < 1 && s > 0 ? 2 : 0);
 				if (rank > score || (rank == score && distanceSq < gapSq)) {
 					score = rank;
@@ -1981,7 +2028,6 @@ class DistanceBound
 					where = s;
 					along = u;
 					next = tried;
-					nextEntry = triedEntry;
 				}
 			}
 			if (chosen < 0)
@@ -1992,20 +2038,21 @@ class DistanceBound
 				between.push_back(current.slot);
 			const float gap = std::sqrt(gapSq);
 			RecordIn(current, gap, spent, toleranceSq);
-			RecordIn(next, gap, spent, toleranceSq);
+			const Cover left = current;
+			CoverOfFace(next.face, current);
+			RecordIn(current, gap, spent, toleranceSq);
 			if (crossed)
-				crossed->push_back({halfMesh.FHalfEdgeNth(current.face, chosen), along, gap});
+				crossed->push_back({halfMesh.FHalfEdgeNth(left.face, chosen), along, gap});
 			// a new edge: between two faces of the fan, from the survivor
-			if (current.fanIndex != math::NO_ID && next.fanIndex != math::NO_ID) {
+			if (left.fanIndex != math::NO_ID && current.fanIndex != math::NO_ID) {
 				const int c1 = (chosen + 1) % 3;
-				if (current.name[chosen] == survivorId)
-					cut.Cross(current.spoke[c1], along, gap);
-				else if (current.name[c1] == survivorId)
-					cut.Cross(current.spoke[chosen], 1 - along, gap);
+				if (left.name[chosen] == survivorId)
+					cut.Cross(left.spoke[c1], along, gap);
+				else if (left.name[c1] == survivorId)
+					cut.Cross(left.spoke[chosen], 1 - along, gap);
 			}
 			x += (xb - x) * where;
-			current = next;
-			entry = nextEntry;
+			entry = CornerOf(next);
 			// The cut is within the tolerance of the face it enters. Once it is
 			// also within the tolerance of the face at the far end, or of the
 			// vertex there, that one holds the rest.
