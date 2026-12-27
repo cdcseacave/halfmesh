@@ -49,6 +49,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   index, so every result is unchanged; the build takes less time and no more
   memory. Every operation that builds half-edges gains, hole closing on a
   large mesh with few holes the most. **Python:** no change.
+- **Hole closing refines its patches with less work.** A sweep of the refine
+  that changes nothing leaves the next sweep its edge table, the table is
+  sorted without a second buffer, the adjacency of a collapse sweep is built
+  only when an edge may collapse, and the holes are filled largest first, each
+  by the next free thread. The fills are the same. **Python:** no change.
 - **The distance bound tests input edges whole, and is faster.**
   `ErrorBound::Distance` held the quarter points of every input edge; it now
   follows each input edge at a changed vertex across the faces that replace
