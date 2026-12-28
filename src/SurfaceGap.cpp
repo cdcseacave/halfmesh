@@ -136,10 +136,15 @@ float HeightGap::operator()(const HalfMesh& halfMesh, const std::vector<Vertex>&
 // the height of a set of faces under a point; false outside all of them
 bool HeightGap::LiesOver(const Flats& faces, const Vertex& q, Type& height)
 {
+	// The side of an edge seen from the point. In doubles the products of floats
+	// are exact, so the two faces of an edge get opposite values and a point on
+	// it, as the middle of a collapsed edge is, falls in one of them.
+	const auto Side = [](const Vertex& a, const Vertex& b) { return double(a.x()) * b.y() - double(a.y()) * b.x(); };
 	for (const Flat& face : faces) {
-		const Type a0 = Area(q, face.x[1], face.x[2]), a1 = Area(face.x[0], q, face.x[2]), a2 = Area(face.x[0], face.x[1], q);
+		const Vertex x0 = face.x[0] - q, x1 = face.x[1] - q, x2 = face.x[2] - q;
+		const double a0 = Side(x1, x2), a1 = Side(x2, x0), a2 = Side(x0, x1);
 		if (a0 >= 0 && a1 >= 0 && a2 >= 0 && a0 + a1 + a2 > 0) {
-			height = (a0 * face.x[0].z() + a1 * face.x[1].z() + a2 * face.x[2].z()) / (a0 + a1 + a2);
+			height = static_cast<Type>((a0 * face.x[0].z() + a1 * face.x[1].z() + a2 * face.x[2].z()) / (a0 + a1 + a2));
 			return true;
 		}
 	}

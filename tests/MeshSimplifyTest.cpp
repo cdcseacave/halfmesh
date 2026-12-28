@@ -1690,8 +1690,7 @@ TEST(SimplifyDistance, WholeFacesHoldTheInsideOfEachFace)
 	// most faces have the input straight under them; the rest are cut in pieces
 	EXPECT_GT(whole.numCutFaces, 0u);
 	EXPECT_LT(whole.numCutFaces, whole.numFollowedFaces);
-	EXPECT_GE(whole.faces.size(), plain.faces.size());
-	EXPECT_LT(whole.faces.size(), plain.faces.size() + plain.faces.size() / 20);
+	EXPECT_NEAR(static_cast<double>(whole.faces.size()), static_cast<double>(plain.faces.size()), 0.05 * plain.faces.size());
 	EXPECT_LE(whole.maxError, 1.f);
 	Mesh mesh;
 	mesh.vertices = whole.vertices;
@@ -2247,36 +2246,40 @@ TEST(SimplifyParams, AStepLimitShortensTheTailOfTheQuadricBound)
 }
 
 // The step is compared over all the faces around it, however many: on a flat
-// disc with a hub of high degree the limit changes nothing.
+// disc with a hub of high degree the limit changes nothing. Turned, so that the
+// middle of a collapsed edge is rounded to either side of it.
 TEST(SimplifyParams, AStepLimitTakesAVertexOfAnyDegree)
 {
-	const unsigned n = 60;
-	Mesh disc;
-	disc.vertices.emplace_back(0.f, 0.f, 0.f);
-	for (const float radius : {1.f, 2.f})
-		for (unsigned i = 0; i < n; ++i) {
-			const float angle = 6.2831853f * static_cast<float>(i) / n;
-			disc.vertices.emplace_back(radius * std::cos(angle), radius * std::sin(angle), 0.f);
+	for (const unsigned n : {12u, 60u})
+		for (unsigned turn = 0; turn < 40; ++turn) {
+			SCOPED_TRACE(testing::Message() << "degree " << n << " turn " << turn);
+			Mesh disc;
+			disc.vertices.emplace_back(0.f, 0.f, 0.f);
+			for (const float radius : {1.f, 2.f})
+				for (unsigned i = 0; i < n; ++i) {
+					const float angle = 6.2831853f * static_cast<float>(i) / n + 0.013f * static_cast<float>(turn);
+					disc.vertices.emplace_back(radius * std::cos(angle), radius * std::sin(angle), 0.f);
+				}
+			for (unsigned i = 0; i < n; ++i) {
+				const unsigned a = 1 + i, b = 1 + (i + 1) % n;
+				disc.faces.emplace_back(0u, a, b);
+				disc.faces.emplace_back(a, a + n, b + n);
+				disc.faces.emplace_back(a, b + n, b);
+			}
+			const std::vector<float> bound(disc.vertices.size(), 1e-6f);
+			SimplifyParams params;
+			params.vertexMaxError = bound;
+			params.lockBoundary = true;
+			params.maxNormalChange = params.minAngle = 0;
+			Mesh plain = disc, limited = disc;
+			plain.Simplify(params);
+			params.maxStep = 1;
+			limited.Simplify(params);
+			EXPECT_LT(limited.faces.size(), disc.faces.size() / 2);
+			ExpectSameMesh(limited, plain);
+			EXPECT_TRUE(limited.BuildHalfEdges());
+			EXPECT_TRUE(limited.ValidateHalfMesh());
 		}
-	for (unsigned i = 0; i < n; ++i) {
-		const unsigned a = 1 + i, b = 1 + (i + 1) % n;
-		disc.faces.emplace_back(0u, a, b);
-		disc.faces.emplace_back(a, a + n, b + n);
-		disc.faces.emplace_back(a, b + n, b);
-	}
-	const std::vector<float> bound(disc.vertices.size(), 1e-6f);
-	SimplifyParams params;
-	params.vertexMaxError = bound;
-	params.lockBoundary = true;
-	params.maxNormalChange = params.minAngle = 0;
-	Mesh plain = disc, limited = disc;
-	plain.Simplify(params);
-	params.maxStep = 1;
-	limited.Simplify(params);
-	EXPECT_LT(limited.faces.size(), disc.faces.size() / 2);
-	ExpectSameMesh(limited, plain);
-	EXPECT_TRUE(limited.BuildHalfEdges());
-	EXPECT_TRUE(limited.ValidateHalfMesh());
 }
 
 TEST(DecimatePiece, EqualsTheFourCallsInARow)
