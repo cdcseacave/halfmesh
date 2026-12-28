@@ -7,8 +7,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [0.6.0]
 
-The distance bound of the bounded decimation is stricter and faster. A run
-under `ErrorBound::Distance` returns different faces than 0.5.3.
+The distance bound of the bounded decimation is stricter and several times
+faster. Bounded runs return different faces than 0.5.3 for the same input.
 
 ### Added
 
@@ -44,10 +44,15 @@ under `ErrorBound::Distance` returns different faces than 0.5.3.
   their quarter points. An edge is tested again by every collapse that changes a
   face it passes over, also where the pieces of a run in parts meet.
   **Python:** `bound="distance"` returns different faces.
-- **The distance bound is faster.** A part is first decimated under the quadric
-  bound at a share of each tolerance, measured whole, and then taken further
-  collapse by collapse; vertices merge at an endpoint where they can; parts are
-  smaller and share the threads more evenly. **Python:** as above.
+- **The distance bound is several times faster**, for about one face in a
+  hundred more. A part is first decimated under the quadric bound at a share of
+  each tolerance, measured whole, and then taken further collapse by collapse;
+  vertices merge at an endpoint where they can; parts are smaller and share the
+  threads more evenly. **Python:** as above.
+- **A bounded run in parts is faster under the quadric bound too.** The outline
+  of a part is made manifold before its first build, and the borders between
+  parts take one pass fewer. Such a run returns slightly different faces, about
+  as many. **Python:** as above, for either bound.
 - **A half-edge build is faster**, and with it every operation that builds one.
   The structure is the same, index for index. **Python:** no change.
 - **Hole closing refines and schedules its patches with less work**; the fills
@@ -69,8 +74,7 @@ under `ErrorBound::Distance` returns different faces than 0.5.3.
 - **A bounded run in parts no longer leaves an edge with four faces.** A
   collapse beside a vertex that the outline of a part touches twice could join
   the survivor to it twice. Under `ErrorBound::Distance` the run could also run
-  out of memory. The quadric bound returns the same faces as 0.5.3 but for such
-  places and the borders of the parts. **Python:** no change to the interface.
+  out of memory. **Python:** no change to the interface.
 
 ### Known limits
 
