@@ -17,7 +17,6 @@
 #include "SurfaceGap.h"
 
 #include <cmath>
-#include <utility>
 
 namespace halfmesh {
 namespace detail {
@@ -171,7 +170,7 @@ struct DistanceBound::Under
 	// How far from each side an edge comes that the walk did not cross, to a
 	// triangle not taken or with none across, where that side is the nearest.
 	float need[3]{0, 0, 0};
-	float highest{0}; // over the face, of what was taken
+	Measure taken; // of the triangles taken, where they lie over the face
 
 	// Turns of a triangle around the middle, by the sides that cross a ray from
 	// it: taken from the lower of the two vertices, for one answer from both
@@ -208,13 +207,13 @@ bool DistanceBound::Turned(const Vertex& normal) const
 
 // Whether a turned face at an open edge is within the tolerance. `ends`: the
 // reference was found to end under it; else its middle tells.
-bool DistanceBound::TurnedWithin(bool ends)
+bool DistanceBound::TurnedWithin(bool ends, Measure& measure)
 {
 	if (!ends) {
 		const Piece& face = pieces[0];
 		const Vertex center = (face.x[0] + face.x[1] + face.x[2]) / Type(3);
 		Hit hit;
-		if (!Query(center, face.hit[0].face, hit))
+		if (!Query(center, face.hit[0].face, hit, measure))
 			return false;
 		ends = !reference.GoesOnUnder(center, hit.face);
 	}
@@ -222,7 +221,7 @@ bool DistanceBound::TurnedWithin(bool ends)
 	++part.counters.numTurnedFaces;
 	part.counters.numWholeFaces += ends;
 #endif
-	return !ends || PiecesWithin();
+	return !ends || PiecesWithin(measure);
 }
 
 // whether a point lies over a face, along its normal
@@ -240,7 +239,7 @@ bool DistanceBound::Over(const Vertex corner[3], const Vertex& normal, const Ver
 // the lowest of the three planes the corners' faces give. A piece is within the
 // tolerance once that says so, or once it is small enough for the distances at
 // its corners to; any other piece is cut in two.
-bool DistanceBound::PiecesWithin()
+bool DistanceBound::PiecesWithin(Measure& measure)
 {
 	unsigned cuts = 0;
 	while (!pieces.empty()) {
@@ -268,7 +267,7 @@ bool DistanceBound::PiecesWithin()
 		}
 		const float reachable = std::max({hit[0].distance, hit[1].distance, hit[2].distance}) + away;
 		if (reachable * reachable <= toleranceSq) {
-			Record(reachable, toleranceSq);
+			measure.Record(reachable, toleranceSq);
 			continue;
 		}
 		float across[3][3];
@@ -277,14 +276,14 @@ bool DistanceBound::PiecesWithin()
 				across[c][at] = at == c ? hit[c].distance : std::sqrt(reference.DistanceSq(hit[c].face, piece.x[at]));
 		const float highest = HighestOfLowest(across);
 		if (highest * highest <= toleranceSq) {
-			Record(highest, toleranceSq);
+			measure.Record(highest, toleranceSq);
 			continue;
 		}
 		if (!(sideSq[longest] > kSmallestPiece * kSmallestPiece * toleranceSq) || ++cuts > kMostCuts)
 			return false;
 		const Vertex middle = (piece.x[from] + piece.x[to]) / Type(2);
 		Hit hitMiddle;
-		if (!Query(middle, hit[from].face, hitMiddle))
+		if (!Query(middle, hit[from].face, hitMiddle, measure))
 			return false;
 		pieces.push_back({{piece.x[longest], piece.x[from], middle}, {hit[longest], hit[from], hitMiddle}});
 		pieces.push_back({{piece.x[longest], middle, piece.x[to]}, {hit[longest], hitMiddle, hit[to]}});
@@ -295,17 +294,17 @@ bool DistanceBound::PiecesWithin()
 // DecimatorPart::Options::wholeFaces: whether the face, with the reference vertices it
 // holds in `seeds`, lies within the tolerance of the reference all over.
 // `known`: what its sides are within, against tolerances, squared, no smaller
-// than `smallest`; `floor`: what the face stands at. `whole`: what it is within.
+// than `smallest`; `floor`: what the face stands at. `whole`: what is measured of
+// it, given empty.
 // A point of the face is no further from the reference than the nearest side is,
 // and it from that side: a band along the sides goes with them, as wide as they
 // leave of the tolerance. What lies further in has the reference straight under
 // it, FollowUnder(); a wider band is cut in pieces, and so is a face that does
 // not show.
-bool DistanceBound::WholeWithin(float known, float smallest, float floor, float& whole)
+bool DistanceBound::WholeWithin(float known, float smallest, float floor, Measure& whole)
 {
 	const Vertex* corner = pieces[0].x;
 	const Hit* hit = pieces[0].hit;
-	whole = 0;
 	const Vertex cross = (corner[1] - corner[0]).cross(corner[2] - corner[0]);
 	const float twice = cross.norm();
 	// no inside: its sides are all of it
@@ -334,15 +333,10 @@ bool DistanceBound::WholeWithin(float known, float smallest, float floor, float&
 	// what the sides leave of the tolerance
 	const float slack = part.record != DecimatorPart::Record::Vertices ? std::max(tolerance * (1 - kSideStrip) - known, 0.f) : 0.f;
 	if (inner <= kNearSides * slack) {
-		whole = known + inner;
+		whole.most = known + inner;
 		return true;
 	}
 	under.floor = floor;
-	const float leastBefore = leastSeen, ratioBefore = ratio;
-	const auto ForgetWalk = [&]() {
-		leastSeen = leastBefore;
-		ratio = ratioBefore;
-	};
 	const float most = std::min(slack, kMostBand * inner);
 	const bool followed = FollowUnder(under);
 	const float deepest = std::max({under.need[0], under.need[1], under.need[2]});
@@ -350,12 +344,13 @@ bool DistanceBound::WholeWithin(float known, float smallest, float floor, float&
 #ifdef HALFMESH_TEST_HOOKS
 		++part.counters.numFollowedFaces;
 #endif
-		whole = deepest > 0 ? std::max(known + deepest, under.highest) : under.highest;
+		whole = under.taken;
+		if (deepest > 0)
+			RaiseTo(whole.most, known + deepest);
 		return true;
 	}
 	if (inner <= slack) {
-		ForgetWalk();
-		whole = known + inner;
+		whole.most = known + inner;
 		return true;
 	}
 #ifdef HALFMESH_TEST_HOOKS
@@ -364,35 +359,28 @@ bool DistanceBound::WholeWithin(float known, float smallest, float floor, float&
 	bool narrow = followed;
 	for (const float need : under.need)
 		narrow = narrow && (need <= most || need <= kNarrowBand * inner);
-	// (what the pieces measure is the face's, not its sides')
-	const float before = std::exchange(sampled, 0.f);
-	if (!narrow)
-		ForgetWalk();
-	const bool within = (!narrow || CutBands(under, inner, most, known, whole)) && PiecesWithin();
-	RaiseTo(whole, sampled);
-	sampled = before;
-	return within;
+	return (!narrow || CutBands(under, inner, most, known, whole)) && PiecesWithin(whole);
 }
 
 // Replaces the face in `pieces` by the band of each side that needs more than the
 // sides leave: between the side and where the lines from its ends to the middle
-// are that deep. `whole`: what the rest of the face is within.
-bool DistanceBound::CutBands(const Under& under, float inner, float most, float known, float& whole)
+// are that deep. `whole` takes what the rest of the face is within.
+bool DistanceBound::CutBands(const Under& under, float inner, float most, float known, Measure& whole)
 {
 	const Piece face = pieces[0];
 	pieces.clear();
-	whole = under.highest;
+	whole = under.taken;
 	for (int side = 0; side < 3; ++side) {
 		if (under.need[side] <= most) {
 			if (under.need[side] > 0)
-				RaiseTo(whole, known + under.need[side]);
+				RaiseTo(whole.most, known + under.need[side]);
 			continue;
 		}
 		const int end = (side + 1) % 3;
 		const float share = under.need[side] / inner;
 		const Vertex in0 = face.x[side] + (under.middle - face.x[side]) * share, in1 = face.x[end] + (under.middle - face.x[end]) * share;
 		Hit hit0, hit1;
-		if (!Query(in0, face.hit[side].face, hit0) || !Query(in1, face.hit[end].face, hit1))
+		if (!Query(in0, face.hit[side].face, hit0, whole) || !Query(in1, face.hit[end].face, hit1, whole))
 			return false;
 		pieces.push_back({{face.x[side], face.x[end], in1}, {face.hit[side], face.hit[end], hit1}});
 		pieces.push_back({{face.x[side], in1, in0}, {face.hit[side], hit1, hit0}});
@@ -519,7 +507,7 @@ bool DistanceBound::TakeUnder(Under& under, uint32_t face, const Laid laid[3], u
 // it lies over the face.
 bool DistanceBound::InSlab(Under& under, uint32_t face, const Laid laid[3])
 {
-	const float toleranceSq = reference.ToleranceSq(face), enough = std::max(under.floor, under.highest);
+	const float toleranceSq = reference.ToleranceSq(face), enough = std::max(under.floor, under.taken.most);
 	float height = std::max({std::abs(laid[0].height), std::abs(laid[1].height), std::abs(laid[2].height)});
 	if (!(height * height <= toleranceSq) || height > enough) {
 		height = under.frame.HeightOver(laid, enough, toleranceSq);
@@ -528,9 +516,7 @@ bool DistanceBound::InSlab(Under& under, uint32_t face, const Laid laid[3])
 		if (!(height * height <= toleranceSq))
 			return false;
 	}
-	RaiseTo(under.highest, height);
-	LowerTo(leastSeen, toleranceSq);
-	RaiseRatio(height * height, toleranceSq);
+	under.taken.Record(height, toleranceSq);
 	return true;
 }
 
@@ -560,9 +546,8 @@ uint32_t DistanceBound::AnchorOf(Under& under, uint32_t face, const Laid laid[3]
 		}
 		if (!within)
 			continue;
-		RaiseTo(under.highest, std::sqrt(most));
-		LowerTo(leastSeen, toleranceSq);
-		RaiseRatio(most, toleranceSq);
+		RaiseTo(under.taken.most, std::sqrt(most));
+		under.taken.Against(most, toleranceSq);
 		return candidate;
 	}
 	return math::NO_ID;

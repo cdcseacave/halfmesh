@@ -105,7 +105,7 @@ bool DistanceBound::Check(const Collapse& collapse)
 		if (entry.kept && !CertifyFace(entry, survivorOpen))
 			return false;
 	for (FanFace& entry : fan)
-		RaiseTo(entry.error, sampled);
+		RaiseTo(entry.error, measured.most);
 	survivorRef = collapse.source != math::NO_ID ? refIndex[collapse.source] : uint32_t(math::NO_ID);
 	return true;
 }
@@ -118,8 +118,7 @@ void DistanceBound::GatherFan(const Collapse& collapse)
 	wings.clear();
 	beyond.clear();
 	passes.clear();
-	ratio = 0;
-	ForgetSamples();
+	measured = Measure{};
 	ends[0] = collapse.v0;
 	ends[1] = collapse.v1;
 	survivorAt = collapse.at;
@@ -207,8 +206,7 @@ bool DistanceBound::HoldVertices(const Collapse& collapse)
 		stamp[point.ref] = checkId;
 		tentative[point.ref] = owner;
 		RaiseTo(fan[owner].error, std::sqrt(best));
-		LowerTo(leastSeen, tolerance);
-		RaiseRatio(best, tolerance);
+		measured.Against(best, tolerance);
 	}
 	return true;
 }
@@ -233,7 +231,7 @@ bool DistanceBound::HoldEdges()
 			if (held[0] && held[1] && held[2] && tentative[corners[0]] == tentative[corners[1]] && tentative[corners[1]] == tentative[corners[2]])
 				continue;
 			const float toleranceSq = reference.ToleranceSq(face);
-			LowerTo(leastSeen, toleranceSq);
+			LowerTo(measured.least, toleranceSq);
 			for (int c = 0; c < 3; ++c) {
 				const int next = (c + 1) % 3;
 				if (!held[c] && !held[next])
@@ -306,7 +304,7 @@ bool DistanceBound::CertifySpokes(const Collapse& collapse)
 bool DistanceBound::CertifySurvivor(const Collapse& collapse)
 {
 	if (collapse.source != math::NO_ID)
-		return VertexHit(collapse.source, survivorHit);
+		return VertexHit(collapse.source, survivorHit, measured);
 	Hit nearest{std::numeric_limits<float>::max(), math::NO_ID, 0};
 	for (const Hit& hit : seen)
 		if (hit.distance < nearest.distance)
@@ -321,9 +319,9 @@ bool DistanceBound::CertifySurvivor(const Collapse& collapse)
 				nearest = {std::sqrt(distanceSq), face, toleranceSq};
 		}
 	if (nearest.face == math::NO_ID)
-		return Query(collapse.at, hints[0] != math::NO_ID ? hints[0] : hints[1], survivorHit);
+		return Query(collapse.at, hints[0] != math::NO_ID ? hints[0] : hints[1], survivorHit, measured);
 	survivorHit = nearest;
-	Record(nearest.distance, nearest.toleranceSq);
+	measured.Record(nearest.distance, nearest.toleranceSq);
 	return true;
 }
 
@@ -334,7 +332,7 @@ bool DistanceBound::CertifySpoke(uint32_t spoke, const Stop& first)
 {
 	const VIndex neighbor = neighbors[spoke];
 	Hit hitNeighbor;
-	if (!VertexHit(neighbor, hitNeighbor))
+	if (!VertexHit(neighbor, hitNeighbor, measured))
 		return false;
 	stops.clear();
 	for (uint32_t i = spokeHead[spoke]; i != math::NO_ID; i = crossings[i].next)
@@ -344,7 +342,7 @@ bool DistanceBound::CertifySpoke(uint32_t spoke, const Stop& first)
 	const Vertex& end = part.vertices[neighbor];
 	Stop last = first;
 	const auto Reach = [&](const Stop& stop) {
-		return OnSameFace(last, stop) || SegmentWithin(p + (end - p) * last.along, last.hit[0], p + (end - p) * stop.along, stop.hit[0]);
+		return OnSameFace(last, stop, measured) || SegmentWithin(p + (end - p) * last.along, last.hit[0], p + (end - p) * stop.along, stop.hit[0], measured);
 	};
 	for (size_t i = 0; i < stops.size();) {
 		Stop stop(crossings[stops[i]].along);
@@ -354,7 +352,7 @@ bool DistanceBound::CertifySpoke(uint32_t spoke, const Stop& first)
 			return false;
 		last = stop;
 	}
-	return (refIndex[neighbor] != math::NO_ID && OnCorner(last, refIndex[neighbor])) || Reach(Stop(1, hitNeighbor));
+	return (refIndex[neighbor] != math::NO_ID && OnCorner(last, refIndex[neighbor], measured)) || Reach(Stop(1, hitNeighbor));
 }
 
 // The inside of a new face. Along an open edge the reference ends, and a new
@@ -377,7 +375,7 @@ bool DistanceBound::CertifyFace(FanFace& entry, bool survivorOpen)
 		pieces[0].x[c] = entry.corner[c];
 		if (entry.ids[c] == math::NO_ID)
 			pieces[0].hit[c] = survivorHit;
-		else if (!VertexHit(entry.ids[c], pieces[0].hit[c]))
+		else if (!VertexHit(entry.ids[c], pieces[0].hit[c], measured))
 			return false;
 	}
 	if (part.options.wholeFaces) {
@@ -387,15 +385,18 @@ bool DistanceBound::CertifyFace(FanFace& entry, bool survivorOpen)
 				seeds.push_back(point.ref);
 		// Its sides: the new ones were measured by CertifySpoke(), and one that
 		// is where it was is a side of this face or of one that goes.
-		float known = sampled, smallest = leastSeen, whole;
+		float known = measured.most, smallest = measured.least;
 		for (const FanFace& before : fan)
 			if (!before.kept || before.slot == entry.slot) {
 				RaiseTo(known, faceError[before.slot]);
 				LowerTo(smallest, least[before.slot]);
 			}
+		// how far its inside is, is its own; the limits go for the candidate
+		Measure whole;
 		if (!WholeWithin(known, smallest, std::max(entry.error, known), whole))
 			return false;
-		RaiseTo(entry.error, whole);
+		RaiseTo(entry.error, whole.most);
+		measured.JoinLimits(whole);
 		return true;
 	}
 	if (!Turned(entry.normal))
@@ -405,7 +406,7 @@ bool DistanceBound::CertifyFace(FanFace& entry, bool survivorOpen)
 		ends = (points[i].owner == entry.fanIndex || Over(entry.corner, entry.normal, reference.mesh.vertices[points[i].ref])) && reference.OnOpenEdge(points[i].ref);
 	for (size_t i = 0; i < passes.size() && !ends; ++i)
 		ends = passes[i].slot == entry.slot && reference.OnOpenEdge(passes[i].ra) && reference.OnOpenEdge(passes[i].rb);
-	return TurnedWithin(ends);
+	return TurnedWithin(ends, measured);
 }
 
 void DistanceBound::Commit()
@@ -417,7 +418,7 @@ void DistanceBound::Commit()
 	// A face keeps what it stood at: its third edge is where it was and is not
 	// measured again. The faces that go leave theirs to those that stay, which
 	// take over their edges. And what all of them stood for, these do now.
-	float left = 0, tolerance = leastSeen;
+	float left = 0, tolerance = measured.least;
 	for (const FanFace& entry : fan) {
 		LowerTo(tolerance, least[entry.slot]);
 		if (!entry.kept)
@@ -432,7 +433,7 @@ void DistanceBound::Commit()
 		through.Drop(through.heads[entry.slot]);
 	for (const Passed& one : passes)
 		AddThrough(one.slot, one.ra, one.rb);
-	RaiseTo(part.maxRatio, ratio);
+	RaiseTo(part.maxRatio, measured.ratio);
 }
 
 void DistanceBound::Renumber(VIndex removed, VIndex survivor, const HalfMesh::RemovedData& removedData)
@@ -489,7 +490,7 @@ void DistanceBound::AddThrough(uint32_t slot, uint32_t ra, uint32_t rb)
 }
 
 // the reference at a point, starting at `face`; false beyond the tolerance
-bool DistanceBound::Query(const Vertex& at, uint32_t face, Hit& hit)
+bool DistanceBound::Query(const Vertex& at, uint32_t face, Hit& hit, Measure& measure) const
 {
 	const TriangleBVH::NearestNeighbor nearest = reference.Nearest(at, face);
 	if (!nearest.IsValid())
@@ -497,33 +498,33 @@ bool DistanceBound::Query(const Vertex& at, uint32_t face, Hit& hit)
 	hit = {nearest.dist, nearest.idxFace, reference.ToleranceSq(nearest.idxFace)};
 	if (!(hit.distance * hit.distance <= hit.toleranceSq))
 		return false;
-	Record(hit.distance, hit.toleranceSq);
+	measure.Record(hit.distance, hit.toleranceSq);
 	return true;
 }
 
 // the reference at a vertex that stays where it is: asked for once
-bool DistanceBound::VertexHit(VIndex v, Hit& hit)
+bool DistanceBound::VertexHit(VIndex v, Hit& hit, Measure& measure)
 {
 	if (near[v] < 0) {
-		if (!Query(part.vertices[v], hint[v], hit))
+		if (!Query(part.vertices[v], hint[v], hit, measure))
 			return false;
 		hint[v] = hit.face;
 		near[v] = hit.distance;
 		return true;
 	}
 	hit = {near[v], hint[v], reference.ToleranceSq(hint[v])};
-	Record(hit.distance, hit.toleranceSq);
+	measure.Record(hit.distance, hit.toleranceSq);
 	return true;
 }
 
 // whether two stops have a triangle in common: the edge between them is as close
 // to it as they are
-bool DistanceBound::OnSameFace(const Stop& last, const Stop& next)
+bool DistanceBound::OnSameFace(const Stop& last, const Stop& next, Measure& measure)
 {
 	for (unsigned i = 0; i < next.count; ++i)
 		for (unsigned j = 0; j < last.count; ++j)
 			if (next.hit[i].face == last.hit[j].face) {
-				Record(std::max(next.hit[i].distance, last.hit[j].distance), next.hit[i].toleranceSq);
+				measure.Record(std::max(next.hit[i].distance, last.hit[j].distance), next.hit[i].toleranceSq);
 				return true;
 			}
 	return false;
@@ -531,11 +532,11 @@ bool DistanceBound::OnSameFace(const Stop& last, const Stop& next)
 
 // The same for a stop and an end that sits on a corner of a triangle the stop is
 // on, and so lies on that triangle.
-bool DistanceBound::OnCorner(const Stop& stop, uint32_t r)
+bool DistanceBound::OnCorner(const Stop& stop, uint32_t r, Measure& measure) const
 {
 	for (unsigned i = 0; i < stop.count; ++i)
 		if (reference.HasCorner(stop.hit[i].face, r)) {
-			Record(stop.hit[i].distance, stop.hit[i].toleranceSq);
+			measure.Record(stop.hit[i].distance, stop.hit[i].toleranceSq);
 			return true;
 		}
 	return false;
@@ -544,7 +545,7 @@ bool DistanceBound::OnCorner(const Stop& stop, uint32_t r)
 // Whether the segment, with the reference known at its two ends by a face and a
 // distance no smaller than the one to that face, lies within the tolerance of
 // the reference.
-bool DistanceBound::SegmentWithin(const Vertex& from, const Hit& hitFrom, const Vertex& to, const Hit& hitTo)
+bool DistanceBound::SegmentWithin(const Vertex& from, const Hit& hitFrom, const Vertex& to, const Hit& hitTo, Measure& measure)
 {
 	segments.clear();
 	segments.push_back({from, to, hitFrom, hitTo});
@@ -560,7 +561,7 @@ bool DistanceBound::SegmentWithin(const Vertex& from, const Hit& hitFrom, const 
 		const float toleranceSq = std::min(hit0.toleranceSq, hit1.toleranceSq);
 		const float reachable = (hit0.distance + hit1.distance + length) / 2;
 		if (reachable * reachable <= toleranceSq) {
-			Record(reachable, toleranceSq);
+			measure.Record(reachable, toleranceSq);
 			continue;
 		}
 		// Along the piece the distance to each end's face is convex, so it
@@ -571,7 +572,7 @@ bool DistanceBound::SegmentWithin(const Vertex& from, const Hit& hitFrom, const 
 		float at;
 		const float highest = HighestOfLower(hit0.distance, across0 - hit0.distance, hit1.distance, across1 - hit1.distance, at);
 		if (highest * highest <= toleranceSq) {
-			Record(highest, toleranceSq);
+			measure.Record(highest, toleranceSq);
 			continue;
 		}
 		// a tolerance below the shortest piece is worth cutting down to; no
@@ -582,7 +583,7 @@ bool DistanceBound::SegmentWithin(const Vertex& from, const Hit& hitFrom, const 
 		// cut where the bound is weakest, away from the ends
 		const Vertex middle = segment.x0 + (segment.x1 - segment.x0) * std::clamp(at, 0.25f, 0.75f);
 		Hit hitMiddle;
-		if (!Query(middle, hit0.face, hitMiddle))
+		if (!Query(middle, hit0.face, hitMiddle, measure))
 			return false;
 		segments.push_back({segment.x0, middle, hit0, hitMiddle});
 		segments.push_back({middle, segment.x1, hitMiddle, hit1});
@@ -593,14 +594,14 @@ bool DistanceBound::SegmentWithin(const Vertex& from, const Hit& hitFrom, const 
 #ifdef HALFMESH_TEST_HOOKS
 bool DistanceBound::TriangleWithinForTest(const Vertex corners[3])
 {
-	sampled = ratio = 0;
+	Measure measure;
 	pieces.resize(1);
 	for (int c = 0; c < 3; ++c) {
 		pieces[0].x[c] = corners[c];
-		if (!Query(corners[c], math::NO_ID, pieces[0].hit[c]))
+		if (!Query(corners[c], math::NO_ID, pieces[0].hit[c], measure))
 			return false;
 	}
-	return PiecesWithin();
+	return PiecesWithin(measure);
 }
 
 bool TriangleWithinForTest(const std::vector<HalfMesh::Vertex>& vertices, const std::vector<HalfMesh::Face>& faces, float tolerance, const HalfMesh::Vertex corners[3])

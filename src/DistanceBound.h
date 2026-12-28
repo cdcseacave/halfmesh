@@ -138,6 +138,39 @@ class DistanceBound
 		uint32_t ref; // a reference vertex
 		uint32_t owner; // index into the fan
 	};
+	// What was measured of something: the largest distance, the smallest tolerance
+	// it was held against, squared, and the largest squared ratio of the two.
+	struct Measure
+	{
+		float most{0}, least{std::numeric_limits<float>::max()}, ratio{0};
+
+		void Record(float distance, float toleranceSq)
+		{
+			RaiseTo(most, distance);
+			Against(distance * distance, toleranceSq);
+		}
+		// one whose distance is on record elsewhere
+		void Against(float distanceSq, float toleranceSq)
+		{
+			LowerTo(least, toleranceSq);
+			RaiseRatio(distanceSq, toleranceSq);
+		}
+		void RaiseRatio(float distanceSq, float toleranceSq)
+		{
+			if (toleranceSq > 0)
+				RaiseTo(ratio, distanceSq / toleranceSq);
+		}
+		void Join(const Measure& other)
+		{
+			RaiseTo(most, other.most);
+			JoinLimits(other);
+		}
+		void JoinLimits(const Measure& other)
+		{
+			LowerTo(least, other.least);
+			RaiseTo(ratio, other.ratio);
+		}
+	};
 	// the nearest point of the reference to a point of the part
 	struct Hit
 	{
@@ -239,6 +272,13 @@ class DistanceBound
 		Type along;
 		float gap;
 	};
+	// What a walk before the first collapse is asked to tell: its steps, and the
+	// edge of the outline it left by. Such a walk may leave by any.
+	struct WalkNotes
+	{
+		std::vector<Crossed> steps;
+		uint64_t exit{kNoExit};
+	};
 	struct Segment
 	{
 		Vertex x0, x1;
@@ -272,30 +312,31 @@ class DistanceBound
 	bool CertifySpoke(uint32_t spoke, const Stop& first);
 	bool CertifyFace(FanFace& entry, bool survivorOpen);
 
-	// an edge of the part between two points where the reference is known
-	bool OnSameFace(const Stop& last, const Stop& next);
-	bool OnCorner(const Stop& stop, uint32_t r);
-	bool SegmentWithin(const Vertex& from, const Hit& hitFrom, const Vertex& to, const Hit& hitTo);
-	bool Query(const Vertex& at, uint32_t face, Hit& hit);
-	bool VertexHit(VIndex v, Hit& hit);
+	// an edge of the part between two points where the reference is known; what
+	// these measure goes to the last argument
+	static bool OnSameFace(const Stop& last, const Stop& next, Measure& measure);
+	bool OnCorner(const Stop& stop, uint32_t r, Measure& measure) const;
+	bool SegmentWithin(const Vertex& from, const Hit& hitFrom, const Vertex& to, const Hit& hitTo, Measure& measure);
+	bool Query(const Vertex& at, uint32_t face, Hit& hit, Measure& measure) const;
+	bool VertexHit(VIndex v, Hit& hit, Measure& measure);
 
 	// DistanceBoundEdges.cpp
 	const Cut* EdgeCovered(uint32_t ra, uint32_t rb);
 	bool EdgeWithin(uint32_t ra, uint32_t rb, Cut& cut);
 	bool ThroughWithin(uint32_t ra, uint32_t rb, Cut& cut);
-	bool WalkFromHolder(uint32_t ra, uint32_t rb, Cut& cut);
-	bool EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& start);
+	bool WalkFromHolder(uint32_t ra, uint32_t rb, Cut& cut, WalkNotes* notes = nullptr);
+	bool EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& start, WalkNotes* notes = nullptr);
 	Handover HandoverOf(uint32_t ra, uint32_t rb) const;
 	Handover HandoverAtPoint(uint32_t ra, uint32_t rb, uint32_t inside, uint32_t beyond) const;
-	bool HandsOverAt(const Handover& handover, VIndex va, VIndex vb, float gap);
+	bool HandsOverAt(const Handover& handover, uint64_t side, float gap) const;
 
 	// DistanceBoundFaces.cpp
 	bool Turned(const Vertex& normal) const;
-	bool TurnedWithin(bool ends);
+	bool TurnedWithin(bool ends, Measure& measure);
 	static bool Over(const Vertex corner[3], const Vertex& normal, const Vertex& q);
-	bool PiecesWithin();
-	bool WholeWithin(float known, float smallest, float floor, float& whole);
-	bool CutBands(const Under& under, float inner, float most, float known, float& whole);
+	bool PiecesWithin(Measure& measure);
+	bool WholeWithin(float known, float smallest, float floor, Measure& whole);
+	bool CutBands(const Under& under, float inner, float most, float known, Measure& whole);
 	bool FollowUnder(Under& under);
 	void StartUnder(Under& under);
 	bool StartAt(Under& under, uint32_t face, bool liesOver);
@@ -305,16 +346,16 @@ class DistanceBound
 
 	// DistanceBoundSetup.cpp
 	void ForgetCandidate();
-	bool FollowOnce(uint32_t ra, uint32_t rb);
+	bool FollowOnce(uint32_t ra, uint32_t rb, WalkNotes& notes);
 	bool HoldInPieces(PartSurface& surface, uint32_t ra, uint32_t rb, bool all);
 	void AdoptVertices(Adoption& run);
 	void AdoptVertex(Adoption& run, uint32_t r, FIndex from);
 	void AdoptEdges(Adoption& run);
 	void MeasureVertices(Adoption& run);
 	void MeasureEdges(Adoption& run);
-	bool MeasureEdge(const Adoption& run, HIndex edge);
+	bool MeasureEdge(const Adoption& run, HIndex edge, Measure& measure);
 	void MeasureFaces(Adoption& run);
-	bool MeasureFace(const Adoption& run, FIndex iF);
+	bool MeasureFace(const Adoption& run, FIndex iF, Measure& measure);
 	void BlameFace(Adoption& run, FIndex iF) const;
 	void BlameAround(Adoption& run, VIndex v) const;
 
@@ -333,23 +374,6 @@ class DistanceBound
 	void StandBeyond();
 	void AddThrough(uint32_t slot, uint32_t ra, uint32_t rb);
 
-	void RaiseRatio(float distanceSq, float toleranceSq)
-	{
-		if (toleranceSq > 0)
-			RaiseTo(ratio, distanceSq / toleranceSq);
-	}
-	// a distance measured from the part to a reference face
-	void Record(float distance, float toleranceSq)
-	{
-		RaiseTo(sampled, distance);
-		LowerTo(leastSeen, toleranceSq);
-		RaiseRatio(distance * distance, toleranceSq);
-	}
-	void ForgetSamples()
-	{
-		sampled = 0;
-		leastSeen = std::numeric_limits<float>::max();
-	}
 	// a distance measured from the reference to a face after the collapse
 	void RecordIn(const Cover& cover, float distance, float toleranceSq)
 	{
@@ -357,7 +381,7 @@ class DistanceBound
 			RaiseTo(fan[cover.fanIndex].error, distance);
 		else if (distance > faceError[cover.slot] || toleranceSq < least[cover.slot])
 			beyond.push_back({cover.slot, distance, toleranceSq});
-		RaiseRatio(distance * distance, toleranceSq);
+		measured.RaiseRatio(distance * distance, toleranceSq);
 	}
 
 	bool Frozen(VIndex name) const { return name < part.frozen.size() && part.frozen[name]; }
@@ -487,15 +511,14 @@ class DistanceBound
 	Cut spare;
 	std::vector<Passed> passes;
 	std::vector<Beyond> beyond;
-	// the largest squared ratio of a distance to its tolerance, the largest
-	// distance measured from the part, and the smallest tolerance measured against
-	float ratio{0}, sampled{0}, leastSeen{0};
+	// Of the candidate, or of all the setup measures. The largest distance is of
+	// those from the part to the reference: one the other way is its face's.
+	Measure measured;
 
 	// scratch of the tests
 	std::vector<uint32_t> between; // the slots the last EdgeWalk() passed between the two ends
 	std::vector<Segment> segments;
 	std::vector<Piece> pieces;
-	std::vector<Crossed>* crossed{nullptr}; // where EdgeWalk() lists its steps, for Adopt()
 
 	// With DecimatorPart::Options::wholeFaces: the reference vertices the tested face
 	// holds, and the triangles the last FollowUnder() took, by its stamp, with
@@ -511,11 +534,9 @@ class DistanceBound
 	// order.
 	std::unordered_map<uint64_t, uint32_t> outlineAt;
 	std::vector<std::pair<uint64_t, uint32_t>> outlineThrough;
-	// With DecimatorPart::Record::Vertices: Handover::exit of each reference edge that
-	// has one, and while RecordEdges() finds them, that of the last walk.
+	// With DecimatorPart::Record::Vertices: Handover::exit of each reference edge
+	// that has one.
 	std::unordered_map<uint64_t, uint64_t> exits;
-	uint64_t exited{kNoExit};
-	bool recording{false};
 };
 
 } // namespace detail

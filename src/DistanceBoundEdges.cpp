@@ -51,7 +51,7 @@ const DistanceBound::Cut* DistanceBound::EdgeCovered(uint32_t ra, uint32_t rb)
 	cut->key = key;
 	cut->count = 0;
 	cut->atSurvivor = -1;
-	leastSeen = std::min({leastSeen, reference.tolerance[ra], reference.tolerance[rb]});
+	LowerTo(measured.least, std::min(reference.tolerance[ra], reference.tolerance[rb]));
 	between.clear();
 	cut->covered = Changed(ra) || Changed(rb) ? EdgeWithin(ra, rb, *cut) : ThroughWithin(ra, rb, *cut);
 	if (!cut->covered)
@@ -79,7 +79,7 @@ bool DistanceBound::EdgeWithin(uint32_t ra, uint32_t rb, Cut& cut)
 			return false;
 		RaiseTo(faceA.error, std::sqrt(gapSq));
 		RaiseTo(faceB.error, std::sqrt(gapSq));
-		RaiseRatio(gapSq, toleranceSq);
+		measured.RaiseRatio(gapSq, toleranceSq);
 		return true;
 	};
 	// two faces of the fan next to each other: the point nearest the new edge
@@ -128,13 +128,13 @@ bool DistanceBound::ThroughWithin(uint32_t ra, uint32_t rb, Cut& cut)
 }
 
 // from the face that holds `ra`, or a face at the vertex that sits on it
-bool DistanceBound::WalkFromHolder(uint32_t ra, uint32_t rb, Cut& cut)
+bool DistanceBound::WalkFromHolder(uint32_t ra, uint32_t rb, Cut& cut, WalkNotes* notes)
 {
 	Cover start;
 	if (!(holder[ra] & kOnVertex))
-		return CoverOfFace(slotFace[holder[ra]], start) && EdgeWalk(ra, rb, cut, start);
+		return CoverOfFace(slotFace[holder[ra]], start) && EdgeWalk(ra, rb, cut, start, notes);
 	for (const FIndex iF : halfMesh.VAdjacentFaces(holder[ra] & ~kOnVertex))
-		if (CoverOfFace(iF, start) && EdgeWalk(ra, rb, cut, start))
+		if (CoverOfFace(iF, start) && EdgeWalk(ra, rb, cut, start, notes))
 			return true;
 	return false;
 }
@@ -153,7 +153,7 @@ bool DistanceBound::WalkFromHolder(uint32_t ra, uint32_t rb, Cut& cut)
 #if defined(__GNUC__) && !defined(__SANITIZE_ADDRESS__)
 [[gnu::flatten]]
 #endif
-bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& start)
+bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& start, WalkNotes* notes)
 {
 	between.clear();
 	// a face that holds the vertex under this end, not the end, holds a piece
@@ -221,9 +221,15 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 				// Out through the frozen outline, at an edge where the edge
 				// may be handed over: the face beyond holds what is left
 				// of it from a point this close to that side on.
-				if (leaves && Frozen(current.name[c]) && Frozen(current.name[(c + 1) % 3]) && HandsOverAt(handover, current.name[c], current.name[(c + 1) % 3], std::sqrt(distanceSq)))
-					return HoldsRest(std::sqrt(distanceSq), toleranceSq);
-				continue;
+				const VIndex va = current.name[c], vb = current.name[(c + 1) % 3];
+				if (!leaves || !Frozen(va) || !Frozen(vb))
+					continue;
+				const uint64_t side = EdgeKey(part.vertexId[va], part.vertexId[vb]);
+				if (notes)
+					notes->exit = side;
+				else if (!HandsOverAt(handover, side, std::sqrt(distanceSq)))
+					continue;
+				return HoldsRest(std::sqrt(distanceSq), toleranceSq);
 			}
 			// towards the face looked for, then where the edge runs over
 			// the side and not past an end of it
@@ -249,8 +255,8 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 		const Cover left = current;
 		CoverOfFace(next.face, current);
 		RecordIn(current, gap, toleranceSq);
-		if (crossed)
-			crossed->push_back({halfMesh.FHalfEdgeNth(left.face, chosen), along, gap});
+		if (notes)
+			notes->steps.push_back({halfMesh.FHalfEdgeNth(left.face, chosen), along, gap});
 		// a new edge: between two faces of the fan, from the survivor
 		if (left.fanIndex != math::NO_ID && current.fanIndex != math::NO_ID) {
 			const int c1 = (chosen + 1) % 3;
@@ -288,18 +294,15 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 }
 
 // whether an edge at a side of the outline, this close to it, is handed over
-bool DistanceBound::HandsOverAt(const Handover& handover, VIndex va, VIndex vb, float gap)
+bool DistanceBound::HandsOverAt(const Handover& handover, uint64_t side, float gap) const
 {
-	const uint64_t side = EdgeKey(part.vertexId[va], part.vertexId[vb]);
 	if (part.around) {
 		if (handover.edge == math::NO_ID)
 			return false;
 		const DecimatorPart::OutlineEdge& edge = part.outlineEdges[handover.edge];
 		return gap <= handover.most && side == EdgeKey(edge.a, edge.b);
 	}
-	if (recording)
-		exited = side;
-	return part.record != DecimatorPart::Record::Vertices || recording || handover.exit == side;
+	return part.record != DecimatorPart::Record::Vertices || handover.exit == side;
 }
 
 DistanceBound::Handover DistanceBound::HandoverOf(uint32_t ra, uint32_t rb) const

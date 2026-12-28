@@ -493,8 +493,9 @@ no vertex moved; `repair = false` refuses such input instead).
 - `vertexError` (quadric bound only): the error an earlier pass spent at each
   vertex (squared, as `SimplifyResult::vertexError` returned it). The pass then
   works with what is left. Needs `vertexMaxError`.
-- `reference`, `wholeFaces`:
-  distance bound only, see [below](#the-distance-bound).
+- `reference`, `wholeFaces`: distance bound only, see
+  [below](#the-distance-bound). `Mesh::Simplify` refuses an option of the other
+  bound: it warns and leaves the mesh as it is.
 - `locked`: nonzero locks. The vertex stays at its exact position and an edge
   between two locked vertices is never removed. An unlocked neighbour may
   collapse onto it unless that would join two locked vertices by a new edge.

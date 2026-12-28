@@ -17,7 +17,7 @@ faster. Bounded runs return different faces than 0.5.3 for the same input.
   tolerances thick a face can then cut through the inside, further from the
   input than the bound. `SimplifyParams::wholeFaces` (off by default) holds
   every new face within the bound all over, for some more time and a few more
-  faces. **Python:** `whole_faces` in `simplify()`, `decimate_piece()` and
+  faces; it is refused with another bound. **Python:** `whole_faces` in `simplify()`, `decimate_piece()` and
   `finish_seam()`; it raises `ValueError` with another bound.
 - **A later pass measured against the first input.**
   `SimplifyParams::reference` gives the surface that `ErrorBound::Distance`
@@ -32,7 +32,8 @@ faster. Bounded runs return different faces than 0.5.3 for the same input.
   `SimplifyParams::maxStep` (0, the default, is no limit) rejects a collapse
   whose faces are more than that many tolerances from the faces they replace.
   The largest errors get smaller for some more faces; they are still not
-  bounded, which takes `ErrorBound::Distance`. **Python:** `max_step` in the
+  bounded, which takes `ErrorBound::Distance`, and that refuses it.
+  **Python:** `max_step` in the
   same three functions; it raises `ValueError` with `bound="distance"`.
 - **`TriangleBVH::Split::Morton`**: a tree cut along a Z-order curve, several
   times faster to build than the default and somewhat slower to query, for a
@@ -80,6 +81,7 @@ faster. Bounded runs return different faces than 0.5.3 for the same input.
 
 - The inside of an input face is not measured against the output, and the
   inside of most new faces only with `wholeFaces`.
+- `wholeFaces` takes long around a vertex that thousands of faces share.
 
 ## [0.5.3]
 

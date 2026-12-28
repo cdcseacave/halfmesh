@@ -115,8 +115,8 @@ struct SimplifyReference
 // What Simplify may collapse and when it stops. The per-vertex arrays have one
 // entry per input vertex; on input that needs the implicit repair a copy of a
 // split vertex takes its source's entries. Through Mesh::Simplify,
-// maxNormalChange, minAngle, maxStep, wholeFaces, regularize and threads apply
-// only with a bound or a lock.
+// maxNormalChange, minAngle, maxStep, regularize and threads apply only with a
+// bound or a lock, and an option of the other bound is refused.
 struct SimplifyParams
 {
 	// faces to keep: in (0,1) a fraction of the input, > 1 a count, 1 no face

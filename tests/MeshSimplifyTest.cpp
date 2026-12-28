@@ -2765,8 +2765,10 @@ TEST(SimplifyParams, AnOptionOfTheOtherBoundIsRefused)
 		Mesh taken = input;
 		taken.Simplify(params);
 		EXPECT_LT(taken.faces.size(), input.faces.size());
-		(distance ? params.maxStep : params.minAngle) = 1.5f;
-		params.wholeFaces = !distance;
+		if (distance)
+			params.maxStep = 1.5f;
+		else
+			params.wholeFaces = true;
 		Mesh refused = input;
 		refused.Simplify(params);
 		ExpectSameMesh(refused, input);

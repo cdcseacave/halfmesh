@@ -62,6 +62,7 @@ The `Mesh` class is split across several TUs by concern:
     record of a part that comes without one.
   - `DistanceReference.h` / `.cpp` — the surface the distance bound measures against, a
     part's own or one that parts share.
+  - `EdgeLists.h` — the reference edges that pass over each face, a linked list per face.
   - `IndexUtils.h` — row gathering, faces at vertices, edge keys and the index containers.
   - `EdgeRecordsCheck.h` / `.cpp` — test hooks only: checks the record from outside.
 - `MeshPiece.cpp` — `Mesh::DecimatePiece`: repair, hole closing, component removal and
