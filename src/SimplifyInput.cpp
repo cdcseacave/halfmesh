@@ -24,7 +24,7 @@ SimplifyInput::SimplifyInput(std::span<const Vertex> inVertices, std::span<const
     vertices(repaired.unchanged ? inVertices : std::span<const Vertex>(repaired.vertices)),
     faces(repaired.unchanged ? inFaces : std::span<const Face>(repaired.faces)),
     distance(HasBound() && params.bound == ErrorBound::Distance),
-    external(distance && !params.referenceFaces.empty())
+    external(distance && params.reference.Given())
 {
 	const VIndex numVertices = static_cast<VIndex>(vertices.size());
 	const bool locksOpen = params.lockBoundary || !params.lockBoundaryMask.empty();
@@ -90,12 +90,12 @@ std::vector<uint8_t> SimplifyInput::OpenVertices() const
 
 void SimplifyInput::SetOptions(DecimatorPart& part) const
 {
-	part.maxNormalChange = params.maxNormalChange;
-	part.minAngle = params.minAngle;
-	part.maxStep = params.maxStep > 0 ? params.maxStep : 0.f;
-	part.regularize = params.regularize > 0 ? params.regularize : 0.f;
-	part.distance = distance;
-	part.wholeFaces = distance && params.wholeFaces;
+	part.options.maxNormalChange = params.maxNormalChange;
+	part.options.minAngle = params.minAngle;
+	part.options.maxStep = params.maxStep > 0 ? params.maxStep : 0.f;
+	part.options.regularize = params.regularize > 0 ? params.regularize : 0.f;
+	part.options.distance = distance;
+	part.options.wholeFaces = distance && params.wholeFaces;
 }
 
 void SimplifyInput::SetVertices(DecimatorPart& part) const

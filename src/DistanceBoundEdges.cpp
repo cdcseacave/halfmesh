@@ -314,7 +314,7 @@ DistanceBound::Handover DistanceBound::HandoverOf(uint32_t ra, uint32_t rb) cons
 	if (inside == math::NO_ID || beyond == math::NO_ID || ((inside | beyond) & kOnVertex))
 		return at;
 	const std::vector<Face>& faces = *part.callerFaces;
-	const uint64_t key = part.shared ? EdgeKey(ra, rb) : EdgeKey(part.refId[ra], part.refId[rb]);
+	const uint64_t key = EdgeKey(part.RefName(ra), part.RefName(rb));
 	const auto OnRecord = [&](uint32_t face) {
 		if (face == inside || face == beyond)
 			return true;
@@ -389,7 +389,7 @@ DistanceBound::Handover DistanceBound::HandoverOf(uint32_t ra, uint32_t rb) cons
 // piece beyond finds too, the edge taken from its lower end.
 DistanceBound::Handover DistanceBound::HandoverAtPoint(uint32_t ra, uint32_t rb, uint32_t inside, uint32_t beyond) const
 {
-	if (part.shared ? ra > rb : part.refId[ra] > part.refId[rb]) {
+	if (part.RefName(ra) > part.RefName(rb)) {
 		std::swap(ra, rb);
 		std::swap(inside, beyond);
 	}

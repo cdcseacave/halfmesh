@@ -113,7 +113,7 @@ DistanceReference::DistanceReference(DecimatorPart& part) :
 	tree = &*ownTree;
 	MeasureScale(ownMesh, tolerance, shortest, reach, smallest);
 	ownFacesAt = FacesAtVertices(ownMesh.vertices.size(), ownMesh.faces);
-	if (part.wholeFaces)
+	if (part.options.wholeFaces)
 		FacesAcross(ownMesh, ownFacesAt, ownAcross);
 }
 

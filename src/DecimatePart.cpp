@@ -104,10 +104,10 @@ void SplitPinchedVertices(DecimatorPart& part)
 DecimatorPart FirstPhase(const DecimatorPart& part, const std::vector<uint8_t>& held)
 {
 	DecimatorPart first = part;
-	first.distance = false;
-	first.maxStep = kFirstStep;
-	first.stepAbove = kFirstFree;
-	first.leaveWithin = 1 / kFirstShare;
+	first.options.distance = false;
+	first.options.maxStep = kFirstStep;
+	first.options.stepAbove = kFirstFree;
+	first.options.leaveWithin = 1 / kFirstShare;
 	first.tolerance = std::move(first.refTolerance);
 	for (float& value : first.tolerance)
 		value = std::max(value, 0.f) * kFirstShare;
@@ -123,13 +123,8 @@ DecimatorPart FirstPhase(const DecimatorPart& part, const std::vector<uint8_t>& 
 DecimatorPart SecondPhase(const DecimatorPart& part, DecimatorPart first)
 {
 	DecimatorPart second;
-	second.maxNormalChange = part.maxNormalChange;
-	second.minAngle = part.minAngle;
-	second.regularize = part.regularize;
-	second.targetFaces = part.targetFaces;
-	second.distance = true;
+	second.options = part.options;
 	second.unmeasured = true;
-	second.wholeFaces = part.wholeFaces;
 	second.refVertices = part.vertices;
 	second.refFaces = part.faces;
 	second.refId = part.vertexId;
@@ -182,9 +177,10 @@ std::optional<PartRun> DecimateInPhases(DecimatorPart& part)
 
 } // namespace
 
-PartRun DecimatePart(DecimatorPart& part, bool phases)
+PartRun DecimatePart(DecimatorPart& part)
 {
-	ASSERT(!phases || (part.distance && !part.shared && part.refVertices.empty() && part.seed.empty() && part.ownedHead.empty()));
+	// its own reference, and nothing on record
+	const bool phases = part.options.distance && !part.shared && part.refVertices.empty() && part.seed.empty() && part.ownedHead.empty();
 	// (most pieces of a large mesh pinch somewhere along their outline)
 	if (!part.frozen.empty())
 		SplitPinchedVertices(part);
@@ -204,12 +200,7 @@ void CountRun(const DecimatorPart& part, [[maybe_unused]] const PartRun& run, Si
 #ifdef HALFMESH_TEST_HOOKS
 	result.numPhasedParts += run.phaseRuns > 0;
 	result.numPhaseRuns += run.phaseRuns;
-	result.numThroughEdges += part.numThrough;
-	result.numOutlineExits += part.numExits;
-	result.numTurnedFaces += part.numTurned;
-	result.numWholeFaces += part.numWhole;
-	result.numFollowedFaces += part.numFacesFollowed;
-	result.numCutFaces += part.numFacesCut;
+	result.counters += part.counters;
 #endif
 }
 

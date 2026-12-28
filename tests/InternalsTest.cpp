@@ -24,6 +24,7 @@
 #include "Decimator.h"
 #include "MeshRemeshShared.h"
 #include "ParallelFor.h"
+#include "SurfaceGap.h"
 
 #include <halfmesh/TriangleBVH.h>
 
@@ -379,7 +380,7 @@ TEST(InternalsTest, AVertexLeavesItsPlaceOnlyWithinTheTolerance)
 		SCOPED_TRACE(limited);
 		halfmesh::detail::DecimatorPart part = GridPart(n, height * height);
 		part.vertices[lifted].z() = height;
-		part.leaveWithin = limited ? 0.25f : 0.f;
+		part.options.leaveWithin = limited ? 0.25f : 0.f;
 		ASSERT_TRUE(halfmesh::detail::Decimate(part));
 		EXPECT_LT(part.faces.size(), size_t(2 * n * n) / 2);
 		bool inPlace = false;
@@ -400,7 +401,7 @@ TEST(InternalsTest, AnUnmeasuredPartIsMeasuredAgainstItsReference)
 	for (const float height : {0.5f * tolerance, 2 * tolerance}) {
 		SCOPED_TRACE(height);
 		halfmesh::detail::DecimatorPart part = GridPart(n, tolerance * tolerance);
-		part.distance = true;
+		part.options.distance = true;
 		part.unmeasured = true;
 		part.refVertices = part.vertices;
 		part.refVertices[lifted].z() = height;

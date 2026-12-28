@@ -163,7 +163,7 @@ bool Decimation::Start()
 		return false;
 	// (no early way out for a part already at its target: a run that continues
 	// from this one needs its quadrics and its error rows all the same)
-	if (part.distance) {
+	if (part.options.distance) {
 		distanceBound.emplace(part, halfMesh, faceSlot);
 		halfMesh.faceMirror.values = &faceSlot;
 		if (part.unmeasured && !distanceBound->Adopt(part.offending))
@@ -178,14 +178,14 @@ bool Decimation::Start()
 		halfMesh.faceMirror.values = &part.faceId;
 	}
 	if (part.quadrics.empty() || distanceBound)
-		BuildQuadrics(halfMesh, part.vertices, part.quadrics, part.lines, part.regularize);
+		BuildQuadrics(halfMesh, part.vertices, part.quadrics, part.lines, part.options.regularize);
 	regularized = !part.lines.empty();
 	ASSERT(!regularized || part.lines.size() == numVertices);
-	if (part.maxNormalChange > 0)
-		cosNormalChange = CosOfDegrees(part.maxNormalChange);
+	if (part.options.maxNormalChange > 0)
+		cosNormalChange = CosOfDegrees(part.options.maxNormalChange);
 	foldGuarded = cosNormalChange > -2;
-	if (part.minAngle > 0)
-		cosMinAngle = CosOfDegrees(part.minAngle);
+	if (part.options.minAngle > 0)
+		cosMinAngle = CosOfDegrees(part.options.minAngle);
 	guarded = foldGuarded || cosMinAngle < 2;
 
 	const EIndex numEdges = halfMesh.ESize();
@@ -205,7 +205,7 @@ bool Decimation::Start()
 
 void Decimation::Run()
 {
-	while (halfMesh.FSize() > part.targetFaces && !queue.empty()) {
+	while (halfMesh.FSize() > part.options.targetFaces && !queue.empty()) {
 		const EIndex iE = queue.peek().key;
 		Collapse collapse;
 		Chain chain;
@@ -295,7 +295,7 @@ bool Decimation::Accept(EIndex iE, Collapse& collapse, Chain& chain)
 	const bool fits = ShapeFits(iE, collapse);
 	if (!fits && !endsToTry)
 		return false;
-	if (!distanceBound && ((part.maxStep > 0 && !StepFits(collapse, candidate.point)) || (part.leaveWithin > 0 && !PlacesStayNear(collapse))))
+	if (!distanceBound && ((part.options.maxStep > 0 && !StepFits(collapse, candidate.point)) || (part.options.leaveWithin > 0 && !PlacesStayNear(collapse))))
 		return false;
 	if (JoinsBeyondLock(collapse) || !ChainFits(iE, collapse, chain))
 		return false;
@@ -399,7 +399,7 @@ bool Decimation::GuardsPass(const Collapse& collapse) const
 	return !(worstNew > worstOld);
 }
 
-// DecimatorPart::maxStep. The quadric bound holds the mean over the planes a
+// DecimatorPart::Options::maxStep. The quadric bound holds the mean over the planes a
 // vertex merged, and one collapse may still move the surface far: the faces after
 // it are held to this many tolerances of the faces before. Faces that fold over
 // each other cannot be compared. `point` is where the survivor stands, before it
@@ -407,17 +407,17 @@ bool Decimation::GuardsPass(const Collapse& collapse) const
 bool Decimation::StepFits(const Collapse& collapse, const Quadric::Point3& point)
 {
 	const float tolerance = ToleranceOf(collapse.v0, collapse.v1);
-	if (part.stepAbove > 0) {
+	if (part.options.stepAbove > 0) {
 		// (the far steps are those of the collapses near the bound)
 		const Quadric planes = part.quadrics[collapse.v0] + part.quadrics[collapse.v1];
-		if (WithinBound(planes, static_cast<EdgeCost>(planes * point), part.stepAbove * tolerance))
+		if (WithinBound(planes, static_cast<EdgeCost>(planes * point), part.options.stepAbove * tolerance))
 			return true;
 	}
 	const float gap = heightGap(halfMesh, part.vertices, collapse);
-	return gap >= 0 ? !(gap * gap > part.maxStep * part.maxStep * tolerance) : gap == kGapOpen;
+	return gap >= 0 ? !(gap * gap > part.options.maxStep * part.options.maxStep * tolerance) : gap == kGapOpen;
 }
 
-// DecimatorPart::leaveWithin: whether the input places the collapse takes a
+// DecimatorPart::Options::leaveWithin: whether the input places the collapse takes a
 // vertex out of stay near the faces after it.
 bool Decimation::PlacesStayNear(const Collapse& collapse) const
 {
@@ -439,7 +439,7 @@ bool Decimation::PlacesStayNear(const Collapse& collapse) const
 		return false;
 	};
 	for (const VIndex mover : collapse.Movers())
-		if (mover != math::NO_ID && !part.moved[mover] && !StaysNear(part.vertices[mover], part.leaveWithin * Tolerances()[mover]))
+		if (mover != math::NO_ID && !part.moved[mover] && !StaysNear(part.vertices[mover], part.options.leaveWithin * Tolerances()[mover]))
 			return false;
 	return true;
 }
@@ -603,14 +603,12 @@ void Decimation::RefreshAround(VIndex survivor)
 void Decimation::RefreshQuadrics(VIndex v)
 {
 	Quadric planes(0, 0, 0, 0), line(0, 0, 0, 0);
-	Eigen::Matrix<real, 3, 1> sum = Eigen::Matrix<real, 3, 1>::Zero();
-	uint32_t degree = 0;
+	Regularizer regularizer;
 	const bool open = halfMesh.VIsBoundary(v);
 	for (const FIndex iF : halfMesh.VAdjacentFaces(v)) {
 		const Eigen::Matrix<real, 3, 1>& normal = faceNormals[faceSlot[iF]];
 		planes += facePlanes[faceSlot[iF]];
-		sum += normal;
-		++degree;
+		regularizer.Add(normal);
 		if (!open)
 			continue;
 		for (const HIndex iHe : halfMesh.FAdjacentHalfedges(iF)) {
@@ -624,9 +622,7 @@ void Decimation::RefreshQuadrics(VIndex v)
 	part.quadrics[v] = planes;
 	if (!regularized)
 		return;
-	const real length = sum.norm();
-	if (part.regularize > 0 && length > 0)
-		line += LineQuadric(part.vertices[v], sum / length, real(part.regularize) * degree);
+	regularizer.AddTo(line, part.vertices[v], part.options.regularize);
 	part.lines[v] = line;
 }
 

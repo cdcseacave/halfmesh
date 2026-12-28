@@ -77,7 +77,7 @@ bool IsSurface(std::span<const Vertex> vertices, const Face& face)
 // The reference under each vertex of the mesh, which lies in `box`.
 void FindUnder(const SimplifyInput& input, Eigen::AlignedBox<Type, 3> box, BS::light_thread_pool& pool, Reference& held)
 {
-	const std::span<const Vertex> refVertices = input.params.referenceVertices;
+	const std::span<const Vertex> refVertices = input.params.reference.vertices;
 	const size_t numVertices = input.vertices.size();
 	held.under.assign(numVertices, NO_ID);
 	held.toleranceAt.assign(numVertices, 0.f);
@@ -86,8 +86,8 @@ void FindUnder(const SimplifyInput& input, Eigen::AlignedBox<Type, 3> box, BS::l
 	box.max().array() += reach;
 	Mesh probe;
 	std::vector<uint32_t> faceId;
-	for (size_t f = 0; f < input.params.referenceFaces.size(); ++f) {
-		const Face& face = input.params.referenceFaces[f];
+	for (size_t f = 0; f < input.params.reference.faces.size(); ++f) {
+		const Face& face = input.params.reference.faces[f];
 		if (!IsSurface(refVertices, face))
 			continue;
 		Eigen::AlignedBox<Type, 3> around(refVertices[face[0]]);
@@ -116,13 +116,13 @@ void FindUnder(const SimplifyInput& input, Eigen::AlignedBox<Type, 3> box, BS::l
 
 Reference HoldReference(const SimplifyInput& input)
 {
-	const std::span<const Vertex> refVertices = input.params.referenceVertices;
+	const std::span<const Vertex> refVertices = input.params.reference.vertices;
 	const size_t numRef = refVertices.size();
 	Reference held{std::vector<float>(numRef), std::vector<FIndex>(numRef, NO_ID), std::vector<float>(numRef, 0.f), {}, {}};
 	std::vector<float>& tolerance = held.tolerance;
 	for (size_t r = 0; r < numRef; ++r)
-		tolerance[r] = input.params.referenceMaxError[r] > 0 ? input.params.referenceMaxError[r] : -1.f;
-	SpreadTolerance(tolerance, input.params.referenceFaces);
+		tolerance[r] = input.params.reference.maxError[r] > 0 ? input.params.reference.maxError[r] : -1.f;
+	SpreadTolerance(tolerance, input.params.reference.faces);
 	Mesh probe;
 	probe.vertices.assign(input.vertices.begin(), input.vertices.end());
 	probe.faces.assign(input.faces.begin(), input.faces.end());
@@ -146,8 +146,8 @@ Reference HoldReference(const SimplifyInput& input)
 // vertex of the mesh, and three rings more. Returns the index in the part of each vertex, NO_ID when cut.
 std::vector<uint32_t> CutReference(const SimplifyInput& input, const Reference& held, DecimatorPart& part)
 {
-	const std::span<const Vertex> refVertices = input.params.referenceVertices;
-	const std::span<const Face> refFaces = input.params.referenceFaces;
+	const std::span<const Vertex> refVertices = input.params.reference.vertices;
+	const std::span<const Face> refFaces = input.params.reference.faces;
 	const size_t numRef = refVertices.size();
 	std::vector<uint8_t> near(numRef), taken(refFaces.size(), 0);
 	for (size_t r = 0; r < numRef; ++r)
@@ -210,7 +210,7 @@ void SetReference(const SimplifyInput& input, DecimatorPart& part)
 			continue;
 		const Face& face = input.faces[f];
 		int on = 0;
-		while (on < 3 && !(input.vertices[face[on]] == input.params.referenceVertices[r] && part.refIndex[face[on]] == NO_ID))
+		while (on < 3 && !(input.vertices[face[on]] == input.params.reference.vertices[r] && part.refIndex[face[on]] == NO_ID))
 			++on;
 		if (on < 3) {
 			part.refIndex[face[on]] = local[r];
@@ -238,7 +238,7 @@ SimplifiedMesh SimplifyWhole(const SimplifyInput& input, size_t targetFaces, Sim
 	std::iota(part.faceId.begin(), part.faceId.end(), 0u);
 	part.vertexId.resize(input.vertices.size());
 	std::iota(part.vertexId.begin(), part.vertexId.end(), 0u);
-	part.targetFaces = targetFaces;
+	part.options.targetFaces = targetFaces;
 	input.SetVertices(part);
 	if (input.external)
 		SetReference(input, part);
@@ -251,7 +251,7 @@ SimplifiedMesh SimplifyWhole(const SimplifyInput& input, size_t targetFaces, Sim
 	if (input.external && part.refFaces.empty()) {
 		part.moved.resize(part.vertices.size(), 0); // the reference is nowhere near: the mesh stays as it is
 	} else {
-		run = DecimatePart(part, input.distance && !input.external);
+		run = DecimatePart(part);
 		if (!run.decimated)
 			REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
 	}
@@ -353,6 +353,12 @@ void WriteResult(const SimplifyInput& input, SimplifiedMesh mesh, SimplifyArrays
 
 } // namespace
 
+bool SimplifyReference::Valid() const
+{
+	const size_t numVertices = vertices.size();
+	return numVertices > 0 && !faces.empty() && maxError.size() == numVertices && std::all_of(faces.begin(), faces.end(), [numVertices](const Face& face) { return face[0] < numVertices && face[1] < numVertices && face[2] < numVertices; });
+}
+
 SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<const Face> faces, const SimplifyParams& params)
 {
 	SimplifyArraysResult result;
@@ -363,7 +369,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<
 	ASSERT(params.lockBoundaryMask.empty() || params.lockBoundaryMask.size() == vertices.size());
 	ASSERT(params.vertexError.empty() || (hasBound && params.bound == ErrorBound::Quadric && params.vertexError.size() == vertices.size()));
 	ASSERT(params.bound == ErrorBound::Quadric || hasBound);
-	ASSERT(params.referenceFaces.empty() || (params.bound == ErrorBound::Distance && params.referenceMaxError.size() == params.referenceVertices.size()));
+	ASSERT(!params.reference.Given() || (params.bound == ErrorBound::Distance && params.reference.Valid()));
 	if (faces.empty() || (!hasBound && params.target == 1.f)) {
 		result.unchanged = true;
 		return result;

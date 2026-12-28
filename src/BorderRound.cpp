@@ -134,7 +134,7 @@ class BorderRound
 			if (!jobs[i])
 				return PrepareShared();
 			BuildChunk(pass, jobs[i]->part);
-			jobs[i]->run = DecimatePart(jobs[i]->part, false);
+			jobs[i]->run = DecimatePart(jobs[i]->part);
 		});
 		PutBack(pass);
 		if (!pass.followed)
@@ -599,7 +599,6 @@ class BorderRound
 #ifdef HALFMESH_TEST_HOOKS
 		lists = lists || (input.distance && input.params.checkEdgeRecordsForTest);
 #endif
-		const auto Global = [&](uint32_t r) { return pass.shares ? r : part.refId[r]; };
 		for (size_t i = 0; i < part.faces.size(); ++i) {
 			const Face& face = part.faces[i];
 			StageFace row{Face(part.vertexId[face[0]], part.vertexId[face[1]], part.vertexId[face[2]]), stage.faceOrigin[part.faceId[i]], 0};
@@ -607,15 +606,15 @@ class BorderRound
 				row.error = part.faceError[i];
 			if (lists) {
 				// (a shared reference is linked through the list of the stage)
-				if (pass.shares)
+				if (part.shared)
 					row.owned = part.ownedHead[i];
 				else
 					for (uint32_t r = part.ownedHead[i]; r != NO_ID; r = part.ownedNext[r]) {
-						stage.ownedNext[part.refId[r]] = row.owned;
-						row.owned = part.refId[r];
+						stage.ownedNext[part.RefName(r)] = row.owned;
+						row.owned = part.RefName(r);
 					}
 				for (uint32_t t = part.throughHead[i]; t != NO_ID; t = part.throughPool[t].next) {
-					stage.throughPool.push_back({Global(part.throughPool[t].ra), Global(part.throughPool[t].rb), row.through});
+					stage.throughPool.push_back({part.RefName(part.throughPool[t].ra), part.RefName(part.throughPool[t].rb), row.through});
 					row.through = static_cast<uint32_t>(stage.throughPool.size() - 1);
 				}
 			}

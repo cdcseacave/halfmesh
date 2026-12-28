@@ -502,7 +502,7 @@ class DistanceBound
 	std::vector<Piece> pieces;
 	std::vector<Crossed>* crossed{nullptr}; // where EdgeWalk() lists its steps, for Adopt()
 
-	// With DecimatorPart::wholeFaces: the reference vertices the tested face
+	// With DecimatorPart::Options::wholeFaces: the reference vertices the tested face
 	// holds, and the triangles the last FollowUnder() took, by its stamp, with
 	// how each lies over the face and the one it was taken for, if not itself.
 	std::vector<uint32_t> seeds;

@@ -457,14 +457,14 @@ bool DistanceBound::MeasureFace(const Adoption& run, FIndex iF)
 	const std::vector<Vertex>& vertices = part.vertices;
 	const Face face = halfMesh.F(iF);
 	const uint32_t slot = faceSlot[iF];
-	if (!part.wholeFaces && !Open(face[0]) && !Open(face[1]) && !Open(face[2]))
+	if (!part.options.wholeFaces && !Open(face[0]) && !Open(face[1]) && !Open(face[2]))
 		return true;
 	pieces.resize(1);
 	for (int c = 0; c < 3; ++c) {
 		pieces[0].x[c] = vertices[face[c]];
 		pieces[0].hit[c] = run.hits[face[c]];
 	}
-	if (part.wholeFaces) {
+	if (part.options.wholeFaces) {
 		seeds.clear();
 		for (uint32_t r = ownedHead[slot]; r != math::NO_ID; r = ownedNext[r])
 			seeds.push_back(r);
@@ -535,7 +535,7 @@ void DistanceBound::RecordEdges()
 		}
 	recording = false;
 #ifdef HALFMESH_TEST_HOOKS
-	part.numExits = exits.size();
+	part.counters.numOutlineExits = exits.size();
 #endif
 }
 

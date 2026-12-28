@@ -508,11 +508,11 @@ bool Mesh::Accepts(const SimplifyParams& params, const char* caller) const
 		return Refuse("the distance bound and vertexError need vertexMaxError");
 	if (distance && !params.vertexError.empty())
 		return Refuse("vertexError belongs to the quadric bound; give a later pass under the distance bound the first input as its reference");
-	const size_t numRef = params.referenceVertices.size();
-	if (numRef == 0 && params.referenceFaces.empty() && params.referenceMaxError.empty())
-		return true;
-	const auto Inside = [numRef](const Face& face) { return face[0] < numRef && face[1] < numRef && face[2] < numRef; };
-	if (!distance || numRef == 0 || params.referenceFaces.empty() || params.referenceMaxError.size() != numRef || !std::all_of(params.referenceFaces.begin(), params.referenceFaces.end(), Inside))
+	if (distance && params.maxStep > 0)
+		return Refuse("maxStep limits a collapse of the quadric bound; the distance bound already bounds the distance");
+	if (!distance && params.wholeFaces)
+		return Refuse("wholeFaces belongs to the distance bound");
+	if (params.reference.Given() && !(distance && params.reference.Valid()))
 		return Refuse("a reference needs its vertices, its faces with every index inside them, one bound per reference vertex and the distance bound");
 	return true;
 }
@@ -535,8 +535,8 @@ void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result)
 			return;
 		}
 		const SimplifyParams defaults;
-		if (params.maxNormalChange != defaults.maxNormalChange || params.minAngle != defaults.minAngle || params.maxStep != defaults.maxStep || params.wholeFaces || params.regularize != defaults.regularize || params.threads != defaults.threads)
-			REPORT_WARNING("Simplify: maxNormalChange, minAngle, maxStep, wholeFaces, regularize and threads apply only with a bound or a lock; ignored");
+		if (params.maxNormalChange != defaults.maxNormalChange || params.minAngle != defaults.minAngle || params.maxStep != defaults.maxStep || params.regularize != defaults.regularize || params.threads != defaults.threads)
+			REPORT_WARNING("Simplify: maxNormalChange, minAngle, maxStep, regularize and threads apply only with a bound or a lock; ignored");
 		Simplify(params.target);
 		return;
 	}

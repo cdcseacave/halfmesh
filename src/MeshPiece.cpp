@@ -116,10 +116,10 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 	std::vector<Vertex> refVertices;
 	std::vector<Face> refFaces;
 	std::vector<float> refBounds;
-	if (!simplify.referenceFaces.empty() && holesClosed > 0) {
-		refVertices.assign(simplify.referenceVertices.begin(), simplify.referenceVertices.end());
-		refFaces.assign(simplify.referenceFaces.begin(), simplify.referenceFaces.end());
-		refBounds.assign(simplify.referenceMaxError.begin(), simplify.referenceMaxError.end());
+	if (simplify.reference.Given() && holesClosed > 0) {
+		refVertices.assign(simplify.reference.vertices.begin(), simplify.reference.vertices.end());
+		refFaces.assign(simplify.reference.faces.begin(), simplify.reference.faces.end());
+		refBounds.assign(simplify.reference.maxError.begin(), simplify.reference.maxError.end());
 		std::vector<VIndex> index(vertices.size(), NO_ID);
 		for (size_t f = 0; f < faces.size(); ++f) {
 			if (faceOrigins[f] != NO_ID)
@@ -136,9 +136,7 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 			}
 			refFaces.push_back(face);
 		}
-		staged.referenceVertices = refVertices;
-		staged.referenceFaces = refFaces;
-		staged.referenceMaxError = refBounds;
+		staged.reference = {refVertices, refFaces, refBounds};
 	}
 	SimplifyResult simplified;
 	Simplify(staged, &simplified);

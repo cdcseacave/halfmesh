@@ -94,6 +94,24 @@ enum class ErrorBound : uint8_t {
 	Distance
 };
 
+// A surface that ErrorBound::Distance measures against in place of the input,
+// SimplifyParams::reference: all three arrays, or none. It may be larger than
+// the mesh and need not be manifold.
+struct SimplifyReference
+{
+	std::span<const HalfMesh::Vertex> vertices;
+	std::span<const HalfMesh::Face> faces;
+	// the bound of each vertex, a SQUARED distance; one that is not positive
+	// takes the smallest next to it
+	std::span<const float> maxError;
+
+	// whether any of it is given
+	bool Given() const { return !vertices.empty() || !faces.empty() || !maxError.empty(); }
+	// whether it is one to measure against: all three given, one bound for each
+	// vertex, and every face index inside the vertices
+	bool Valid() const;
+};
+
 // What Simplify may collapse and when it stops. The per-vertex arrays have one
 // entry per input vertex; on input that needs the implicit repair a copy of a
 // split vertex takes its source's entries. Through Mesh::Simplify,
@@ -117,23 +135,18 @@ struct SimplifyParams
 	// bound spent. Empty: none. A later pass under the distance bound is given
 	// the first input as its reference instead.
 	std::span<const float> vertexError;
-	// Distance bound only: the surface the distances are measured against, in
-	// place of the input, with the bound of each of its vertices (a SQUARED
-	// distance; one that is not positive takes the smallest next to it). For a
-	// later pass over a mesh an earlier pass decimated: given the first input
-	// as the reference, both passes together stay within its bound.
+	// Distance bound only: what the distances are measured against, with its own
+	// bound. For a later pass over a mesh an earlier pass decimated: given the
+	// first input as the reference, both passes together stay within its bound.
 	// vertexMaxError then only locks, where it is not positive, and is returned;
 	// the vertexError returned is measured against the reference.
-	// The reference may be larger than the mesh and need not be manifold. A
-	// part of the mesh further from it than the bound stays as it is. A locked
-	// vertex on an open edge is taken for the outline of a piece cut from a
-	// larger mesh, where the reference goes on: no vertex merges onto it. Such
-	// a run is not cut into parts: it is single-threaded.
-	// All three or none; SimplifyArrays reads them as given, Mesh::Simplify
-	// refuses arrays that do not fit.
-	std::span<const HalfMesh::Vertex> referenceVertices;
-	std::span<const HalfMesh::Face> referenceFaces;
-	std::span<const float> referenceMaxError;
+	// A part of the mesh further from the reference than the bound stays as it
+	// is. A locked vertex on an open edge is taken for the outline of a piece
+	// cut from a larger mesh, where the reference goes on: no vertex merges onto
+	// it. Such a run is not cut into parts: it is single-threaded.
+	// Mesh::Simplify refuses one that is not Valid(); SimplifyArrays needs it to
+	// be.
+	SimplifyReference reference;
 	// vertices that must stay: a locked vertex that a face uses is in the output
 	// at its exact position (one that no face uses goes with the repair, like any
 	// other), and an edge between two locked vertices is never removed. An
@@ -192,6 +205,37 @@ struct SimplifyParams
 #endif
 };
 
+#ifdef HALFMESH_TEST_HOOKS
+// test builds only: what the distance bound did, added up over all it ran on
+struct DistanceCounters
+{
+	// the times an input edge was put on record at a face it passes over
+	// between the faces that hold its ends
+	size_t numThroughEdges{0};
+	// with a reference given: the reference edges that left the mesh through
+	// its held outline before the first collapse, each of which leaves by the
+	// same edge of the outline after
+	size_t numOutlineExits{0};
+	// the times a face at an open edge was found turned against the input, and
+	// how many of those the input ended under, which were tested whole
+	size_t numTurnedFaces{0}, numWholeFaces{0};
+	// with SimplifyParams::wholeFaces: the faces the input was followed under,
+	// and those cut in pieces instead
+	size_t numFollowedFaces{0}, numCutFaces{0};
+
+	DistanceCounters& operator+=(const DistanceCounters& other)
+	{
+		numThroughEdges += other.numThroughEdges;
+		numOutlineExits += other.numOutlineExits;
+		numTurnedFaces += other.numTurnedFaces;
+		numWholeFaces += other.numWholeFaces;
+		numFollowedFaces += other.numFollowedFaces;
+		numCutFaces += other.numCutFaces;
+		return *this;
+	}
+};
+#endif
+
 struct SimplifyArraysResult
 {
 	// true when nothing was to be done: the arrays below are then empty and the
@@ -228,23 +272,10 @@ struct SimplifyArraysResult
 	// under the quadric bound and were measured whole after it, and how often
 	// that phase was run for them in all
 	unsigned numPhasedParts{0}, numPhaseRuns{0};
-	// test builds only, distance bound: the times an input edge was put on
-	// record at a face it passes over between the faces that hold its ends
-	size_t numThroughEdges{0};
+	DistanceCounters counters;
 	// test builds only, distance bound: how many such records the chunks of
 	// the second round were handed with their faces
 	size_t numThroughCarried{0};
-	// test builds only, distance bound, with a reference given: the reference
-	// edges that left the mesh through its held outline before the first
-	// collapse, each of which leaves by the same edge of the outline after
-	size_t numOutlineExits{0};
-	// test builds only, distance bound: the times a face at an open edge was
-	// found turned against the input, and how many of those the input ended
-	// under, which were tested whole
-	size_t numTurnedFaces{0}, numWholeFaces{0};
-	// test builds only, distance bound with SimplifyParams::wholeFaces: the
-	// faces the input was followed under, and those cut in pieces instead
-	size_t numFollowedFaces{0}, numCutFaces{0};
 	// test builds only, distance bound, with SimplifyParams::checkEdgeRecordsForTest:
 	// the points sampled on input edges further than the tolerance from every
 	// face that holds an end of the edge or has it on record; with a reference

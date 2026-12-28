@@ -493,7 +493,7 @@ no vertex moved; `repair = false` refuses such input instead).
 - `vertexError` (quadric bound only): the error an earlier pass spent at each
   vertex (squared, as `SimplifyResult::vertexError` returned it). The pass then
   works with what is left. Needs `vertexMaxError`.
-- `referenceVertices`, `referenceFaces`, `referenceMaxError`, `wholeFaces`:
+- `reference`, `wholeFaces`:
   distance bound only, see [below](#the-distance-bound).
 - `locked`: nonzero locks. The vertex stays at its exact position and an edge
   between two locked vertices is never removed. An unlocked neighbour may
@@ -560,8 +560,8 @@ above 1; both are measured or bounded from above.
 
 **A later pass.** A pass over a mesh that an earlier pass decimated is measured
 against that mesh, so the errors of the two add up. Give it the first input as
-its reference instead: `referenceVertices`, `referenceFaces` and
-`referenceMaxError` (one squared bound per reference vertex; one that is not
+its `reference` instead: `reference.vertices`, `reference.faces` and
+`reference.maxError` (one squared bound per reference vertex; one that is not
 positive takes the smallest next to it), all three or none. Both passes together
 then stay within the bound.
 
@@ -572,8 +572,8 @@ then stay within the bound.
 - `vertexMaxError` then only locks, where it is not positive, and is returned:
   the bound of the reference is what counts.
 - Such a run is single-threaded.
-- `Mesh::Simplify` refuses arrays that do not fit; `SimplifyArrays` reads them
-  as given.
+- `Mesh::Simplify` refuses one that is not `Valid()`; `SimplifyArrays` needs it
+  to be.
 
 ### Pieces of a larger mesh
 
@@ -594,9 +594,8 @@ faces around the cut, with `holes.only` = the vertices the rest of the mesh does
 not hang on and `simplify.locked` = the ones it does. What the pieces spent
 enters by the bound:
 
-- distance bound: `simplify.referenceVertices`, `referenceFaces` and
-  `referenceMaxError` = the pieces' input around the cut, reaching a few input
-  faces past the strip. The strip is then decimated as if the mesh had never
+- distance bound: `simplify.reference` = the pieces' input around the cut,
+  reaching a few input faces past the strip. The strip is then decimated as if the mesh had never
   been cut. The fill of a hole closed by the seam pass joins the reference.
 - quadric bound: `simplify.vertexError` = what the pieces' passes returned.
 

@@ -26,9 +26,9 @@ struct PartRun
 // Decimate a part; one the half-edge structure refuses is left as it came. A
 // part with frozen vertices is a piece of a larger mesh that it goes back into
 // by the ids of its vertices, where the copies of a split vertex are one again.
-// `phases`: begin under the quadric bound, for a part under the distance bound
-// that is its own reference and has nothing on record.
-PartRun DecimatePart(DecimatorPart& part, bool phases);
+// A part under the distance bound that is its own reference and has nothing on
+// record begins under the quadric bound.
+PartRun DecimatePart(DecimatorPart& part);
 
 // The largest ratio and, in test builds, the counters of a part that was run.
 void CountRun(const DecimatorPart& part, const PartRun& run, SimplifyArraysResult& result);

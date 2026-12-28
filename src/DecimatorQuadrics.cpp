@@ -49,15 +49,18 @@ Quadric OpenEdgeQuadric(const Vertex& tail, const Vertex& head, const Vector& fa
 	return Quadric(normal.x(), normal.y(), normal.z(), -normal.dot(at));
 }
 
-Quadric LineQuadric(const Vertex& position, const Vector& n, real weight)
+void Regularizer::AddTo(Quadric& lines, const Vertex& position, float weight) const
 {
-	// weight * (I - n n^T), as the 3x3 block of the quadric; the rest follows
+	const real length = normal.norm();
+	if (!(weight > 0 && length > 0))
+		return;
+	// times (I - n n^T), as the 3x3 block of the quadric; the rest follows
 	// from the line passing through the position
 	typedef Eigen::Matrix<real, 3, 3> Matrix;
-	const Vector p = position.cast<real>();
-	const Matrix a = (Matrix::Identity() - n * n.transpose()) * weight;
+	const Vector n = normal / length, p = position.cast<real>();
+	const Matrix a = (Matrix::Identity() - n * n.transpose()) * (real(weight) * degree);
 	const Vector b = -(a * p);
-	return Quadric(a(0, 0), a(0, 1), a(0, 2), b.x(), a(1, 1), a(1, 2), b.y(), a(2, 2), b.z(), p.dot(a * p));
+	lines += Quadric(a(0, 0), a(0, 1), a(0, 2), b.x(), a(1, 1), a(1, 2), b.y(), a(2, 2), b.z(), p.dot(a * p));
 }
 
 // Faces and half-edges are visited in index order: the summation order is part
@@ -66,9 +69,7 @@ void BuildQuadrics(const HalfMesh& halfMesh, const std::vector<Vertex>& vertices
 {
 	quadrics.assign(vertices.size(), Quadric(0, 0, 0, 0));
 	lines.assign(vertices.size(), Quadric(0, 0, 0, 0));
-	// area-weighted normal and face count per vertex, for the regularizer
-	std::vector<Vector> normals(regularize > 0 ? vertices.size() : 0, Vector::Zero());
-	std::vector<uint32_t> degrees(normals.size(), 0);
+	std::vector<Regularizer> regularizers(regularize > 0 ? vertices.size() : 0);
 	const HalfMesh::FIndex numFaces = halfMesh.FSize();
 	for (HalfMesh::FIndex iF = 0; iF < numFaces; ++iF) {
 		const HalfMesh::Face face = halfMesh.F(iF);
@@ -77,10 +78,8 @@ void BuildQuadrics(const HalfMesh& halfMesh, const std::vector<Vertex>& vertices
 		for (const HalfMesh::HIndex iHe : halfMesh.FAdjacentHalfedges(iF)) {
 			const HalfMesh::VIndex tail = halfMesh.HeTailVertex(iHe);
 			quadrics[tail] += plane;
-			if (!normals.empty()) {
-				normals[tail] += normal;
-				++degrees[tail];
-			}
+			if (!regularizers.empty())
+				regularizers[tail].Add(normal);
 			if (!halfMesh.EHeIsBoundary(iHe))
 				continue;
 			const HalfMesh::VIndex head = halfMesh.HeHeadVertex(iHe);
@@ -89,11 +88,8 @@ void BuildQuadrics(const HalfMesh& halfMesh, const std::vector<Vertex>& vertices
 			lines[head] += open;
 		}
 	}
-	for (size_t v = 0; v < normals.size(); ++v) {
-		const real length = normals[v].norm();
-		if (length > 0)
-			lines[v] += LineQuadric(vertices[v], normals[v] / length, real(regularize) * degrees[v]);
-	}
+	for (size_t v = 0; v < regularizers.size(); ++v)
+		regularizers[v].AddTo(lines[v], vertices[v], regularize);
 }
 
 } // namespace detail

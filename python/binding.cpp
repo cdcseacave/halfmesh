@@ -310,9 +310,7 @@ void SetReference(halfmesh::SimplifyParams& params, const ReferenceArguments& re
 	for (size_t i = 0; i < numFaces * 3; ++i)
 		if (indices[i] >= numVertices)
 			throw py::value_error("reference face index " + std::to_string(indices[i]) + " is out of range for " + std::to_string(numVertices) + " reference vertices");
-	params.referenceVertices = std::span<const Mesh::Vertex>(reinterpret_cast<const Mesh::Vertex*>(v.data()), numVertices);
-	params.referenceFaces = std::span<const Mesh::Face>(reinterpret_cast<const Mesh::Face*>(f.data()), numFaces);
-	params.referenceMaxError = std::span<const float>(reference.maxError->data(), numVertices);
+	params.reference = {{reinterpret_cast<const Mesh::Vertex*>(v.data()), numVertices}, {reinterpret_cast<const Mesh::Face*>(f.data()), numFaces}, {reference.maxError->data(), numVertices}};
 }
 
 // max_step limits a collapse of the quadric bound: the distance bound would drop it

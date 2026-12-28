@@ -11,10 +11,9 @@
 // Library-internal header.
 #pragma once
 
-#include "DecimatorQuadrics.h" // PlaneQuadric() and the like, for the driver
 #include "DistanceReference.h" // SharedReference
-#include "SurfaceGap.h" // HighestOfLowest()
 
+#include <halfmesh/Arrays.h>
 #include <halfmesh/HalfMesh.h>
 #include <halfmesh/Mesh.h>
 #include <halfmesh/Quadric.h>
@@ -29,6 +28,46 @@ namespace detail {
 struct DecimatorPart
 {
 	typedef TQuadric<real> Quadric;
+
+	// What the kernel is told to do, the same in every phase and round but for
+	// what those set themselves.
+	struct Options
+	{
+		// The distance bound: a collapse is tested against the reference surface
+		// instead of the quadric. Every reference vertex, and every reference
+		// edge at a vertex whose face changes, must stay within its tolerance of
+		// the faces that replace it, and the new vertex and every new edge within
+		// the tolerance of the reference.
+		bool distance{false};
+		// Distance bound: a face a collapse changes is shown within the tolerance
+		// of the reference all over, not along its sides alone, and `faceError`
+		// then bounds the whole face. Under each such face the reference is
+		// followed from triangle to triangle; one it cannot be followed under is
+		// cut in pieces that are measured.
+		bool wholeFaces{false};
+		// stop at this many faces (1: the bound alone stops)
+		size_t targetFaces{1};
+		// weight of the regularizer against one face plane; 0 disables
+		float regularize{0};
+		// reject a collapse that turns a surviving face by more than this many
+		// degrees; 0 disables
+		float maxNormalChange{0};
+		// reject a collapse whose smallest new angle is below this many degrees and
+		// below the smallest angle of the faces it replaces; 0 disables
+		float minAngle{0};
+		// quadric bound: reject a collapse whose faces are further from the faces
+		// it replaces than this many tolerances, or fold over them; 0 disables
+		float maxStep{0};
+		// quadric bound: a collapse whose error is within this share of the bound
+		// goes without the step test; 0 tests every collapse
+		float stepAbove{0};
+		// quadric bound: reject a collapse that takes a vertex out of its input
+		// place and leaves that place further from the new faces than its
+		// tolerance, squared, times this; 0 disables. The quadric is a mean over
+		// planes weighted by area, which a spike of small faces hardly moves.
+		float leaveWithin{0};
+	};
+	Options options;
 
 	std::vector<HalfMesh::Vertex> vertices;
 	std::vector<HalfMesh::Face> faces;
@@ -90,12 +129,7 @@ struct DecimatorPart
 	// takes the larger of the two it merges. Empty: none. Quadric bound only.
 	std::vector<float> spent;
 
-	// The distance bound: a collapse is tested against the reference surface
-	// instead of the quadric. Every reference vertex, and every reference edge
-	// at a vertex whose face changes, must stay within its tolerance of the
-	// faces that replace it, and the new vertex and every new edge within the
-	// tolerance of the reference.
-	bool distance{false};
+	// The rows of the distance bound, Options::distance.
 	// The reference, with its own indices. Left empty, the part's input is its
 	// own reference: `refTolerance` then has one entry per vertex of the part,
 	// and `refId` returns the caller's id of each.
@@ -105,6 +139,8 @@ struct DecimatorPart
 	std::vector<HalfMesh::Vertex> refVertices;
 	std::vector<HalfMesh::Face> refFaces;
 	std::vector<uint32_t> refId;
+	// the caller's id of a reference vertex
+	uint32_t RefName(uint32_t r) const { return shared ? r : refId[r]; }
 	// per reference vertex: the tolerance, a squared distance
 	std::vector<float> refTolerance;
 	// reference vertex each vertex sits on, NO_ID once moved
@@ -174,12 +210,6 @@ struct DecimatorPart
 	// place in `offending`, and the part is not to be used again.
 	bool unmeasured{false};
 	std::vector<uint32_t> offending;
-	// Distance bound: a face a collapse changes is shown within the tolerance
-	// of the reference all over, not along its sides alone, and `faceError`
-	// then bounds the whole face. Under each such face the reference is
-	// followed from triangle to triangle; one it cannot be followed under is
-	// cut in pieces that are measured.
-	bool wholeFaces{false};
 	// With a reference and the lists given (`ownedHead`, `ownedNext`) and no
 	// record of the reference edges that pass over a face without an end on
 	// it: before any collapse each edge is followed once and goes on record at
@@ -193,47 +223,13 @@ struct DecimatorPart
 	// its tolerance among the collapses done
 	float maxRatio{0};
 #ifdef HALFMESH_TEST_HOOKS
-	// out, distance bound, test builds only: the times a reference edge was
-	// put on record at a face it passes over between the faces at its ends
-	size_t numThrough{0};
-	// out, distance bound, test builds only, with `unrecorded`: the reference
-	// edges that left through the outline before the first collapse
-	size_t numExits{0};
-	// out, distance bound, test builds only: the times a face at an open edge
-	// was found turned against the reference, and how many of those the
-	// reference ended under, which were tested whole
-	size_t numTurned{0}, numWhole{0};
-	// out, distance bound, test builds only, with `wholeFaces`: the faces
-	// the reference was followed under, and those cut in pieces instead
-	size_t numFacesFollowed{0}, numFacesCut{0};
+	DistanceCounters counters; // out, test builds only
 #endif
-
-	// stop at this many faces (1: the bound alone stops)
-	size_t targetFaces{1};
-	// weight of the regularizer against one face plane; 0 disables
-	float regularize{0};
-	// reject a collapse that turns a surviving face by more than this many
-	// degrees; 0 disables
-	float maxNormalChange{0};
-	// reject a collapse whose smallest new angle is below this many degrees and
-	// below the smallest angle of the faces it replaces; 0 disables
-	float minAngle{0};
-	// quadric bound: reject a collapse whose faces are further from the faces
-	// it replaces than this many tolerances, or fold over them; 0 disables
-	float maxStep{0};
-	// quadric bound: a collapse whose error is within this share of the bound
-	// goes without the step test; 0 tests every collapse
-	float stepAbove{0};
-	// quadric bound: reject a collapse that takes a vertex out of its input
-	// place and leaves that place further from the new faces than its
-	// tolerance, squared, times this; 0 disables. The quadric is a mean over
-	// planes weighted by area, which a spike of small faces hardly moves.
-	float leaveWithin{0};
 };
 
 // Collapse edges in order of quadric error while the mean squared distance of
 // the new position to the planes of the merged faces stays within the edge's
-// bound, or with `distance` while both surfaces stay within the tolerance of
+// bound, or with Options::distance while both surfaces stay within the tolerance of
 // each other. Two interior vertices merge at the optimal point of their quadric; a
 // locked or open-edge vertex keeps its place and takes the other. Single-threaded.
 // Returns false when the faces do not form a manifold the half-edge structure can

@@ -46,7 +46,7 @@ struct SharedReference
 	// in, with DecimatorPart::outlineEdges: per vertex who held it when the
 	// pass began, as DecimatorPart::refHolder has it
 	const std::vector<uint32_t>* holder{nullptr};
-	// in: a part will run with DecimatorPart::wholeFaces. `across` is then
+	// in: a part will run with DecimatorPart::Options::wholeFaces. `across` is then
 	// set by PrepareSharedReference(): the face across each side of each
 	// face, NO_ID where the side has no single face running the other way
 	bool wholeFaces{false};
@@ -119,7 +119,7 @@ class DistanceReference
 	const Mesh& mesh;
 	const std::vector<float>& tolerance; // per vertex, squared
 	const FacesAtVertices& facesAt;
-	// SharedReference::across; empty without DecimatorPart::wholeFaces
+	// SharedReference::across; empty without DecimatorPart::Options::wholeFaces
 	const std::vector<uint32_t>& across;
 	// a piece of an edge this short is not cut further; the reach of a query; the
 	// smallest tolerance above zero, squared

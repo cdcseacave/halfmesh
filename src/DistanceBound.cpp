@@ -46,7 +46,7 @@ DistanceBound::DistanceBound(DecimatorPart& part, const HalfMesh& halfMesh, std:
 	faceSlot.resize(numFaces);
 	std::iota(faceSlot.begin(), faceSlot.end(), 0u);
 	slotFace = faceSlot;
-	if (part.wholeFaces) {
+	if (part.options.wholeFaces) {
 		ASSERT(reference.across.size() == reference.mesh.faces.size() * 3);
 		walkStamp.assign(reference.mesh.faces.size(), 0);
 	}
@@ -367,14 +367,14 @@ bool DistanceBound::CertifySpoke(uint32_t spoke, const Stop& first)
 // reference ends under a face that a vertex of one of its open edges lies over,
 // or that holds one, or that such an edge passes over. With no open edge across
 // it a face lies over the reference all of it or none of it, which its middle
-// tells, TurnedWithin(). With DecimatorPart::wholeFaces every face is shown
+// tells, TurnedWithin(). With DecimatorPart::Options::wholeFaces every face is shown
 // whole.
 bool DistanceBound::CertifyFace(FanFace& entry, bool survivorOpen)
 {
 	bool open = survivorOpen;
 	for (const VIndex v : entry.ids)
 		open = open || (v != math::NO_ID && Open(v));
-	if (!open && !part.wholeFaces)
+	if (!open && !part.options.wholeFaces)
 		return true;
 	pieces.resize(1);
 	for (int c = 0; c < 3; ++c) {
@@ -384,7 +384,7 @@ bool DistanceBound::CertifyFace(FanFace& entry, bool survivorOpen)
 		else if (!VertexHit(entry.ids[c], pieces[0].hit[c]))
 			return false;
 	}
-	if (part.wholeFaces) {
+	if (part.options.wholeFaces) {
 		seeds.clear();
 		for (const Point& point : points)
 			if (point.owner == entry.fanIndex)
@@ -507,7 +507,7 @@ void DistanceBound::AddThrough(uint32_t slot, uint32_t ra, uint32_t rb)
 	throughPool[t] = {ra, rb, throughHead[slot]};
 	throughHead[slot] = t;
 #ifdef HALFMESH_TEST_HOOKS
-	++part.numThrough;
+	++part.counters.numThroughEdges;
 #endif
 }
 

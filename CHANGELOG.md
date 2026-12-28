@@ -20,9 +20,9 @@ faster. Bounded runs return different faces than 0.5.3 for the same input.
   faces. **Python:** `whole_faces` in `simplify()`, `decimate_piece()` and
   `finish_seam()`; it raises `ValueError` with another bound.
 - **A later pass measured against the first input.**
-  `SimplifyParams::referenceVertices`, `referenceFaces` and `referenceMaxError`
-  give the surface that `ErrorBound::Distance` measures against in place of the
-  input. A pass over a mesh that an earlier pass decimated then has the whole
+  `SimplifyParams::reference` gives the surface that `ErrorBound::Distance`
+  measures against in place of the input, with the bound of each of its
+  vertices. A pass over a mesh that an earlier pass decimated then has the whole
   bound again, and both passes together stay within it. The seam of pieces that
   share a cut is decimated this way as if the mesh had never been cut;
   `Mesh::DecimatePiece` adds the fill of a hole it closes to the reference.

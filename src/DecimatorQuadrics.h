@@ -28,9 +28,26 @@ TQuadric<real> PlaneQuadric(const HalfMesh::Vertex& a, const HalfMesh::Vertex& b
 // face, whose normal is given at any length.
 TQuadric<real> OpenEdgeQuadric(const HalfMesh::Vertex& tail, const HalfMesh::Vertex& head, const Eigen::Matrix<real, 3, 1>& faceNormal);
 
-// The regularizer of one vertex: `weight` times the squared distance to the line
-// through `position` along the unit vector `normal`.
-TQuadric<real> LineQuadric(const HalfMesh::Vertex& position, const Eigen::Matrix<real, 3, 1>& normal, real weight);
+// The regularizer of one vertex, from its faces.
+struct Regularizer
+{
+	Eigen::Matrix<real, 3, 1> normal{0, 0, 0}; // the sum of theirs, by their area
+	uint32_t degree{0};
+
+	void Add(const Eigen::Matrix<real, 3, 1>& faceNormal)
+	{
+		normal += faceNormal;
+		++degree;
+	}
+	// Adds the squared distance to the line through the vertex along its normal,
+	// `weight` times for each face; nothing without a normal.
+	void AddTo(TQuadric<real>& lines, const HalfMesh::Vertex& position, float weight) const;
+};
+
+// Three places add up what a vertex starts with, each in the order it has the
+// faces in, which is part of the result. They have to agree on what goes in:
+// BuildQuadrics() here, Decimation::RefreshQuadrics() for one vertex around a
+// collapse, and SetBorderQuadrics() for the vertices between two parts.
 
 // Per vertex, DecimatorPart::quadrics (the sum of the planes of its faces) and
 // DecimatorPart::lines (the planes through its open edges and the regularizer).

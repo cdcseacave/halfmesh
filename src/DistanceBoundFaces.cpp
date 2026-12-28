@@ -8,7 +8,7 @@
 */
 
 // A face of the part against the reference, all over: cut in pieces that are
-// measured, or with DecimatorPart::wholeFaces by the reference that lies
+// measured, or with DecimatorPart::Options::wholeFaces by the reference that lies
 // straight under it, followed from triangle to triangle.
 // The face in question is `pieces[0]`, with the reference known at its corners.
 
@@ -219,8 +219,8 @@ bool DistanceBound::TurnedWithin(bool ends)
 		ends = !reference.GoesOnUnder(center, hit.face);
 	}
 #ifdef HALFMESH_TEST_HOOKS
-	++part.numTurned;
-	part.numWhole += ends;
+	++part.counters.numTurnedFaces;
+	part.counters.numWholeFaces += ends;
 #endif
 	return !ends || PiecesWithin();
 }
@@ -292,7 +292,7 @@ bool DistanceBound::PiecesWithin()
 	return true;
 }
 
-// DecimatorPart::wholeFaces: whether the face, with the reference vertices it
+// DecimatorPart::Options::wholeFaces: whether the face, with the reference vertices it
 // holds in `seeds`, lies within the tolerance of the reference all over.
 // `known`: what its sides are within, against tolerances, squared, no smaller
 // than `smallest`; `floor`: what the face stands at. `whole`: what it is within.
@@ -348,7 +348,7 @@ bool DistanceBound::WholeWithin(float known, float smallest, float floor, float&
 	const float deepest = std::max({under.need[0], under.need[1], under.need[2]});
 	if (followed && deepest <= most) {
 #ifdef HALFMESH_TEST_HOOKS
-		++part.numFacesFollowed;
+		++part.counters.numFollowedFaces;
 #endif
 		whole = deepest > 0 ? std::max(known + deepest, under.highest) : under.highest;
 		return true;
@@ -359,7 +359,7 @@ bool DistanceBound::WholeWithin(float known, float smallest, float floor, float&
 		return true;
 	}
 #ifdef HALFMESH_TEST_HOOKS
-	++part.numFacesCut;
+	++part.counters.numCutFaces;
 #endif
 	bool narrow = followed;
 	for (const float need : under.need)

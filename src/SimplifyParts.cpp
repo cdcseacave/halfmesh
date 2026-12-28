@@ -13,6 +13,7 @@
 #include "SimplifyParts.h"
 #include "BorderRound.h"
 #include "DecimatePart.h"
+#include "DecimatorQuadrics.h"
 #include "IndexUtils.h"
 #include "ParallelFor.h"
 #ifdef HALFMESH_TEST_HOOKS
@@ -169,7 +170,7 @@ void BuildPart(const SimplifyInput& input, const Partition& cut, size_t p, Decim
 
 // The quadrics of the border vertices over the whole mesh, which no part sees:
 // the planes of their faces, and in `lines` what the kernel keeps beside them,
-// the planes of the open edges and the regularizer.
+// the planes of the open edges and the regularizer: as BuildQuadrics() has them.
 void SetBorderQuadrics(const SimplifyInput& input, const Partition& cut, Stage& stage)
 {
 	typedef Eigen::Matrix<real, 3, 1> Vector;
@@ -177,8 +178,7 @@ void SetBorderQuadrics(const SimplifyInput& input, const Partition& cut, Stage& 
 	const std::span<const Face> faces = input.faces;
 	const auto Plane = [&](const Face& face, Vector& normal) { return PlaneQuadric(vertices[face[0]], vertices[face[1]], vertices[face[2]], normal); };
 	const float regularize = input.params.regularize;
-	std::vector<Vector> normals(regularize > 0 ? cut.border.size() : 0, Vector::Zero());
-	std::vector<uint32_t> degrees(normals.size(), 0);
+	std::vector<Regularizer> regularizers(regularize > 0 ? cut.border.size() : 0);
 	std::vector<Side> sides;
 	for (size_t f = 0; f < faces.size(); ++f) {
 		const Face& face = faces[f];
@@ -191,10 +191,8 @@ void SetBorderQuadrics(const SimplifyInput& input, const Partition& cut, Stage& 
 			if (marked[c]) {
 				const VIndex b = cut.slot[face[c]];
 				stage.quadrics[b] += plane;
-				if (!normals.empty()) {
-					normals[b] += normal;
-					++degrees[b];
-				}
+				if (!regularizers.empty())
+					regularizers[b].Add(normal);
 			}
 			if (marked[c] || marked[(c + 1) % 3])
 				sides.push_back({EdgeKey(face[c], face[(c + 1) % 3]), static_cast<FIndex>(f), c});
@@ -215,11 +213,8 @@ void SetBorderQuadrics(const SimplifyInput& input, const Partition& cut, Stage& 
 			if (cut.OnBorder(v))
 				stage.lines[cut.slot[v]] += open;
 	}
-	for (size_t b = 0; b < normals.size(); ++b) {
-		const real length = normals[b].norm();
-		if (length > 0)
-			stage.lines[b] += LineQuadric(vertices[cut.border[b]], normals[b] / length, real(regularize) * degrees[b]);
-	}
+	for (size_t b = 0; b < regularizers.size(); ++b)
+		regularizers[b].AddTo(stage.lines[b], vertices[cut.border[b]], regularize);
 }
 
 // One mesh of what the parts leave: the border vertices first, then the
@@ -310,11 +305,11 @@ void Stitch(const SimplifyInput& input, const Partition& cut, std::vector<Decima
 				row.error = part.faceError[i];
 				// (a part links the vertices of its own faces only)
 				for (uint32_t r = part.ownedHead[i]; r != NO_ID; r = part.ownedNext[r]) {
-					stage.ownedNext[part.refId[r]] = row.owned;
-					row.owned = part.refId[r];
+					stage.ownedNext[part.RefName(r)] = row.owned;
+					row.owned = part.RefName(r);
 				}
 				for (uint32_t t = part.throughHead[i]; t != NO_ID; t = part.throughPool[t].next)
-					lists[p].throughs.push_back({f, part.refId[part.throughPool[t].ra], part.refId[part.throughPool[t].rb]});
+					lists[p].throughs.push_back({f, part.RefName(part.throughPool[t].ra), part.RefName(part.throughPool[t].rb)});
 			}
 			stage.SetFace(f, row);
 		}
@@ -355,7 +350,7 @@ SimplifiedMesh SimplifyInParts(const SimplifyInput& input, unsigned partFaces, s
 		std::vector<PartRun> runs(numParts);
 		ParallelForEach(pool, numParts, [&](size_t p) {
 			BuildPart(input, cut, p, parts[p]);
-			runs[p] = DecimatePart(parts[p], input.distance);
+			runs[p] = DecimatePart(parts[p]);
 		});
 		cut.faces = std::vector<FIndex>();
 		for (size_t p = 0; p < numParts; ++p)
