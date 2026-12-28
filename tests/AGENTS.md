@@ -8,7 +8,7 @@ Build with `-DHALFMESH_BUILD_TESTS=ON`, run with `ctest --test-dir make`. Full s
 Per-component unit tests live at the top level: `HalfMeshTest`, `MeshCoreTest`,
 `MeshIOTest`, `MeshRepairTest`, `RepairTest` (built as `repair_test`: `RepairArrays` /
 `Mesh::Repair`, the implicit repair, origin maps), `MeshSimplifyTest`, `MeshRemeshTest`, `MeshSmoothTest`, `MeshHolesTest`,
-`TriangleKDTreeTest`, `ParametrizeTest`, `FlattenTest`, `AtlasTest`, `OrientedBoundingBoxTest`,
+`TriangleKDTreeTest`, `TriangleBVHTest`, `InternalsTest` (the internal decimation kernel, `src/Decimator.h`), `ParametrizeTest`, `FlattenTest`, `AtlasTest`, `OrientedBoundingBoxTest`,
 `PriorityQueueTest`, `AccumulatorTest`, `GeometryTest`, `UtilTest`, plus
 `HalfMeshInvariantsTest` (durable half-edge invariants + edge-collapse).
 `MeshSimplifyTest` also holds the bounded-engine suites `SimplifyParams`, `SimplifyKernel`,

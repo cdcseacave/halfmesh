@@ -129,6 +129,10 @@ class HoleFilling
 			return false;
 		if (doRefine)
 			Refine(doFair);
+		// the patches of all holes are held until the last is filled
+		table = {};
+		tableTris = {};
+		tableCorners = {};
 		return true;
 	}
 
@@ -406,47 +410,33 @@ class HoleFilling
 		int count;
 	};
 
-	// The undirected-edge table of the patch as it stands: a flat vector sorted
-	// by EdgeKey — same iteration order as the old std::map (so refine output is
-	// byte-identical) but without per-edge red-black-tree node / std::vector<int>
-	// heap allocations. The triangles of an edge are listed in triangle-scan
-	// order, which the flip/cap winding (t0 then t1) depends on. The table is
-	// kept with the triangles it was built from: a sweep that changes nothing
-	// leaves the next sweep its table. The reference holds until the next call.
+	// The undirected edges of the patch as it stands, sorted by EdgeKey; the
+	// triangles of an edge in the order of `tris`, which the flip/cap winding
+	// (t0 then t1) depends on. A sweep that changed nothing leaves the next one
+	// its table. The reference holds until the next call.
 	const std::vector<EdgeEntry>& EdgeTable()
 	{
-		if (tableBuilt && tableTris.size() == tris.size() && std::memcmp(tableTris.data(), tris.data(), tris.size() * sizeof(tris[0])) == 0)
+		if (tableTris == tris)
 			return table;
-		tableBuilt = true;
 		tableTris = tris;
-		tableCorners.clear();
-		tableCorners.reserve(tris.size() * 3);
+		std::vector<std::pair<EdgeKey, int>>& corners = tableCorners;
+		corners.clear();
+		corners.reserve(tris.size() * 3);
 		for (int t = 0; t < static_cast<int>(tris.size()); ++t) {
 			const auto& f = tris[t];
 			for (int e = 0; e < 3; ++e)
-				tableCorners.emplace_back(EdgeKey(f[e], f[(e + 1) % 3]), t);
+				corners.emplace_back(EdgeKey(f[e], f[(e + 1) % 3]), t);
 		}
-		// (by triangle within an edge: what a stable sort by edge gave)
-		std::sort(tableCorners.begin(), tableCorners.end(),
-		          [](const std::pair<EdgeKey, int>& x, const std::pair<EdgeKey, int>& y) {
-			          return x.first < y.first || (!(y.first < x.first) && x.second < y.second);
-		          });
-		const std::vector<std::pair<EdgeKey, int>>& flat = tableCorners;
-		std::vector<EdgeEntry>& tbl = table;
-		tbl.clear();
-		tbl.reserve(flat.size());
-		for (std::size_t i = 0; i < flat.size();) {
+		std::sort(corners.begin(), corners.end());
+		table.clear();
+		table.reserve(corners.size());
+		for (std::size_t i = 0; i < corners.size();) {
 			std::size_t j = i;
-			EdgeEntry e{flat[i].first, flat[i].second, -1, 0};
-			while (j < flat.size() && !(flat[i].first < flat[j].first) && !(flat[j].first < flat[i].first)) {
-				if (e.count == 0)
-					e.t0 = flat[j].second;
-				else if (e.count == 1)
-					e.t1 = flat[j].second;
-				++e.count;
-				++j;
-			}
-			tbl.push_back(e);
+			EdgeEntry e{corners[i].first, corners[i].second, -1, 0};
+			for (; j < corners.size() && !(corners[i].first < corners[j].first); ++j, ++e.count)
+				if (e.count == 1)
+					e.t1 = corners[j].second;
+			table.push_back(e);
 			i = j;
 		}
 		return table;
@@ -639,7 +629,7 @@ class HoleFilling
 			// loop. Rebuilt each pass so CollapseOk never reads it stale. Patch
 			// triangles are non-degenerate, so each triangle contributes its index
 			// once to each of its three (distinct) corners; v2t[v] is thus ascending.
-			// Built for the first short edge that may collapse: most waves have none.
+			// Built for the first edge that may collapse: most passes have none.
 			std::vector<std::vector<int>> v2t;
 			std::vector<char> vDirty(points.size(), 0);
 			std::vector<std::pair<int, int>> collapses; // (remove, keep), disjoint
@@ -1157,7 +1147,6 @@ class HoleFilling
 	std::vector<EdgeEntry> table;
 	std::vector<Eigen::Matrix<int, 3, 1>> tableTris;
 	std::vector<std::pair<EdgeKey, int>> tableCorners;
-	bool tableBuilt{false};
 
 	// interior-edge (forbidden-diagonal) table, precomputed in the constructor
 	std::vector<std::vector<char>> interiorEdge;

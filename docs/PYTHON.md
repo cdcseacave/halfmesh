@@ -13,7 +13,7 @@ re-exports it.
 [GitHub Release](https://github.com/cdcseacave/halfmesh/releases):
 
 ```sh
-pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.5.3/halfmesh-0.5.3-cp312-cp312-manylinux_2_28_x86_64.whl
+pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.6.0/halfmesh-0.6.0-cp312-cp312-manylinux_2_28_x86_64.whl
 ```
 
 Pick the `cpXY-cpXY` tag matching your interpreter (`cp310`, `cp311`, `cp312`,
@@ -73,7 +73,7 @@ any C++ work happens. The GIL is released around all native computation (see
 
 ### `version() -> str`
 
-The halfmesh library version string (`"0.5.3"`), single-sourced from
+The halfmesh library version string (`"0.6.0"`), single-sourced from
 `project(halfmesh VERSION …)` in `CMakeLists.txt`. Also exposed as
 `halfmesh.__version__`.
 
@@ -193,59 +193,44 @@ Notes:
   It is fast
   and follows the surface closely, but it is not a distance guarantee: a thin
   fold can vanish within it.
-- `"distance"`: input and output are measured against each other. Every input
-  vertex and every input edge, along its whole length, are tested against the
-  faces that replace them, and every new edge, along its whole length, against
-  the input. An input edge is tested by each collapse that changes the face
-  that replaced one of its end vertices; a collapse that changes only a face
-  the edge crosses further along does not test it again. A new face that
-  touches an open edge and is turned more than 15 degrees against the input
-  under one of its corners is tested whole where the input ends under it (a
-  vertex of an open input edge lies over the face, such an edge passes over
-  it, or nothing of the input lies under its middle): there the face may reach
-  past the end while other sheets still cover its edges. The inside of any other new
-  face is not measured unless `whole_faces` is set (below), and the inside of an
-  input face is not measured. Each vertex is held to
-  the smallest bound among its own and its neighbors'. A run without
-  `vertex_error` or a reference begins each part under the quadric bound, at
-  about a third of each tolerance with the collapses near that limit held to
-  half the tolerance a step, and measures the result whole in the same way
-  before it goes on collapse by collapse. A collapse whose best point lies a
-  tolerance or more off the faces around it, in the mean, is not tried. It
-  keeps more faces and takes several times longer.
+- `"distance"`: the distance between input and output, both ways, stays within
+  the bound. Every input vertex and every input edge, along its whole length, is
+  measured against the faces that replace it, and every new edge, along its whole
+  length, against the input. The inside of an input face is not measured, and
+  that of a new face only at an open edge where the input ends under it, or with
+  `whole_faces`. Each vertex is held to the smallest bound among its own and its
+  neighbors'. It keeps more faces and takes several times longer.
 
-#### Spending one bound over several passes
+`whole_faces=True` (`bound="distance"` only; otherwise `ValueError`) holds every
+new face within the bound all over. Without it, on a body a few tolerances thick,
+a face can cut through the inside, further from the input than the bound while
+its edges are within it. It takes longer and keeps a few more faces.
 
-`vertex_error` is an optional `[N]` float32 array: the error an earlier pass
-already spent at each vertex, as that pass returned it in
-`info["vertex_error"]` (a squared distance). The pass then has only what is left
-of each bound (distances add, so the square roots are subtracted), and the
-passes together stay within it. It needs `vertex_max_error`; a wrong shape, or
-a value that is negative or not finite, raises `ValueError`.
+#### A later pass
 
-#### Measuring a later pass against the first input
+What an earlier pass spent of the bound enters by the kind of bound.
 
-Under `bound="distance"` an earlier pass usually spends the whole bound, and
-`vertex_error` then leaves a later pass nothing. `reference_vertices` (`[R,3]`
-float32), `reference_faces` (`[K,3]` uint32) and `reference_max_error` (`[R]`
-float32, squared distances) give the surface to measure against in place of
-the input: the mesh the earlier pass started from, with the bound of each of
-its vertices. The pass then has the whole bound wherever the mesh is within it
-now.
+- `"quadric"`: `vertex_error` (`[N]` float32), as that pass returned it in
+  `info["vertex_error"]`. The pass has what is left of each bound. It needs
+  `vertex_max_error`; a wrong shape, a value that is negative or not finite, or
+  `bound="distance"` raises `ValueError`.
+- `"distance"`: `reference_vertices` (`[R,3]` float32), `reference_faces`
+  (`[K,3]` uint32) and `reference_max_error` (`[R]` float32, squared distances;
+  one that is not positive takes the smallest next to it): the mesh the earlier
+  pass started from, to measure against in place of the input. Both passes
+  together then stay within the bound.
 
-- All three or none, with `bound="distance"` and without `vertex_error`;
-  anything else, a wrong shape or a face index outside the reference vertices
-  raises `ValueError`.
-- The reference may be larger than the mesh (only what lies around the mesh is
-  used) and need not be manifold. It is read in place for the call. A reference
-  bound that is not positive takes the smallest next to it.
-- A part of the mesh that is further from the reference than the bound stays
-  as it is.
+For the reference:
+
+- All three or none, with `bound="distance"`; anything else, a wrong shape or a
+  face index outside the reference vertices raises `ValueError`.
+- It may be larger than the mesh and need not be manifold. It is read in place
+  for the call.
+- A part of the mesh further from it than the bound stays as it is.
 - A locked vertex on an open edge is taken for the outline of a piece cut from
   a larger mesh, where the reference goes on: no vertex merges onto it.
-- `vertex_max_error` still locks where it is not positive and is returned;
-  `info["vertex_error"]` is measured against the reference.
-- Such a run is not cut into parts: it is single-threaded.
+- `vertex_max_error` still locks where it is not positive and is returned.
+- The run is single-threaded.
 
 #### Guards
 
@@ -257,27 +242,12 @@ not read, and passing one of them off its default raises `ValueError`.
   is below it and below the smallest angle of the faces it replaces.
 - `max_normal_change` (degrees, `[0, 180]`): reject a collapse that turns a
   surviving face by more.
-- `max_step` (finite, `>= 0`, `bound="quadric"` only): the furthest one
-  collapse may move the surface, in tolerances (the square root of the smaller
-  `vertex_max_error` of its two vertices). The quadric bound holds a mean, so
-  a single collapse can still move the surface well past the tolerance; with a
-  limit, the faces after a collapse are compared with the faces it replaces,
-  both ways. A collapse inside the surface whose faces fold over each other
-  cannot be compared and is rejected; one that moves a vertex on an open edge
-  is left to the rule for open edges. Each collapse is limited and not their
-  sum: the largest errors get smaller, for some more faces, and are still not
-  bounded (`bound="distance"` bounds them, and raises `ValueError` when given
-  a `max_step`).
-- `whole_faces` (`bound="distance"` only; with another bound it raises
-  `ValueError`): every face a collapse changes is shown within the bound of
-  the input all over, not along its edges alone. Without it, on a body a few
-  tolerances thick a run of collapses can fold the body nearly flat and leave
-  a face that cuts through its inside: the edges of the face and the input
-  around it are within the bound, the middle of the face is not. With it the
-  input is followed under each new face from triangle to triangle, and a face
-  it cannot be followed under is cut in pieces that are measured. The inside
-  of an input face is still not measured against the output. It takes longer
-  and keeps a few more faces.
+- `max_step` (finite, `>= 0`, `bound="quadric"` only; otherwise `ValueError`):
+  the furthest one collapse may move the surface, in tolerances (the square root
+  of the smaller `vertex_max_error` of its two vertices). The quadric bound holds
+  a mean, so a single collapse can move the surface well past the tolerance; with
+  a limit the largest errors get smaller, for some more faces, and are still not
+  bounded.
 - `regularize` (finite, `>= 0`): weight of a term that places a merged vertex
   near its edge where the planes leave it free, as on flat ground. The bound is
   tested without it.
@@ -374,12 +344,10 @@ too. It is `decimate_piece` with no component removal and these roles:
   (the strip's outline away from the cut). They stay where they are, and a hole
   is closed only if no rim vertex is held. Without it nothing is held.
 - `vertex_max_error`: the bound of each strip vertex.
-- `vertex_error`: what the pieces' own passes already spent there (the
-  `info["vertex_error"]` their `simplify` returned), so both passes together
-  stay within the bound.
-- `reference_vertices`, `reference_faces`, `reference_max_error`: under
-  `bound="distance"`, the pieces' input around the cut, in place of
-  `vertex_error`. The strip is then measured against it with the whole bound.
+- What the pieces' own passes spent: under `bound="distance"` give their input
+  around the cut as `reference_vertices`, `reference_faces` and
+  `reference_max_error`; under `bound="quadric"` give the `info["vertex_error"]`
+  they returned as `vertex_error`.
 
 The other arguments and the returned `info` are those of `decimate_piece`. See
 [Pieces that share a cut](#pieces-that-share-a-cut).
@@ -906,39 +874,30 @@ A mesh too large to hold or decimate at once can be processed in pieces: each
 piece keeps the cut locked, and a second pass decimates the strip around it.
 
 ```python
-# per piece: the cut is locked, the error spent is returned
+# per piece: the cut is locked
 v, f, info = hm.simplify(v, f, vertex_max_error=piece_bound, lock_boundary_mask=cut,
-                         return_info=True)
+                         bound="distance", return_info=True)
 # after the caller's weld along the cut: the strip of faces around it
-sv, sf, sinfo = hm.finish_seam(strip_v, strip_f, strip_bound,
-                               vertex_error=strip_spent, held=outside_band,
+sv, sf, sinfo = hm.finish_seam(strip_v, strip_f, strip_bound, held=outside_band,
+                               bound="distance", reference_vertices=input_v,
+                               reference_faces=input_f, reference_max_error=input_bound,
                                return_info=True)
 # sinfo["vertex_map"] / ["face_map"] say which strip elements survived, to splice back
 ```
 
 The weld, the choice of the strip and the bound of each strip vertex are the
-caller's; the finish never needs more than the strip. `strip_spent` holds the
-pieces' `info["vertex_error"]` (the larger of the two at a welded vertex) and
-`outside_band` is `True` on the strip vertices the rest of the mesh hangs on.
-
-Under `bound="distance"` the pieces spend the whole bound, and what
-`vertex_error` leaves at the cut removes next to nothing. Keep the pieces'
-input around the cut and give it to the seam pass as the reference instead:
-
-```python
-v, f, info = hm.simplify(v, f, vertex_max_error=piece_bound, lock_boundary_mask=cut,
-                         bound="distance", return_info=True)
-sv, sf, sinfo = hm.finish_seam(strip_v, strip_f, strip_bound, held=outside_band,
-                               bound="distance", reference_vertices=input_v,
-                               reference_faces=input_f, reference_max_error=input_bound,
-                               return_info=True)
-```
+caller's; the finish never needs more than the strip. `outside_band` is `True`
+on the strip vertices the rest of the mesh hangs on.
 
 `input_v`, `input_f` and `input_bound` are the faces of the pieces as they were
 before their own pass, with the bound of each vertex. They have to cover the
 strip and reach a few input faces past its outline; faces of both pieces go in
 one array, welded along the cut or not. The strip is then decimated as if the
 mesh had never been cut, and stays within the bound of the input.
+
+Under `bound="quadric"` there is no reference: pass the pieces'
+`info["vertex_error"]` as `vertex_error` (the larger of the two at a welded
+vertex), and the strip is decimated with what they left of the bound.
 
 ## Threading and the GIL
 
