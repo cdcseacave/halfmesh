@@ -718,8 +718,8 @@ class Mesh
 		// distance; under the quadric bound, pass it as
 		// SimplifyParams::vertexError to a later pass
 		std::vector<float> vertexError;
-		// ErrorBound::Distance: the largest ratio of a measured distance to its
-		// tolerance, never above 1
+		// ErrorBound::Distance: the largest ratio of a distance, measured or
+		// bounded from above, to its tolerance, never above 1
 		float maxError{0};
 	};
 	// Array-native (SimplifyArrays): the faces are harvested, decimated over

@@ -95,7 +95,7 @@ comparing the previous `.json` against the new metrics, flagging a
 ```sh
 # build the test (tree already configured under make/)
 cmake -S . -B make -DHALFMESH_BUILD_TESTS=ON
-cmake --build make -j --target golden_diff_test
+cmake --build make -j8 --target golden_diff_test
 
 # regenerate the matching fixture(s); review the printed [golden-regen] delta
 GOLDEN_REGEN=RemeshIsotropic ./make/tests/golden_diff_test --gtest_filter='*Regenerate*'

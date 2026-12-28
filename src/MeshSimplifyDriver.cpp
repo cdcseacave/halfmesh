@@ -54,21 +54,71 @@ double SecondsSince(std::chrono::steady_clock::time_point start)
 	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-// The caller's reference on its way into a part, per vertex of it: the squared
-// tolerance, and the face of the mesh nearest to it with its distance, NO_ID
-// when that is beyond the tolerance.
+// The caller's reference on its way into a part.
 struct Reference
 {
+	// per vertex of it: the squared tolerance, and the face of the mesh nearest
+	// to it with its distance, NO_ID when that is beyond the tolerance
 	std::vector<float> tolerance;
 	std::vector<FIndex> holder;
 	std::vector<float> gap;
+	// per vertex of the mesh: the face of the reference nearest to it with the
+	// squared tolerance there, NO_ID and 0 when it is beyond that
+	std::vector<uint32_t> under;
+	std::vector<float> toleranceAt;
 };
+
+// a face without area, or with a vertex nowhere, is no surface
+bool IsSurface(std::span<const Vertex> vertices, const Face& face)
+{
+	return face[0] != face[1] && face[1] != face[2] && face[2] != face[0] && vertices[face[0]].allFinite() && vertices[face[1]].allFinite() && vertices[face[2]].allFinite();
+}
+
+// The reference under each vertex of the mesh, which lies in `box`.
+void FindUnder(const SimplifyInput& input, Eigen::AlignedBox<Type, 3> box, BS::light_thread_pool& pool, Reference& held)
+{
+	const std::span<const Vertex> refVertices = input.params.referenceVertices;
+	const size_t numVertices = input.vertices.size();
+	held.under.assign(numVertices, NO_ID);
+	held.toleranceAt.assign(numVertices, 0.f);
+	const float reach = std::sqrt(*std::max_element(held.tolerance.begin(), held.tolerance.end())) * 1.001f + std::numeric_limits<float>::min();
+	box.min().array() -= reach;
+	box.max().array() += reach;
+	Mesh probe;
+	std::vector<uint32_t> faceId;
+	for (size_t f = 0; f < input.params.referenceFaces.size(); ++f) {
+		const Face& face = input.params.referenceFaces[f];
+		if (!IsSurface(refVertices, face))
+			continue;
+		Eigen::AlignedBox<Type, 3> around(refVertices[face[0]]);
+		around.extend(refVertices[face[1]]).extend(refVertices[face[2]]);
+		if (!box.intersects(around))
+			continue;
+		probe.faces.push_back(face);
+		faceId.push_back(static_cast<uint32_t>(f));
+	}
+	if (probe.faces.empty())
+		return;
+	probe.vertices.assign(refVertices.begin(), refVertices.end());
+	const TriangleBVH bvh(probe, 4u, TriangleBVH::Split::Morton);
+	ParallelForPool(pool, numVertices, [&](size_t v) {
+		const TriangleBVH::NearestNeighbor nearest = bvh.NearestPoint(input.vertices[v], reach);
+		if (!nearest.IsValid())
+			return;
+		const Face& face = probe.faces[nearest.idxFace];
+		const float tolerance = std::min({held.tolerance[face[0]], held.tolerance[face[1]], held.tolerance[face[2]]});
+		if (!(nearest.dist * nearest.dist <= tolerance))
+			return;
+		held.under[v] = faceId[nearest.idxFace];
+		held.toleranceAt[v] = tolerance;
+	});
+}
 
 Reference HoldReference(const SimplifyInput& input)
 {
 	const std::span<const Vertex> refVertices = input.params.referenceVertices;
 	const size_t numRef = refVertices.size();
-	Reference held{std::vector<float>(numRef), std::vector<FIndex>(numRef, NO_ID), std::vector<float>(numRef, 0.f)};
+	Reference held{std::vector<float>(numRef), std::vector<FIndex>(numRef, NO_ID), std::vector<float>(numRef, 0.f), {}, {}};
 	std::vector<float>& tolerance = held.tolerance;
 	for (size_t r = 0; r < numRef; ++r)
 		tolerance[r] = input.params.referenceMaxError[r] > 0 ? input.params.referenceMaxError[r] : -1.f;
@@ -88,11 +138,12 @@ Reference HoldReference(const SimplifyInput& input)
 		held.holder[r] = nearest.idxFace;
 		held.gap[r] = nearest.dist;
 	});
+	FindUnder(input, box, pool, held);
 	return held;
 }
 
-// Cut the reference down to its faces at a vertex the mesh holds and three
-// rings more. Returns the index in the part of each vertex, NO_ID when cut.
+// Cut the reference down to its faces at a vertex the mesh holds or under a
+// vertex of the mesh, and three rings more. Returns the index in the part of each vertex, NO_ID when cut.
 std::vector<uint32_t> CutReference(const SimplifyInput& input, const Reference& held, DecimatorPart& part)
 {
 	const std::span<const Vertex> refVertices = input.params.referenceVertices;
@@ -101,14 +152,16 @@ std::vector<uint32_t> CutReference(const SimplifyInput& input, const Reference& 
 	std::vector<uint8_t> near(numRef), taken(refFaces.size(), 0);
 	for (size_t r = 0; r < numRef; ++r)
 		near[r] = held.holder[r] != NO_ID;
+	for (const uint32_t f : held.under)
+		if (f != NO_ID)
+			near[refFaces[f][0]] = near[refFaces[f][1]] = near[refFaces[f][2]] = 1;
 	for (int ring = 0; ring < 4; ++ring) {
 		std::vector<uint8_t> next(near);
 		for (size_t f = 0; f < refFaces.size(); ++f) {
 			const Face& face = refFaces[f];
 			if (taken[f] || !(near[face[0]] || near[face[1]] || near[face[2]]))
 				continue;
-			// a face without area, or with a vertex nowhere, is no surface
-			if (face[0] == face[1] || face[1] == face[2] || face[2] == face[0] || !(refVertices[face[0]].allFinite() && refVertices[face[1]].allFinite() && refVertices[face[2]].allFinite()))
+			if (!IsSurface(refVertices, face))
 				continue;
 			taken[f] = 1;
 			next[face[0]] = next[face[1]] = next[face[2]] = 1;
@@ -141,8 +194,9 @@ std::vector<uint32_t> CutReference(const SimplifyInput& input, const Reference& 
 // beyond the outline of a piece.
 void SetReference(const SimplifyInput& input, DecimatorPart& part)
 {
-	const Reference held = HoldReference(input);
+	Reference held = HoldReference(input);
 	const std::vector<uint32_t> local = CutReference(input, held, part);
+	part.tolerance = std::move(held.toleranceAt);
 	const size_t numVertices = input.vertices.size(), numFaces = input.faces.size();
 	part.refIndex.assign(numVertices, NO_ID);
 	part.ownedHead.assign(numFaces, NO_ID);

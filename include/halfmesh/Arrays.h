@@ -86,9 +86,9 @@ enum class ErrorBound : uint8_t {
 	// the distance between the input and the output surface, both ways, as
 	// measured: every input vertex and every input edge along its whole length
 	// against the faces that replace them, and every new edge along its whole
-	// length against the input. A new face at an open edge that is turned
-	// against the input under its corners is tested whole, since the input may
-	// end below it. The inside of any other new face is measured only with
+	// length against the input. A new face at an open edge is tested whole where
+	// it is turned against the input under its corners and the input ends under
+	// it. The inside of any other new face is measured only with
 	// SimplifyParams::wholeFaces, the inside of an input face never. Slower,
 	// and it keeps more faces.
 	Distance
@@ -122,8 +122,8 @@ struct SimplifyParams
 	// distance; one that is not positive takes the smallest next to it). For a
 	// later pass over a mesh an earlier pass decimated: given the first input
 	// as the reference, both passes together stay within its bound.
-	// vertexMaxError still locks where it is not positive and is returned; the
-	// vertexError returned is measured against the reference.
+	// vertexMaxError then only locks, where it is not positive, and is returned;
+	// the vertexError returned is measured against the reference.
 	// The reference may be larger than the mesh and need not be manifold. A
 	// part of the mesh further from it than the bound stays as it is. A locked
 	// vertex on an open edge is taken for the outline of a piece cut from a

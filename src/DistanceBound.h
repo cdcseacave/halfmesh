@@ -52,10 +52,10 @@ void SwapPop(std::vector<T>& values, size_t index)
 // the reference edges at those and on record at those faces, and by its new
 // edges against the reference. What Check() finds is written by Commit().
 //
-// Two exceptions. An end held by nobody in the part is beyond the outline of a
-// piece, where the edge is handed over (Handover). And an edge RecordEdges() did
-// not follow to its end is on record nowhere: only a collapse that takes an end
-// of it follows it again, and passes if that succeeds.
+// One exception: an end held by nobody in the part is beyond the outline of a
+// piece, where the edge is handed over (Handover). An edge that was not followed
+// to its end before the first collapse is on record at every face that holds a
+// piece of it, and a collapse that changes one has to follow it.
 //
 // Faces are named by their slot, the index they had on entry, which the
 // half-edge structure keeps in `faceSlot` through its renumbering.
@@ -91,8 +91,7 @@ class DistanceBound
 	// reference vertices around each such place.
 	bool Adopt(std::vector<uint32_t>& offending);
 	// A part that comes with its lists alone, DecimatorPart::unrecorded: each
-	// reference edge with an end the part holds is followed once and goes on
-	// record. Refuses nothing.
+	// reference edge is followed once and goes on record. Refuses nothing.
 	void RecordEdges();
 
 	// the per-face rows of the part in the order of the faces that are left
@@ -261,6 +260,7 @@ class DistanceBound
 	};
 	struct Frame; // of a face the reference is laid over
 	struct Under; // one walk over the reference under a face
+	struct PartSurface; // the part as a surface to search
 	struct Adoption; // what the steps of Adopt() share
 
 	// The steps of Check(). Each leaves what it finds in the members below.
@@ -299,7 +299,8 @@ class DistanceBound
 	bool WholeWithin(float known, float smallest, float floor, float& whole);
 	bool CutBands(const Under& under, float inner, float most, float known, float& whole);
 	bool FollowUnder(Under& under);
-	bool StartUnder(Under& under);
+	void StartUnder(Under& under);
+	bool StartAt(Under& under, uint32_t face, bool liesOver);
 	bool TakeUnder(Under& under, uint32_t face, const Laid laid[3], uint32_t by, uint32_t byAnchor);
 	bool InSlab(Under& under, uint32_t face, const Laid laid[3]);
 	uint32_t AnchorOf(Under& under, uint32_t face, const Laid laid[3], uint32_t by, uint32_t byAnchor);
@@ -307,10 +308,10 @@ class DistanceBound
 	// DistanceBoundSetup.cpp
 	void ForgetCandidate();
 	bool FollowOnce(uint32_t ra, uint32_t rb);
+	bool HoldInPieces(PartSurface& surface, uint32_t ra, uint32_t rb, bool all);
 	void AdoptVertices(Adoption& run);
 	void AdoptVertex(Adoption& run, uint32_t r, FIndex from);
 	void AdoptEdges(Adoption& run);
-	bool AdoptEdgeInPieces(Adoption& run, uint32_t ra, uint32_t rb);
 	void MeasureVertices(Adoption& run);
 	void MeasureEdges(Adoption& run);
 	bool MeasureEdge(const Adoption& run, HIndex edge);

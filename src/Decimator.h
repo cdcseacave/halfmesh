@@ -83,7 +83,8 @@ struct DecimatorPart
 	std::vector<ChainPoint> chainPool;
 	// What a collapse is tested against, per vertex and merged like `bound`.
 	// Empty: the bound itself. A run that follows an earlier one gives what the
-	// error already spent leaves of each bound.
+	// error already spent leaves of each bound, and one against a reference of
+	// the caller's the tolerance of that.
 	std::vector<float> tolerance;
 	// error already spent at each vertex before this run, a distance; a survivor
 	// takes the larger of the two it merges. Empty: none. Quadric bound only.
@@ -181,11 +182,9 @@ struct DecimatorPart
 	bool wholeFaces{false};
 	// With a reference and the lists given (`ownedHead`, `ownedNext`) and no
 	// record of the reference edges that pass over a face without an end on
-	// it: before any collapse each edge with an end the part holds is followed
-	// once and goes on record at the faces it passes over. One that is not
-	// followed to its end is on record nowhere: a collapse that takes an end of
-	// it follows it again, and passes if that succeeds; one that only changes a
-	// face under it does not test it.
+	// it: before any collapse each edge is followed once and goes on record at
+	// the faces it passes over, or, where it is not followed to its end, at
+	// every face that holds a piece of it.
 	bool unrecorded{false};
 	// out, quadric bound: per vertex, the root of the mean squared distance to
 	// the planes it merged, plus `spent`

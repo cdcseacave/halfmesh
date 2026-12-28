@@ -229,7 +229,8 @@ For the reference:
 - A part of the mesh further from it than the bound stays as it is.
 - A locked vertex on an open edge is taken for the outline of a piece cut from
   a larger mesh, where the reference goes on: no vertex merges onto it.
-- `vertex_max_error` still locks where it is not positive and is returned.
+- `vertex_max_error` then only locks, where it is not positive, and is returned:
+  the bound of the reference is what counts.
 - The run is single-threaded.
 
 #### Guards

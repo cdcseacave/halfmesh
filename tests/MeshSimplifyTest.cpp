@@ -1705,6 +1705,32 @@ TEST(SimplifyDistance, WholeFacesHoldTheInsideOfEachFace)
 	EXPECT_TRUE(std::equal(serial.vertices.begin(), serial.vertices.end(), whole.vertices.begin(), whole.vertices.end()));
 }
 
+// The slivers around a vertex of many faces only graze a face next to it: the
+// input under the face is still found, and few faces are cut in pieces.
+TEST(SimplifyDistance, WholeFacesFollowTheInputAroundAVertexOfManyFaces)
+{
+	const unsigned rim = 600;
+	Mesh input;
+	input.vertices = {{0, 0, 1}, {0, 0, -1}};
+	for (unsigned i = 0; i < rim; ++i) {
+		const float angle = 2 * std::numbers::pi_v<float> * i / rim;
+		input.vertices.emplace_back(std::cos(angle), std::sin(angle), 0.f);
+	}
+	for (unsigned i = 0; i < rim; ++i) {
+		const Mesh::VIndex a = 2 + i, b = 2 + (i + 1) % rim;
+		input.faces.emplace_back(0u, a, b);
+		input.faces.emplace_back(1u, b, a);
+	}
+	const std::vector<float> bound(input.vertices.size(), 1e-6f);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	params.wholeFaces = true;
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	EXPECT_LT(output.faces.size(), input.faces.size() / 4);
+	EXPECT_LT(output.numCutFaces, output.numFollowedFaces);
+}
+
 // The quadric bound does not hold the distance: the distance bound is what
 // makes the difference, at the price of some faces.
 TEST(SimplifyDistance, HoldsWhereTheQuadricBoundDoesNot)
@@ -1840,6 +1866,85 @@ TEST(SimplifyDistance, AReferenceMeasuresALaterPassAgainstTheFirstInput)
 		return below;
 	};
 	EXPECT_TRUE(Below(first.vertices, first.faces) == Below(half.vertices, half.faces));
+}
+
+// An edge of the reference that is not followed over the faces of the mesh as it
+// comes, here a crumpled sheet with holes, is held by the faces that hold a piece
+// of it.
+TEST(SimplifyDistance, AReferenceEdgeThatIsNotFollowedIsHeldInPieces)
+{
+	const unsigned n = 64;
+	const float tolerance = 1.2f / n;
+	for (const uint32_t seed : {44u, 45u}) {
+		SCOPED_TRACE(seed);
+		std::mt19937 rng(seed);
+		std::uniform_real_distribution<float> noise(-1.f, 1.f);
+		Mesh raw = corpus::GridPlane(n);
+		for (Mesh::Vertex& v : raw.vertices) {
+			v /= static_cast<float>(n);
+			for (int axis = 2; axis >= 0; --axis)
+				v[axis] += 0.8f * tolerance * noise(rng);
+		}
+		std::erase_if(raw.faces, [&](const Mesh::Face&) { return noise(rng) < -0.96f; });
+		const std::vector<float> rawBound(raw.vertices.size(), tolerance * tolerance);
+		SimplifyParams params;
+		params.vertexMaxError = rawBound;
+		params.bound = ErrorBound::Distance;
+		const SimplifyArraysResult first = SimplifyArrays(raw.vertices, raw.faces, params);
+		const std::vector<float> bound(first.vertices.size(), tolerance * tolerance);
+		params.vertexMaxError = bound;
+		params.referenceVertices = raw.vertices;
+		params.referenceFaces = raw.faces;
+		params.referenceMaxError = rawBound;
+		params.checkEdgeRecordsForTest = true;
+		const SimplifyArraysResult second = SimplifyArrays(first.vertices, first.faces, params);
+		ASSERT_FALSE(second.unchanged);
+		EXPECT_LT(second.faces.size(), first.faces.size());
+		EXPECT_EQ(second.numEdgePointsAdrift, 0u);
+		Mesh mesh;
+		mesh.vertices = second.vertices;
+		mesh.faces = second.faces;
+		EXPECT_LE(DeviationFrom(raw, mesh).edges, tolerance * 1.001);
+	}
+}
+
+// What a run against a reference is held to is the bound of the reference: a
+// bound of the mesh only locks, however small, and a triangle of the reference
+// may be larger than the mesh.
+TEST(SimplifyDistance, TheBoundOfTheReferenceIsWhatCounts)
+{
+	const Mesh input = WavySheet(40, 5);
+	const std::vector<float> referenceBound(input.vertices.size(), 1e-5f);
+	SimplifyParams params;
+	params.bound = ErrorBound::Distance;
+	params.referenceVertices = input.vertices;
+	params.referenceFaces = input.faces;
+	params.referenceMaxError = referenceBound;
+	size_t numFaces = 0;
+	for (const float own : {1e-5f, 1e-9f, 1e-3f}) {
+		SCOPED_TRACE(own);
+		const std::vector<float> bound(input.vertices.size(), own);
+		params.vertexMaxError = bound;
+		const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		ASSERT_FALSE(output.unchanged);
+		if (numFaces == 0)
+			numFaces = output.faces.size();
+		EXPECT_EQ(output.faces.size(), numFaces);
+		EXPECT_LT(output.faces.size(), input.faces.size() / 2);
+		EXPECT_EQ(output.vertexMaxError.front(), own);
+	}
+	Mesh flat = input;
+	for (Mesh::Vertex& v : flat.vertices)
+		v.z() = 0;
+	const std::vector<float> bound(flat.vertices.size(), 1e-5f);
+	const std::vector<Mesh::Vertex> corners{{-1, -1, 0}, {4, -1, 0}, {-1, 4, 0}};
+	const std::vector<Mesh::Face> one{{0u, 1u, 2u}};
+	const std::vector<float> cornerBound(3, 1e-5f);
+	params.vertexMaxError = bound;
+	params.referenceVertices = corners;
+	params.referenceFaces = one;
+	params.referenceMaxError = cornerBound;
+	EXPECT_LT(SimplifyArrays(flat.vertices, flat.faces, params).faces.size(), 20u);
 }
 
 // A mesh further from its reference than the bound stays as it is, also where

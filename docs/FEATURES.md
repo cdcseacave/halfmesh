@@ -569,7 +569,8 @@ then stay within the bound.
 - A part of the mesh further from the reference than the bound stays as it is.
 - A locked vertex on an open edge is taken for the outline of a piece cut from a
   larger mesh, where the reference goes on: no vertex merges onto it.
-- `vertexMaxError` still locks where it is not positive, and is returned.
+- `vertexMaxError` then only locks, where it is not positive, and is returned:
+  the bound of the reference is what counts.
 - Such a run is single-threaded.
 - `Mesh::Simplify` refuses arrays that do not fit; `SimplifyArrays` reads them
   as given.

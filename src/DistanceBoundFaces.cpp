@@ -417,12 +417,17 @@ bool DistanceBound::FollowUnder(Under& under)
 	walkStack.clear();
 	walkAnchor.clear();
 	walkLaid.clear();
-	if (!StartUnder(under))
-		return false;
+	StartUnder(under);
 	const Frame& frame = under.frame;
 	const Laid centre = frame.Lay(under.middle);
 	int turns = 0;
-	for (size_t next = 0; next < walkStack.size(); ++next) {
+	// The first triangle may do no more than touch the face, and the walk then
+	// ends with nothing over the middle: it goes on from the one nearest to that.
+	const auto StartAtMiddle = [&]() {
+		const TriangleBVH::NearestNeighbor nearest = reference.Nearest(under.middle, pieces[0].hit[0].face);
+		return nearest.IsValid() && StartAt(under, nearest.idxFace, false);
+	};
+	for (size_t next = 0; next < walkStack.size() || (turns == 0 && StartAtMiddle()); ++next) {
 		const uint32_t face = walkStack[next];
 		const Face& corners = reference.mesh.faces[face];
 		const Laid own[3] = {walkLaid[3 * next], walkLaid[3 * next + 1], walkLaid[3 * next + 2]};
@@ -458,36 +463,36 @@ bool DistanceBound::FollowUnder(Under& under)
 }
 
 // The first triangle: one at a reference vertex the face holds, else one next to
-// a corner, else the one nearest the middle, that lies over the face.
-bool DistanceBound::StartUnder(Under& under)
+// a corner, that lies over the face.
+void DistanceBound::StartUnder(Under& under)
 {
-	const Frame& frame = under.frame;
-	const auto Take = [&](uint32_t face, bool liesOver) {
-		if (walkStamp[face] >= walkId) // refused before
-			return false;
-		Laid laid[3];
-		for (int c = 0; c < 3; ++c)
-			laid[c] = frame.Lay(reference.mesh.vertices[reference.mesh.faces[face][c]]);
-		return (liesOver || frame.HeightOver(laid, -1.f, 0.f) >= 0) && TakeUnder(under, face, laid, math::NO_ID, math::NO_ID);
-	};
-	const auto TakeAround = [&](uint32_t r, bool liesOver) {
+	const auto StartAround = [&](uint32_t r, bool liesOver) {
 		for (const uint32_t face : reference.facesAt[r])
-			if (Take(face, liesOver))
+			if (StartAt(under, face, liesOver))
 				return true;
 		return false;
 	};
 	for (const uint32_t seed : seeds)
-		if (frame.Inside(frame.Lay(reference.mesh.vertices[seed])) && TakeAround(seed, true))
-			return true;
+		if (under.frame.Inside(under.frame.Lay(reference.mesh.vertices[seed])) && StartAround(seed, true))
+			return;
 	for (const Hit& hit : pieces[0].hit) {
-		if (Take(hit.face, false))
-			return true;
+		if (StartAt(under, hit.face, false))
+			return;
 		for (int c = 0; c < 3; ++c)
-			if (TakeAround(reference.mesh.faces[hit.face][c], false))
-				return true;
+			if (StartAround(reference.mesh.faces[hit.face][c], false))
+				return;
 	}
-	const TriangleBVH::NearestNeighbor nearest = reference.Nearest(under.middle, pieces[0].hit[0].face);
-	return nearest.IsValid() && Take(nearest.idxFace, false);
+}
+
+// Takes a triangle the walk did not come to, if it lies over the face.
+bool DistanceBound::StartAt(Under& under, uint32_t face, bool liesOver)
+{
+	if (walkStamp[face] >= walkId) // taken or refused before
+		return false;
+	Laid laid[3];
+	for (int c = 0; c < 3; ++c)
+		laid[c] = under.frame.Lay(reference.mesh.vertices[reference.mesh.faces[face][c]]);
+	return (liesOver || under.frame.HeightOver(laid, -1.f, 0.f) >= 0) && TakeUnder(under, face, laid, math::NO_ID, math::NO_ID);
 }
 
 // Takes a triangle when what of the face lies under it is within the tolerance:
