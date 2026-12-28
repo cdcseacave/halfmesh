@@ -21,6 +21,7 @@
 #include <halfmesh/Util/Maths.h>
 #include <halfmesh/Util/Log.h>
 
+#include <algorithm>
 #include <vector>
 #include <cmath>
 #include <cstddef>
@@ -491,19 +492,29 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 	REPORT_STATUS_NOW("Mesh decimated: {} -> {} faces ({})", numFaces, halfMesh.FSize(), TIMER_STR());
 }
 
-bool Mesh::ReferenceFits(const SimplifyParams& params, const char* caller)
+bool Mesh::Accepts(const SimplifyParams& params, const char* caller) const
 {
+	const auto Refuse = [caller](const char* why) {
+		REPORT_WARNING("{}: {}; nothing done", caller, why);
+		return false;
+	};
+	const auto Fits = [this](size_t size) { return size == 0 || size == vertices.size(); };
+	const bool distance = params.bound == ErrorBound::Distance;
+	if (!Fits(params.vertexMaxError.size()) || !Fits(params.vertexError.size()) || !Fits(params.locked.size()) || !Fits(params.lockBoundaryMask.size()))
+		return Refuse("a per-vertex argument does not have one entry for each vertex");
+	if (!(params.target > 0))
+		return Refuse("the target is not a face count or a fraction");
+	if (params.vertexMaxError.empty() && (distance || !params.vertexError.empty()))
+		return Refuse("the distance bound and vertexError need vertexMaxError");
+	if (distance && !params.vertexError.empty())
+		return Refuse("vertexError belongs to the quadric bound; give a later pass under the distance bound the first input as its reference");
 	const size_t numRef = params.referenceVertices.size();
 	if (numRef == 0 && params.referenceFaces.empty() && params.referenceMaxError.empty())
 		return true;
-	bool fits = numRef > 0 && !params.referenceFaces.empty() && params.referenceMaxError.size() == numRef && params.bound == ErrorBound::Distance && params.vertexError.empty();
-	for (size_t f = 0; fits && f < params.referenceFaces.size(); ++f)
-		fits = params.referenceFaces[f][0] < numRef && params.referenceFaces[f][1] < numRef && params.referenceFaces[f][2] < numRef;
-	if (!fits)
-		REPORT_WARNING("{}: a reference needs its vertices, its faces with every index inside them, one bound per reference vertex, "
-		               "the distance bound and no vertexError; nothing done",
-		               caller);
-	return fits;
+	const auto Inside = [numRef](const Face& face) { return face[0] < numRef && face[1] < numRef && face[2] < numRef; };
+	if (!distance || numRef == 0 || params.referenceFaces.empty() || params.referenceMaxError.size() != numRef || !std::all_of(params.referenceFaces.begin(), params.referenceFaces.end(), Inside))
+		return Refuse("a reference needs its vertices, its faces with every index inside them, one bound per reference vertex and the distance bound");
+	return true;
 }
 
 void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result)
@@ -512,26 +523,11 @@ void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result)
 		*result = SimplifyResult();
 	if (vertices.empty() || (faces.empty() && halfMesh.Empty()))
 		return;
-	if (!ReferenceFits(params, "Simplify"))
+	if (!Accepts(params, "Simplify"))
 		return;
 	const size_t numInput = vertices.size();
 	const bool hasBound = !params.vertexMaxError.empty();
 	const bool hasLocks = !params.locked.empty() || params.lockBoundary || !params.lockBoundaryMask.empty();
-	const auto wrongSize = [numInput](size_t size) { return size != 0 && size != numInput; };
-	if (wrongSize(params.vertexMaxError.size()) || wrongSize(params.locked.size()) || wrongSize(params.lockBoundaryMask.size()) || wrongSize(params.vertexError.size())) {
-		REPORT_WARNING("Simplify: a per-vertex argument does not have one entry for each of the {} vertices "
-		               "(vertexMaxError {}, locked {}, lockBoundaryMask {}, vertexError {}); nothing done",
-		               numInput, params.vertexMaxError.size(), params.locked.size(), params.lockBoundaryMask.size(), params.vertexError.size());
-		return;
-	}
-	if (!hasBound && (params.bound == ErrorBound::Distance || !params.vertexError.empty())) {
-		REPORT_WARNING("Simplify: the distance bound and vertexError need vertexMaxError; nothing done");
-		return;
-	}
-	if (!(params.target > 0)) {
-		REPORT_WARNING("Simplify: target {} is not a face count or a fraction; nothing done", params.target);
-		return;
-	}
 	if (!hasBound && !hasLocks) {
 		// the unbounded run repairs on its way in: with the repair off, refuse first
 		if (!params.repair && !faces.empty() && halfMesh.Empty() && !BuildHalfEdges()) {

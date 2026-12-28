@@ -86,12 +86,10 @@ enum class ErrorBound : uint8_t {
 	// the distance between the input and the output surface, both ways, as
 	// measured: every input vertex and every input edge along its whole length
 	// against the faces that replace them, and every new edge along its whole
-	// length against the input. An input edge is tested by each collapse that
-	// changes the face that replaced one of its end vertices; one that changes
-	// only a face the edge crosses further along does not test it again. A new
-	// face at an open edge that is turned against the input under its corners
-	// is tested whole, since the input may end below it. The inside of any
-	// other new face and the inside of an input face are not measured. Slower,
+	// length against the input. A new face at an open edge that is turned
+	// against the input under its corners is tested whole, since the input may
+	// end below it. The inside of any other new face is measured only with
+	// SimplifyParams::wholeFaces, the inside of an input face never. Slower,
 	// and it keeps more faces.
 	Distance
 };
@@ -113,19 +111,19 @@ struct SimplifyParams
 	std::span<const float> vertexMaxError;
 	// what vertexMaxError bounds; Distance needs a bound
 	ErrorBound bound{ErrorBound::Quadric};
-	// Error a previous pass already spent at each vertex, as that pass returned
-	// it (a SQUARED distance, like the bound). This pass then works with what is
-	// left, so that two passes together stay within the bound of the first
-	// input. A negative or NaN entry counts as the whole bound spent. Empty: none.
+	// Quadric bound only: error a previous pass already spent at each vertex,
+	// as that pass returned it (a SQUARED distance, like the bound). This pass
+	// then works with what is left. A negative or NaN entry counts as the whole
+	// bound spent. Empty: none. A later pass under the distance bound is given
+	// the first input as its reference instead.
 	std::span<const float> vertexError;
 	// Distance bound only: the surface the distances are measured against, in
 	// place of the input, with the bound of each of its vertices (a SQUARED
 	// distance; one that is not positive takes the smallest next to it). For a
 	// later pass over a mesh an earlier pass decimated: given the first input
-	// as the reference, the pass has the whole bound wherever the mesh is
-	// within it now, instead of what vertexError leaves, which is then not
-	// given. vertexMaxError still locks where it is not positive and is
-	// returned; the vertexError returned is measured against the reference.
+	// as the reference, both passes together stay within its bound.
+	// vertexMaxError still locks where it is not positive and is returned; the
+	// vertexError returned is measured against the reference.
 	// The reference may be larger than the mesh and need not be manifold. A
 	// part of the mesh further from it than the bound stays as it is. A locked
 	// vertex on an open edge is taken for the outline of a piece cut from a
@@ -188,12 +186,6 @@ struct SimplifyParams
 	// worker threads, 0 = all; the result does not depend on it
 	unsigned threads{0};
 #ifdef HALFMESH_TEST_HOOKS
-	// test builds only, distance bound: the second round gathers a reference
-	// for each chunk also where its chunks would share the working input
-	bool gatherReferenceForTest{false};
-	// test builds only, distance bound: every part is measured collapse by
-	// collapse from the start, with no first phase under the quadric bound
-	bool onePhaseForTest{false};
 	// test builds only, distance bound: the result counts the points of input
 	// edges that nothing on record holds, SimplifyArraysResult::numEdgePointsAdrift
 	bool checkEdgeRecordsForTest{false};
@@ -220,9 +212,9 @@ struct SimplifyArraysResult
 	// the smaller of the two it replaced, also when a mask locked it)
 	std::vector<float> vertexMaxError;
 	// With a bound given: the error spent at each output vertex, a SQUARED
-	// distance that includes SimplifyParams::vertexError. Distance bound: the
-	// largest deviation measured on the faces around the vertex. Quadric bound:
-	// the mean squared distance to the planes the vertex merged.
+	// distance. Distance bound: the largest deviation measured on the faces
+	// around the vertex. Quadric bound: the mean squared distance to the planes
+	// the vertex merged, SimplifyParams::vertexError included.
 	std::vector<float> vertexError;
 	// distance bound: the largest ratio of a distance, measured or bounded
 	// from above, to its tolerance among the collapses done; never above 1
@@ -236,9 +228,6 @@ struct SimplifyArraysResult
 	// under the quadric bound and were measured whole after it, and how often
 	// that phase was run for them in all
 	unsigned numPhasedParts{0}, numPhaseRuns{0};
-	// test builds only, distance bound: the collapses passed on the gap between
-	// the faces before and after, without a measurement against the input
-	size_t numShortcuts{0};
 	// test builds only, distance bound: the times an input edge was put on
 	// record at a face it passes over between the faces that hold its ends
 	size_t numThroughEdges{0};

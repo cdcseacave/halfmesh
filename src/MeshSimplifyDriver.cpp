@@ -229,69 +229,53 @@ uint32_t SpreadBits(uint32_t x)
 }
 
 // Give each fan of faces around a vertex its own copy of the vertex, the per-
-// vertex rows included. A piece cut from a manifold mesh can pinch only at the
-// vertices of its outline. With `cut` the copies are frozen and named in
-// `copyOf`, so they neither move apart nor come to share a neighbor.
-// `outlineOnly`: only the frozen vertices are looked at, which is all of the
-// above for a cut piece and costs a pass over its faces; the copies come out
-// as the repair of the whole piece numbers them.
-void SplitPinchedVertices(DecimatorPart& part, bool cut, bool outlineOnly = false)
+// vertex rows included, in a piece cut from a manifold mesh: it can pinch only
+// at the vertices of its outline, the frozen ones. The copies are frozen too and
+// named in `copyOf`, so they neither move apart nor come to share a neighbor.
+void SplitPinchedVertices(DecimatorPart& part)
 {
 	const size_t numBefore = part.vertices.size();
-	// the vertex each one is a copy of, itself for one that was there
-	std::vector<VIndex> origins;
-	if (outlineOnly) {
-		// the corners at each frozen vertex, in face order
-		std::vector<std::pair<VIndex, uint32_t>> at;
-		for (size_t f = 0; f < part.faces.size(); ++f)
-			for (int k = 0; k < 3; ++k)
-				if (part.frozen[part.faces[f][k]])
-					at.emplace_back(part.faces[f][k], static_cast<uint32_t>(f * 3 + k));
-		std::sort(at.begin(), at.end());
-		detail::FanSplitter splitter;
-		std::vector<detail::FanCorner> ring;
-		std::vector<uint32_t> fan;
-		std::vector<VIndex> copySource;
-		for (size_t begin = 0; begin < at.size();) {
-			size_t end = begin + 1;
-			while (end < at.size() && at[end].first == at[begin].first)
-				++end;
-			if (end - begin > 1) {
-				// (on the faces as the splits before left them, see FanSplit.h)
-				ring.clear();
-				for (size_t i = begin; i < end; ++i) {
-					const Face& face = part.faces[at[i].second / 3];
-					const int k = static_cast<int>(at[i].second % 3);
-					ring.push_back({face[(k + 1) % 3], face[(k + 2) % 3]});
-				}
-				fan.resize(ring.size());
-				const unsigned numFans = splitter.Label(ring, fan.data());
-				if (numFans > 1) {
-					const VIndex base = static_cast<VIndex>(numBefore + copySource.size());
-					copySource.insert(copySource.end(), numFans - 1, at[begin].first);
-					for (size_t i = begin; i < end; ++i)
-						if (fan[i - begin] != 0)
-							part.faces[at[i].second / 3][at[i].second % 3] = base + fan[i - begin] - 1;
-				}
+	// the corners at each frozen vertex, in face order
+	std::vector<std::pair<VIndex, uint32_t>> at;
+	for (size_t f = 0; f < part.faces.size(); ++f)
+		for (int k = 0; k < 3; ++k)
+			if (part.frozen[part.faces[f][k]])
+				at.emplace_back(part.faces[f][k], static_cast<uint32_t>(f * 3 + k));
+	std::sort(at.begin(), at.end());
+	detail::FanSplitter splitter;
+	std::vector<detail::FanCorner> ring;
+	std::vector<uint32_t> fan;
+	std::vector<VIndex> copySource;
+	for (size_t begin = 0; begin < at.size();) {
+		size_t end = begin + 1;
+		while (end < at.size() && at[end].first == at[begin].first)
+			++end;
+		if (end - begin > 1) {
+			// (on the faces as the splits before left them, see FanSplit.h)
+			ring.clear();
+			for (size_t i = begin; i < end; ++i) {
+				const Face& face = part.faces[at[i].second / 3];
+				const int k = static_cast<int>(at[i].second % 3);
+				ring.push_back({face[(k + 1) % 3], face[(k + 2) % 3]});
 			}
-			begin = end;
+			fan.resize(ring.size());
+			const unsigned numFans = splitter.Label(ring, fan.data());
+			if (numFans > 1) {
+				const VIndex base = static_cast<VIndex>(numBefore + copySource.size());
+				copySource.insert(copySource.end(), numFans - 1, at[begin].first);
+				for (size_t i = begin; i < end; ++i)
+					if (fan[i - begin] != 0)
+						part.faces[at[i].second / 3][at[i].second % 3] = base + fan[i - begin] - 1;
+			}
 		}
-		if (copySource.empty())
-			return;
-		origins.resize(numBefore);
-		std::iota(origins.begin(), origins.end(), VIndex(0));
-		origins.insert(origins.end(), copySource.begin(), copySource.end());
-	} else {
-		RepairParams params;
-		params.weldVertices = params.dropDegenerateFaces = params.dropDuplicateFaces = params.dropUnreferencedVertices = false;
-		params.threads = 1;
-		RepairResult split = RepairArrays(part.vertices, part.faces, params);
-		if (split.unchanged)
-			return;
-		ASSERT(split.faces.size() == part.faces.size());
-		part.faces = std::move(split.faces);
-		origins = std::move(split.vertexOrigins);
+		begin = end;
 	}
+	if (copySource.empty())
+		return;
+	// the vertex each one is a copy of, itself for one that was there
+	std::vector<VIndex> origins(numBefore);
+	std::iota(origins.begin(), origins.end(), VIndex(0));
+	origins.insert(origins.end(), copySource.begin(), copySource.end());
 	const auto gather = [&origins](auto& values) {
 		if (values.empty())
 			return;
@@ -312,29 +296,20 @@ void SplitPinchedVertices(DecimatorPart& part, bool cut, bool outlineOnly = fals
 	gather(part.tolerance);
 	gather(part.spent);
 	gather(part.refIndex);
-	if (part.refVertices.empty()) {
-		// the part is its own reference: these are per vertex of the part
-		gather(part.refTolerance);
-		gather(part.refSpent);
-	}
-	if (!cut)
-		return;
+	if (part.refVertices.empty())
+		gather(part.refTolerance); // its own reference: per vertex of the part
 	const size_t numLocal = part.vertices.size();
 	std::vector<uint32_t> count(numBefore, 0);
 	for (const VIndex origin : origins)
 		++count[origin];
-	// (a copy of a copy keeps the name the first split gave)
-	const std::vector<VIndex> named = std::move(part.copyOf);
 	part.frozen.resize(numLocal, 0);
 	part.copyOf.assign(numLocal, NO_ID);
 	for (size_t v = 0; v < numLocal; ++v) {
 		const VIndex origin = origins[v];
-		if (!named.empty() && named[origin] != NO_ID)
-			part.copyOf[v] = named[origin];
-		else if (count[origin] > 1)
+		if (count[origin] > 1) {
 			part.copyOf[v] = origin;
-		if (part.copyOf[v] != NO_ID)
 			part.frozen[v] = 1;
+		}
 	}
 }
 
@@ -425,30 +400,26 @@ bool DecimateInPhases(DecimatorPart& part, uint8_t& runs, bool& refused)
 	return false;
 }
 
-// Decimate a part, splitting its pinched vertices when the half-edge structure
-// refuses it as it is. A part that still cannot be built is left as it came.
-// `cut`: the part is a piece of a larger mesh that it goes back into by the
-// ids of its vertices, where the copies of a split vertex are one again.
-bool DecimatePart(DecimatorPart& part, bool cut, bool phases = false, uint8_t* phaseRuns = nullptr)
+// Decimate a part, with `phases` in two phases where they come to an end. A part
+// with frozen vertices is a piece of a larger mesh that it goes back into by the
+// ids of its vertices, where the copies of a split vertex are one again. A part
+// the half-edge structure refuses is left as it came.
+bool DecimatePart(DecimatorPart& part, bool phases = false, uint8_t* phaseRuns = nullptr)
 {
-	uint8_t runs = 0;
-	ASSERT(!phases || (part.distance && !part.shared && part.refVertices.empty() && part.refSpent.empty() && part.seed.empty() && part.ownedHead.empty()));
+	ASSERT(!phases || (part.distance && !part.shared && part.refVertices.empty() && part.seed.empty() && part.ownedHead.empty()));
 	// (most pieces of a large mesh pinch somewhere along their outline)
-	if (cut && !part.frozen.empty())
-		SplitPinchedVertices(part, cut, true);
-	for (int attempt = 0; attempt < 2; ++attempt) {
-		if (attempt == 1)
-			SplitPinchedVertices(part, cut);
-		bool refused = false;
-		if (phases && DecimateInPhases(part, runs, refused)) {
-			if (phaseRuns)
-				*phaseRuns = runs;
-			return true;
-		}
-		// (what the structure refused of the first phase it refuses here too)
-		if (!refused && detail::Decimate(part))
-			return true;
+	if (!part.frozen.empty())
+		SplitPinchedVertices(part);
+	uint8_t runs = 0;
+	bool refused = false;
+	if (phases && DecimateInPhases(part, runs, refused)) {
+		if (phaseRuns)
+			*phaseRuns = runs;
+		return true;
 	}
+	// (what the structure refused of the first phase it refuses here too)
+	if (!refused && detail::Decimate(part))
+		return true;
 	part.moved.resize(part.vertices.size(), 0);
 	return false;
 }
@@ -565,9 +536,9 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 	ASSERT(!hasBound || params.vertexMaxError.size() == inVertices.size());
 	ASSERT(params.locked.empty() || params.locked.size() == inVertices.size());
 	ASSERT(params.lockBoundaryMask.empty() || params.lockBoundaryMask.size() == inVertices.size());
-	ASSERT(params.vertexError.empty() || (hasBound && params.vertexError.size() == inVertices.size()));
+	ASSERT(params.vertexError.empty() || (hasBound && params.bound == ErrorBound::Quadric && params.vertexError.size() == inVertices.size()));
 	ASSERT(params.bound == ErrorBound::Quadric || hasBound);
-	ASSERT(params.referenceFaces.empty() || (params.bound == ErrorBound::Distance && params.vertexError.empty() && params.referenceMaxError.size() == params.referenceVertices.size()));
+	ASSERT(params.referenceFaces.empty() || (params.bound == ErrorBound::Distance && params.referenceMaxError.size() == params.referenceVertices.size()));
 	if (inFaces.empty() || (!hasBound && params.target == 1.f)) {
 		result.unchanged = true;
 		return result;
@@ -624,7 +595,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 	// what the error spent before leaves of each bound: distances add up, so the
 	// roots are subtracted. `spent` is a distance, `tolerance` squared again.
 	const bool distance = hasBound && params.bound == ErrorBound::Distance;
-	const bool hasSpent = !params.vertexError.empty();
+	const bool hasSpent = !params.vertexError.empty(); // quadric bound only
 	std::vector<float> spent, tolerance;
 	if (hasSpent) {
 		spent.resize(numVertices);
@@ -774,12 +745,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		const size_t numLocal = part.vertexId.size();
 		if (distance) {
 			part.refTolerance.resize(numLocal);
-			part.refSpent.resize(hasSpent ? numLocal : 0);
-			for (size_t i = 0; i < numLocal; ++i) {
+			for (size_t i = 0; i < numLocal; ++i)
 				part.refTolerance[i] = tolerance[part.vertexId[i]];
-				if (hasSpent)
-					part.refSpent[i] = spent[part.vertexId[i]];
-			}
 		} else if (hasSpent) {
 			part.tolerance.resize(numLocal);
 			part.spent.resize(numLocal);
@@ -795,12 +762,9 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 	// nearest face when that is within its tolerance; any other is held by
 	// nothing here, like one beyond the outline of a piece.
 	const bool external = distance && !params.referenceFaces.empty();
-	// a part that is its own reference and starts with nothing spent begins
-	// under the quadric bound, DecimateInPhases()
-	bool phases = distance && !external && !hasSpent;
-#ifdef HALFMESH_TEST_HOOKS
-	phases = phases && !params.onePhaseForTest;
-#endif
+	// a part that is its own reference begins under the quadric bound,
+	// DecimateInPhases()
+	const bool phases = distance && !external;
 	const auto SetReference = [&](DecimatorPart& part) {
 		const std::span<const Vertex> refVertices = params.referenceVertices;
 		const std::span<const Face> refFaces = params.referenceFaces;
@@ -953,7 +917,9 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			checkTolerance = part.refTolerance;
 		}
 #endif
-		if (!DecimatePart(part, false, phases, &phaseRuns))
+		if (external && part.refFaces.empty())
+			part.moved.resize(numVertices, 0); // the reference is nowhere near: the mesh stays as it is
+		else if (!DecimatePart(part, phases, &phaseRuns))
 			REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
 #ifdef HALFMESH_TEST_HOOKS
 		if (external && params.checkEdgeRecordsForTest) {
@@ -972,7 +938,6 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 #endif
 		maxRatio = part.maxRatio;
 #ifdef HALFMESH_TEST_HOOKS
-		result.numShortcuts = part.numShortcuts;
 		result.numThroughEdges = part.numThrough;
 		result.numOutlineExits = part.numExits;
 		result.numTurnedFaces = part.numTurned;
@@ -1109,7 +1074,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			}
 			SetOptions(part);
 			SetTolerances(part);
-			partFailed[p] = !DecimatePart(part, true, phases, &phaseRuns[p]);
+			partFailed[p] = !DecimatePart(part, phases, &phaseRuns[p]);
 		});
 #ifdef HALFMESH_TEST_HOOKS
 		for (const uint8_t runs : phaseRuns) {
@@ -1160,7 +1125,6 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		for (const DecimatorPart& part : parts) {
 			maxRatio = std::max(maxRatio, part.maxRatio);
 #ifdef HALFMESH_TEST_HOOKS
-			result.numShortcuts += part.numShortcuts;
 			result.numThroughEdges += part.numThrough;
 			result.numTurnedFaces += part.numTurned;
 			result.numWholeFaces += part.numWhole;
@@ -1293,13 +1257,12 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 		// One pass over the region the seeds reach. True when it ran in chunks
 		// that shared vertices: those are then the seeds of the next pass,
 		// which the last one never leaves.
-		const auto DecimateRegion = [&](bool first, bool last) {
+		const auto DecimateRegion = [&](bool last) {
 			const size_t numStageVertices = stage.vertices.size(), numStageFaces = stage.faces.size();
 			std::vector<uint8_t> reached(stage.seed);
 			std::vector<uint8_t> inRegion(numStageFaces, 0);
 			std::vector<FIndex> ring;
-			const unsigned numRings = !first ? kJointRings : numStageFaces <= partFaces ? std::numeric_limits<unsigned>::max()
-			                                                                            : kBorderRings;
+			const unsigned numRings = last ? kJointRings : kBorderRings;
 			for (unsigned r = 0; r < numRings; ++r) {
 				ring.clear();
 				for (size_t f = 0; f < numStageFaces; ++f) {
@@ -1324,9 +1287,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						outline[stage.faces[f][c]] = 1;
 			// The region is decimated in chunks, in parallel, with the vertices two
 			// chunks share frozen. A cut along a border would freeze what this
-			// round is for, so the chunks of every pass but the last follow the
-			// borders: the band along the border of two parts, or of two chunks
-			// of the pass before, is named by the pair, and a chunk is a run of
+			// round is for, so the chunks of the first pass follow the
+			// borders: the band along the border of two parts is named by the pair, and a chunk is a run of
 			// whole bands. A seed takes the two lowest of its faces, and the name
 			// spreads ring by ring from there. The last pass has islands around
 			// the shared vertices, and a chunk is a run of islands that share no
@@ -1338,7 +1300,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					chunks[0].push_back(static_cast<FIndex>(f));
 			const size_t numPassFaces = chunks[0].size();
 			numRegionFaces += numPassFaces;
-			const size_t chunkFaces = !first && distance ? kDistanceJointFaces : std::max(partFaces / kChunkShare, kMinChunkFaces);
+			const size_t chunkFaces = last && distance ? kDistanceJointFaces : std::max(partFaces / kChunkShare, kMinChunkFaces);
 			std::vector<uint8_t> joint;
 			if (numPassFaces >= 2 * chunkFaces) {
 				const uint64_t unnamed = std::numeric_limits<uint64_t>::max();
@@ -1436,13 +1398,12 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			}
 			const bool chunked = !last && chunks.size() > 1;
 #ifdef HALFMESH_TEST_HOOKS
-			(first ? result.numChunks : result.numJointChunks) += static_cast<unsigned>(chunks.size());
+			(last ? result.numJointChunks : result.numChunks) += static_cast<unsigned>(chunks.size());
 #endif
 			const size_t numChunks = chunks.size();
 			const bool shares = shared && numChunks * numVertices <= kSharedEntries;
-			bool prepares = distance && first && chunked && numVertices <= kSharedVertices && numStageFaces * kSharedShare <= numFaces;
+			const bool prepares = distance && chunked && numVertices <= kSharedVertices && numStageFaces * kSharedShare <= numFaces;
 #ifdef HALFMESH_TEST_HOOKS
-			prepares = prepares && !params.gatherReferenceForTest;
 			result.numSharedPasses += shares;
 #endif
 			// What a chunk is told of the mesh beyond its outline: who holds each
@@ -1542,7 +1503,6 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					shared->mesh.vertices.assign(vertices.begin(), vertices.end());
 					shared->mesh.faces.assign(faces.begin(), faces.end());
 					shared->tolerance = &tolerance;
-					shared->spent = &spent;
 					shared->start = &atStart;
 					shared->at = &atFaces;
 					shared->ownedNext = &ownedNext;
@@ -1677,14 +1637,11 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 					part.refId = refGlobal;
 					part.refVertices.resize(numRef);
 					part.refTolerance.resize(numRef);
-					part.refSpent.resize(hasSpent ? numRef : 0);
 					part.ownedNext.assign(numRef, NO_ID);
 					for (size_t r = 0; r < numRef; ++r) {
 						const VIndex v = refGlobal[r];
 						part.refVertices[r] = vertices[v];
 						part.refTolerance[r] = tolerance[v];
-						if (hasSpent)
-							part.refSpent[r] = spent[v];
 					}
 					part.refIndex.resize(numLocal);
 					for (size_t i = 0; i < numLocal; ++i) {
@@ -1718,7 +1675,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 						part.spent[i] = stage.spent[part.vertexId[i]];
 					}
 				}
-				regionOk[k] = DecimatePart(part, true);
+				regionOk[k] = DecimatePart(part);
 			});
 			// What the chunks leave, in their order; a chunk the structure refused
 			// stays as it was. A pass that ran in chunks is followed by another,
@@ -1754,7 +1711,6 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 				}
 				maxRatio = std::max(maxRatio, part.maxRatio);
 #ifdef HALFMESH_TEST_HOOKS
-				result.numShortcuts += part.numShortcuts;
 				result.numThroughEdges += part.numThrough;
 				result.numTurnedFaces += part.numTurned;
 				result.numWholeFaces += part.numWhole;
@@ -1868,8 +1824,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> inVertices, std::spa
 			}
 			return any;
 		};
-		if (numSeeds > 0 && DecimateRegion(true, false) && (!shared || DecimateRegion(false, false)))
-			DecimateRegion(false, true);
+		if (numSeeds > 0 && DecimateRegion(false))
+			DecimateRegion(true);
 #ifdef HALFMESH_TEST_HOOKS
 		if (distance && params.checkEdgeRecordsForTest)
 			result.numEdgePointsAdrift = EdgePointsAdrift(vertices, faces, tolerance, false, {}, {}, stage.vertices, stage.faces, stage.origin, stage.ownedHead, ownedNext, stage.throughHead, stage.throughPool);

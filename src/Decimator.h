@@ -29,13 +29,11 @@ namespace detail {
 // own faces hold.
 struct SharedReference
 {
-	// in: the surface, and per vertex its tolerance, a squared distance, the
-	// error already spent there, a distance (empty: none), and the link of
-	// the list it is held in; the faces at each vertex in their order, those
-	// of vertex v from start[v] to start[v + 1] in `at`
+	// in: the surface, and per vertex its tolerance, a squared distance, and
+	// the link of the list it is held in; the faces at each vertex in their
+	// order, those of vertex v from start[v] to start[v + 1] in `at`
 	Mesh mesh;
 	const std::vector<float>* tolerance{nullptr};
-	const std::vector<float>* spent{nullptr};
 	std::vector<uint32_t>* ownedNext{nullptr};
 	const std::vector<uint32_t>* start{nullptr};
 	const std::vector<uint32_t>* at{nullptr};
@@ -126,18 +124,16 @@ struct DecimatorPart
 	// tolerance of the reference.
 	bool distance{false};
 	// The reference, with its own indices. Left empty, the part's input is its
-	// own reference: `refTolerance` and `refSpent` then have one entry per
-	// vertex of the part, and `refId` returns the caller's id of each.
+	// own reference: `refTolerance` then has one entry per vertex of the part,
+	// and `refId` returns the caller's id of each.
 	// With `shared` set none of them is read, nor `ownedNext`: the reference
 	// is that one, and `refIndex` and `ownedHead` are in its indices.
 	const SharedReference* shared{nullptr};
 	std::vector<HalfMesh::Vertex> refVertices;
 	std::vector<HalfMesh::Face> refFaces;
 	std::vector<uint32_t> refId;
-	// per reference vertex: the tolerance, a squared distance, and the error
-	// already spent there, a distance (empty: none)
+	// per reference vertex: the tolerance, a squared distance
 	std::vector<float> refTolerance;
-	std::vector<float> refSpent;
 	// reference vertex each vertex sits on, NO_ID once moved
 	std::vector<uint32_t> refIndex;
 	// The reference vertices each face holds, within their tolerance of it: a
@@ -146,8 +142,7 @@ struct DecimatorPart
 	// moment the vertex on it moves or goes. Empty: none yet.
 	std::vector<uint32_t> ownedHead;
 	std::vector<uint32_t> ownedNext;
-	// largest deviation measured on each face, a distance, the error spent
-	// before at what the face replaced included. Empty: none yet.
+	// largest deviation measured on each face, a distance. Empty: none yet.
 	std::vector<float> faceError;
 	// in and out, distance bound: the reference edges that pass over a face
 	// between the faces that hold their ends, a list per face (its head, NO_ID:
@@ -226,9 +221,6 @@ struct DecimatorPart
 	// its tolerance among the collapses done
 	float maxRatio{0};
 #ifdef HALFMESH_TEST_HOOKS
-	// out, distance bound, test builds only: the collapses passed on the gap
-	// between the faces before and after, without a measurement
-	size_t numShortcuts{0};
 	// out, distance bound, test builds only: the times a reference edge was
 	// put on record at a face it passes over between the faces at its ends
 	size_t numThrough{0};
@@ -242,8 +234,6 @@ struct DecimatorPart
 	// out, distance bound, test builds only, with `wholeFaces`: the faces
 	// the reference was followed under, and those cut in pieces instead
 	size_t numFacesFollowed{0}, numFacesCut{0};
-	// out, distance bound, test builds only: the times a collapse was measured
-	size_t numMeasured{0};
 #endif
 
 	// stop at this many faces (1: the bound alone stops)

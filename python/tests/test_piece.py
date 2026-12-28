@@ -142,15 +142,15 @@ def _distance_to_vertices_of(points, v, f, chunk=128):
     return out
 
 
-def _welded_pieces(v, f, piece_bound):
+def _welded_pieces(v, f, bound, mode):
     """The two halves of the grid at x = 0.5, each decimated with the cut locked, welded along it again.
 
     Returns the strip (here the whole mesh), what the pieces spent at its vertices, and its outline away from the cut.
     """
     cut = v[:, 0] == np.float32(0.5)
     side = v[f][..., 0].mean(axis=1) < 0.5
-    pieces = [hm.simplify(v, faces, vertex_max_error=np.full(len(v), piece_bound, np.float32), lock_boundary_mask=cut,
-                          bound="distance", return_info=True) for faces in (f[side], f[~side])]
+    pieces = [hm.simplify(v, faces, vertex_max_error=bound, lock_boundary_mask=cut, bound=mode, return_info=True)
+              for faces in (f[side], f[~side])]
     # its vertices are in both pieces, where they were
     (av, af, ainfo), (bv, bf, binfo) = pieces
     a_cut = {tuple(p): i for i, p in enumerate(av) if p[0] == np.float32(0.5)}
@@ -170,65 +170,63 @@ def _welded_pieces(v, f, piece_bound):
     return sv, sf, spent, held
 
 
-def test_finish_seam_decimates_the_cut_within_the_bound_of_both_passes():
+def _on_cut(vertices):
+    return (vertices[:, 0] == np.float32(0.5)).sum()
+
+
+def test_finish_seam_decimates_the_cut_with_what_the_pieces_left():
     v, f = _wavy_grid(49, seed=7)
     full = 4e-6
-    # half the distance for the pieces' own pass
-    sv, sf, spent, held = _welded_pieces(v, f, full / 4)
-    ov, of, info = hm.finish_seam(sv, sf, np.full(len(sv), full, np.float32), vertex_error=spent, held=held,
-                                  bound="distance", return_info=True)
-    assert len(of) < len(sf)
-    assert (ov[:, 0] == np.float32(0.5)).sum() < 49 // 2  # the cut was decimated
-    assert np.isin(np.nonzero(held)[0], info["vertex_map"]).all()  # the held vertices are all there
-    assert np.array_equal(ov[info["vertex_map"] >= 0], sv[info["vertex_map"][info["vertex_map"] >= 0]])
+    sv, sf, spent, held = _welded_pieces(v, f, np.full(len(v), full / 4, np.float32), "quadric")
+    strip_bound = np.full(len(sv), full, np.float32)
+    ov, of, info = hm.finish_seam(sv, sf, strip_bound, vertex_error=spent, held=held, return_info=True)
+    assert len(of) < len(sf) and _on_cut(ov) < 49 // 2
+    vmap = info["vertex_map"]
+    assert np.isin(np.nonzero(held)[0], vmap).all()  # the held vertices are all there
+    assert np.array_equal(ov[vmap >= 0], sv[vmap[vmap >= 0]])
     assert len(_open_edges(of)) <= len(_open_edges(sf))  # nothing opened along the cut
-    limit = np.sqrt(full) * 1.001
-    assert _distance_to_vertices_of(v, ov, of).max() <= limit  # against the mesh the pieces were cut from
-    assert _distance_to_vertices_of(ov, v, f).max() <= limit
-    assert (info["vertex_error"] <= full * 1.001).all() and info["max_error"] <= 1
-    # with the spent error forgotten the strip is decimated further, past the bound of the two passes
-    fv, ff, _ = hm.finish_seam(sv, sf, np.full(len(sv), full, np.float32), held=held, bound="distance")
-    assert len(ff) < len(of)
+    assert (info["vertex_error"] <= full * 1.001).all()
+    # with the spent error forgotten the strip is decimated further
+    assert len(hm.finish_seam(sv, sf, strip_bound, held=held)[1]) < len(of)
 
 
 def test_finish_seam_against_the_pieces_input_has_the_whole_bound():
     v, f = _wavy_grid(49, seed=7)
     full = 1e-6
     bound = np.full(len(v), full, np.float32)
-    # the pieces spend the whole bound: by subtraction nothing is left for the cut
-    sv, sf, spent, held = _welded_pieces(v, f, full)
+    sv, sf, _, held = _welded_pieces(v, f, bound, "distance")
     strip_bound = np.full(len(sv), full, np.float32)
-    on_cut = lambda vertices: (vertices[:, 0] == np.float32(0.5)).sum()
-    subtracted = hm.finish_seam(sv, sf, strip_bound, vertex_error=spent, held=held, bound="distance")
-    assert on_cut(subtracted[0]) > 49 // 2
-    ov, of, info = hm.finish_seam(sv, sf, strip_bound, held=held, bound="distance", reference_vertices=v, reference_faces=f,
-                                  reference_max_error=bound, return_info=True)
-    assert len(of) < len(subtracted[1])
-    assert on_cut(ov) < 49 // 2
+    reference = dict(reference_vertices=v, reference_faces=f, reference_max_error=bound)
+    ov, of, info = hm.finish_seam(sv, sf, strip_bound, held=held, bound="distance", return_info=True, **reference)
+    assert len(of) < len(sf) and _on_cut(ov) < 49 // 2
     assert np.isin(np.nonzero(held)[0], info["vertex_map"]).all()
     limit = np.sqrt(full) * 1.001
     assert _distance_to_vertices_of(v, ov, of).max() <= limit
     assert _distance_to_vertices_of(ov, v, f).max() <= limit
     assert (info["vertex_error"] <= full * 1.001).all() and 0 < info["max_error"] <= 1
-    # the same through the other two calls, which close no hole here
-    piece = hm.decimate_piece(sv, sf, strip_bound, locked=held, bound="distance", close_holes=False, reference_vertices=v,
-                              reference_faces=f, reference_max_error=bound)
-    plain = hm.simplify(sv, sf, vertex_max_error=strip_bound, locked=held, bound="distance", reference_vertices=v,
-                        reference_faces=f, reference_max_error=bound)
-    for other in (piece, plain):
+    # the same through the other two calls, which close no hole here, and with arrays to convert
+    piece = hm.decimate_piece(sv, sf, strip_bound, locked=held, bound="distance", close_holes=False, **reference)
+    plain = hm.simplify(sv, sf, vertex_max_error=strip_bound, locked=held, bound="distance", **reference)
+    wide = hm.finish_seam(sv, sf, strip_bound, held=held, bound="distance", reference_vertices=v.astype(np.float64),
+                          reference_faces=f.astype(np.int64), reference_max_error=bound.astype(np.float64))
+    for other in (piece, plain, wide):
         assert np.array_equal(other[0], ov) and np.array_equal(other[1], of)
     # the two pieces' inputs side by side, not welded along the cut, are a reference too
     side = v[f][..., 0].mean(axis=1) < 0.5
     halves = hm.finish_seam(sv, sf, strip_bound, held=held, bound="distance", reference_vertices=np.concatenate([v, v]),
                             reference_faces=np.concatenate([f[side], f[~side] + len(v)]),
                             reference_max_error=np.concatenate([bound, bound]))
-    assert on_cut(halves[0]) < 49 // 2
+    assert _on_cut(halves[0]) < 49 // 2
     assert _distance_to_vertices_of(v, halves[0], halves[1]).max() <= limit
     assert _distance_to_vertices_of(halves[0], v, f).max() <= limit
-    # the reference is read as it comes: float64 and int64 are converted for the call
-    wide = hm.finish_seam(sv, sf, strip_bound, held=held, bound="distance", reference_vertices=v.astype(np.float64),
-                          reference_faces=f.astype(np.int64), reference_max_error=bound.astype(np.float64))
-    assert np.array_equal(wide[0], ov) and np.array_equal(wide[1], of)
+
+
+def test_a_reference_out_of_reach_leaves_the_mesh_as_it_is():
+    v, f = _wavy_grid(33, seed=3)
+    bound = np.full(len(v), 1e-5, np.float32)
+    away = v + np.array([0, 0, 50], np.float32)
+    of = hm.simplify(v, f, vertex_max_error=bound, bound="distance", reference_vertices=away, reference_faces=f, reference_max_error=bound)[1]
+    assert len(of) == len(f)
 
 
 @pytest.mark.parametrize("call", [hm.simplify, hm.decimate_piece, hm.finish_seam])
@@ -242,7 +240,7 @@ def test_a_reference_that_does_not_fit_is_rejected(call):
             run(bound="distance", **{name: value for name, value in reference.items() if name != missing})
     with pytest.raises(ValueError, match="bound='distance'"):
         run(**reference)
-    with pytest.raises(ValueError, match="a reference or vertex_error, not both"):
+    with pytest.raises(ValueError, match="vertex_error belongs to bound='quadric'"):
         run(bound="distance", vertex_error=np.zeros(len(v), np.float32), **reference)
     with pytest.raises(ValueError, match="reference_vertices must have shape"):
         run(bound="distance", **{**reference, "reference_vertices": v[:, :2]})
@@ -288,31 +286,15 @@ def test_piece_calls_reject_what_is_no_mesh_and_no_distance(call):
             call(vertices, f, bound)
 
 
-def test_piece_calls_pass_max_step_on_to_the_decimation():
+@pytest.mark.parametrize("option", [dict(max_step=1.0), dict(bound="distance", whole_faces=True)])
+def test_piece_calls_pass_the_options_on_to_the_decimation(option):
     v, f = _wavy_grid(48)
     bound = np.full(len(v), 1e-5, np.float32)
-    sv, sf = hm.simplify(v, f, vertex_max_error=bound, max_step=1.0)[:2]
-    pv, pf = hm.decimate_piece(v, f, bound, max_step=1.0, close_holes=False)[:2]
-    assert np.array_equal(pv, sv) and np.array_equal(pf, sf)
-    assert len(pf) > len(hm.decimate_piece(v, f, bound, close_holes=False)[1])
-    assert np.array_equal(hm.finish_seam(v, f, bound, max_step=1.0, max_hole_edges=0)[1], pf)
-
-
-def test_piece_calls_pass_whole_faces_on_to_the_decimation():
-    v, f = _wavy_grid(48)
-    bound = np.full(len(v), 1e-5, np.float32)
-    sv, sf, simplified = hm.simplify(v, f, vertex_max_error=bound, bound="distance", whole_faces=True, return_info=True)
-    plain = hm.simplify(v, f, vertex_max_error=bound, bound="distance", return_info=True)[2]
-    # (the option shows in the faces kept or in the error the vertices carry)
-    spent, without = simplified["vertex_error"], plain["vertex_error"]
-    assert len(spent) != len(without) or not np.array_equal(spent, without)
-    for call in (lambda **more: hm.decimate_piece(v, f, bound, bound="distance", close_holes=False, return_info=True, **more),
-                 lambda **more: hm.finish_seam(v, f, bound, bound="distance", max_hole_edges=0, return_info=True, **more)):
-        pv, pf, info = call(whole_faces=True)
+    sv, sf, info = hm.simplify(v, f, vertex_max_error=bound, return_info=True, **option)
+    for pv, pf, other in (hm.decimate_piece(v, f, bound, close_holes=False, return_info=True, **option),
+                          hm.finish_seam(v, f, bound, max_hole_edges=0, return_info=True, **option)):
         assert np.array_equal(pv, sv) and np.array_equal(pf, sf)
-        assert np.array_equal(info["vertex_error"], spent)
-    with pytest.raises(ValueError, match="whole_faces holds the inside of each new face"):
-        hm.finish_seam(v, f, bound, whole_faces=True)
+        assert np.array_equal(other["vertex_error"], info["vertex_error"])
 
 
 def test_decimate_piece_does_not_weld_coincident_vertices():

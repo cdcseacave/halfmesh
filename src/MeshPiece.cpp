@@ -27,19 +27,11 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 	const size_t numInput = vertices.size();
 	const SimplifyParams& simplify = params.simplify;
 	const auto Fits = [numInput](size_t size) { return size == 0 || size == numInput; };
-	if (!Fits(params.holes.exclude.size()) || !Fits(params.holes.only.size()) || !Fits(params.components.keep.size()) || !Fits(simplify.vertexMaxError.size()) || !Fits(simplify.vertexError.size()) || !Fits(simplify.locked.size()) || !Fits(simplify.lockBoundaryMask.size())) {
-		REPORT_WARNING("DecimatePiece: a per-vertex argument does not have one entry for each of the {} vertices; nothing done", numInput);
+	if (!Fits(params.holes.exclude.size()) || !Fits(params.holes.only.size()) || !Fits(params.components.keep.size())) {
+		REPORT_WARNING("DecimatePiece: a per-vertex argument does not have one entry for each vertex; nothing done");
 		return;
 	}
-	if (!(simplify.target > 0)) {
-		REPORT_WARNING("DecimatePiece: target {} is not a face count or a fraction; nothing done", simplify.target);
-		return;
-	}
-	if ((simplify.bound == ErrorBound::Distance || !simplify.vertexError.empty()) && simplify.vertexMaxError.empty()) {
-		REPORT_WARNING("DecimatePiece: the distance bound and vertexError need vertexMaxError; nothing done");
-		return;
-	}
-	if (!ReferenceFits(simplify, "DecimatePiece"))
+	if (!Accepts(simplify, "DecimatePiece"))
 		return;
 	// The origin maps, restarted here, say which input vertex each vertex is at
 	// every stage; the caller's own maps are put back, composed, at the end.

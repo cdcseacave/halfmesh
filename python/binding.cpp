@@ -266,12 +266,14 @@ py::ssize_t Rows(const VertArray& v)
 	return v.shape(0);
 }
 
-// vertex_error: one squared distance per vertex. One that is none (negative,
-// NaN) would read as nothing spent.
-void CheckSpentError(const std::optional<BoundArray>& vertexError, py::ssize_t numVertices)
+// vertex_error: one squared distance per vertex, under the quadric bound. One
+// that is none (negative, NaN) would read as the whole bound spent.
+void CheckSpentError(const std::optional<BoundArray>& vertexError, py::ssize_t numVertices, const std::string& bound)
 {
 	if (!vertexError)
 		return;
+	if (bound == "distance")
+		throw py::value_error("vertex_error belongs to bound='quadric': give a later pass under bound='distance' the first input as its reference (reference_vertices, reference_faces, reference_max_error)");
 	if (vertexError->ndim() != 1 || vertexError->shape(0) != numVertices)
 		throw py::value_error("vertex_error must have shape [N] matching the N vertices");
 	const float* values = vertexError->data();
@@ -289,7 +291,7 @@ struct ReferenceArguments
 	const std::optional<BoundArray>& maxError;
 };
 
-void SetReference(halfmesh::SimplifyParams& params, const ReferenceArguments& reference, bool distance, bool hasSpentError)
+void SetReference(halfmesh::SimplifyParams& params, const ReferenceArguments& reference, bool distance)
 {
 	if (!reference.vertices && !reference.faces && !reference.maxError)
 		return;
@@ -297,8 +299,6 @@ void SetReference(halfmesh::SimplifyParams& params, const ReferenceArguments& re
 		throw py::value_error("reference_vertices, reference_faces and reference_max_error go together: pass all three or none");
 	if (!distance)
 		throw py::value_error("a reference is measured against, which is bound='distance' (with vertex_max_error)");
-	if (hasSpentError)
-		throw py::value_error("pass a reference or vertex_error, not both: against the reference the whole bound is measured anew");
 	const VertArray& v = *reference.vertices;
 	const FaceArray& f = *reference.faces;
 	if (v.ndim() != 2 || v.shape(1) != 3 || f.ndim() != 2 || f.shape(1) != 3 || f.shape(0) == 0)
@@ -360,13 +360,13 @@ py::object RunPiece(const char* name, const VertArray& v, const FaceArray& f, co
 	const py::ssize_t numVertices = Rows(v);
 	if (vertexMaxError.ndim() != 1 || vertexMaxError.shape(0) != numVertices)
 		throw py::value_error("vertex_max_error must have shape [N] matching the N vertices");
-	CheckSpentError(args.vertexError, numVertices);
 	if (args.bound != "quadric" && args.bound != "distance")
 		throw py::value_error("bound must be 'quadric' or 'distance', got '" + args.bound + "'");
 	if (!(args.minAngle >= 0.f) || !(args.minAngle < 60.f) || !(args.maxNormalChange >= 0.f) || !(args.maxNormalChange <= 180.f))
 		throw py::value_error(prefix + "min_angle must lie in [0, 60) and max_normal_change in [0, 180] degrees (0 disables)");
 	if (!(args.regularize >= 0.f) || !std::isfinite(args.regularize))
 		throw py::value_error(prefix + "regularize must be finite and >= 0 (0 disables)");
+	CheckSpentError(args.vertexError, numVertices, args.bound);
 	CheckMaxStep(args.maxStep, args.bound);
 	CheckWholeFaces(args.wholeFaces, args.bound);
 	Mesh::PieceParams params;
@@ -410,7 +410,7 @@ py::object RunPiece(const char* name, const VertArray& v, const FaceArray& f, co
 	params.simplify.maxStep = args.maxStep;
 	params.simplify.wholeFaces = args.wholeFaces;
 	params.simplify.threads = args.threads;
-	SetReference(params.simplify, args.reference, args.bound == "distance", bool(args.vertexError));
+	SetReference(params.simplify, args.reference, args.bound == "distance");
 	params.repair.threads = args.threads;
 	params.holes.threads = args.threads;
 	Mesh mesh = MeshFromArrays(v, f);
@@ -536,7 +536,7 @@ PYBIND11_MODULE(_halfmesh, m)
 			throw py::value_error("bound='distance' and vertex_error need vertex_max_error");
 		CheckMaxStep(max_step, bound);
 		CheckWholeFaces(whole_faces, bound);
-		CheckSpentError(vertexError, v.shape(0));
+		CheckSpentError(vertexError, v.shape(0), bound);
 		if (!vertexMaxError && (referenceVertices || referenceFaces || referenceMaxError))
 			throw py::value_error("a reference is measured against, which is bound='distance' (with vertex_max_error)");
 		if (!constrained) {
@@ -580,7 +580,7 @@ PYBIND11_MODULE(_halfmesh, m)
 		params.regularize = regularize;
 		params.repair = on_non_manifold == "repair";
 		params.threads = threads;
-		SetReference(params, {referenceVertices, referenceFaces, referenceMaxError}, bound == "distance", bool(vertexError));
+		SetReference(params, {referenceVertices, referenceFaces, referenceMaxError}, bound == "distance");
 		halfmesh::SimplifyArraysResult result;
 		{
 			py::gil_scoped_release release;

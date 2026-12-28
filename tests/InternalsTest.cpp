@@ -367,39 +367,6 @@ TEST(InternalsTest, AVertexGivenAsMovedStaysMoved)
 		EXPECT_EQ(moved, 1);
 }
 
-// The copies a piece holds of one vertex of its outline are one vertex where
-// the piece goes back: no vertex ends up next to two of them.
-TEST(InternalsTest, NoCollapseJoinsTwoCopiesOfAVertex)
-{
-	const int n = 8;
-	const uint32_t copies[2] = {4 * (n + 1) + 2, 4 * (n + 1) + 6};
-	for (const bool named : {false, true}) {
-		SCOPED_TRACE(named);
-		halfmesh::detail::DecimatorPart part = GridPart(n, 1e-2f);
-		part.frozen.assign(part.vertices.size(), 0);
-		part.frozen[copies[0]] = part.frozen[copies[1]] = 1;
-		if (named) {
-			part.copyOf.assign(part.vertices.size(), math::NO_ID);
-			part.copyOf[copies[0]] = part.copyOf[copies[1]] = 0;
-		}
-		ASSERT_TRUE(halfmesh::detail::Decimate(part));
-		EXPECT_LT(part.faces.size(), size_t(2 * n * n) / 2);
-		std::vector<uint8_t> next[2];
-		for (std::vector<uint8_t>& marks : next)
-			marks.assign(part.vertices.size(), 0);
-		for (const Mesh::Face& face : part.faces)
-			for (int c = 0; c < 3; ++c)
-				for (int k = 0; k < 2; ++k)
-					if (part.vertexId[face[c]] == copies[k])
-						next[k][face[(c + 1) % 3]] = next[k][face[(c + 2) % 3]] = 1;
-		size_t shared = 0;
-		for (size_t v = 0; v < part.vertices.size(); ++v)
-			shared += next[0][v] && next[1][v];
-		// (without the names the run does join them: the grid is flat)
-		EXPECT_EQ(shared > 0, !named);
-	}
-}
-
 // The quadric bound is a mean over planes: it lets a lone raised vertex go.
 // With `leaveWithin` a vertex leaves its input place only while that place
 // stays within the tolerance of the new faces.
@@ -420,32 +387,6 @@ TEST(InternalsTest, AVertexLeavesItsPlaceOnlyWithinTheTolerance)
 			inPlace = inPlace || (part.vertexId[v] == lifted && !part.moved[v] && part.vertices[v].z() == height);
 		EXPECT_EQ(inPlace, limited);
 	}
-}
-
-// The far steps are those of the collapses near the bound: with `stepAbove`
-// a collapse within that share of the bound goes without the step test.
-TEST(InternalsTest, TheStepIsTestedOnlyBeyondAShareOfTheBound)
-{
-	const auto Run = [](float maxStep, float stepAbove) {
-		halfmesh::detail::DecimatorPart part = GridPart(24, 1e-2f);
-		for (Mesh::Vertex& v : part.vertices)
-			v.z() = 0.15f * std::sin(1.7f * v.x()) * std::cos(1.3f * v.y());
-		part.maxStep = maxStep;
-		part.stepAbove = stepAbove;
-		EXPECT_TRUE(halfmesh::detail::Decimate(part));
-		return part;
-	};
-	const halfmesh::detail::DecimatorPart plain = Run(0, 0), every = Run(0.5f, 0), beyond = Run(0.5f, 0.25f), none = Run(0.5f, 1);
-	EXPECT_GT(every.faces.size(), plain.faces.size());
-	EXPECT_LT(beyond.faces.size(), every.faces.size());
-	EXPECT_GT(beyond.faces.size(), plain.faces.size());
-	// (every collapse the bound takes is within the whole of it)
-	ASSERT_EQ(none.faces.size(), plain.faces.size());
-	ASSERT_EQ(none.vertices.size(), plain.vertices.size());
-	for (size_t f = 0; f < plain.faces.size(); ++f)
-		EXPECT_TRUE(none.faces[f] == plain.faces[f]) << f;
-	for (size_t v = 0; v < plain.vertices.size(); ++v)
-		EXPECT_TRUE(none.vertices[v] == plain.vertices[v]) << v;
 }
 
 // A part that comes with a reference and no record of how it lies against it
@@ -485,39 +426,6 @@ TEST(InternalsTest, AnUnmeasuredPartIsMeasuredAgainstItsReference)
 			EXPECT_NE(std::find(part.offending.begin(), part.offending.end(), lifted), part.offending.end());
 		}
 	}
-}
-
-// Under the distance bound the quadrics are those of the faces as they are. A
-// candidate whose best point is a tolerance off them in the mean is left out
-// before the measured test, which a gentler surface still gets.
-TEST(InternalsTest, ACandidateFarFromItsPlanesIsNotMeasured)
-{
-	const int n = 12;
-	const float tolerance = 0.05f;
-	// (the two ends of every edge, the diagonals too, at different heights)
-	const float levels[2][2] = {{1.f, -1.f}, {-1.f / 3, 1.f / 3}};
-	const auto Run = [&](float height) {
-		halfmesh::detail::DecimatorPart part = GridPart(n, tolerance * tolerance);
-		for (int y = 0; y <= n; ++y)
-			for (int x = 0; x <= n; ++x)
-				part.vertices[y * (n + 1) + x].z() = height * levels[y % 2][x % 2];
-		part.distance = true;
-		part.unmeasured = true;
-		part.refVertices = part.vertices;
-		part.refFaces = part.faces;
-		part.refId = part.vertexId;
-		part.refTolerance.assign(part.vertices.size(), tolerance * tolerance);
-		part.refIndex = part.vertexId;
-		part.moved.assign(part.vertices.size(), 0);
-		EXPECT_TRUE(halfmesh::detail::Decimate(part));
-		return part;
-	};
-	const size_t numFaces = size_t(2) * n * n;
-	const halfmesh::detail::DecimatorPart rough = Run(10 * tolerance), gentle = Run(tolerance / 8);
-	EXPECT_EQ(rough.numMeasured, 0u);
-	EXPECT_EQ(rough.faces.size(), numFaces);
-	EXPECT_GT(gentle.numMeasured, 0u);
-	EXPECT_LT(gentle.faces.size(), numFaces);
 }
 
 TEST(InternalsTest, ParallelForEachRunsEveryIndexOnce)
