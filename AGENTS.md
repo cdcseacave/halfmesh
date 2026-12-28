@@ -91,7 +91,7 @@ opencv4 (no default features — only core/imgproc/imgcodecs are used), tinyply,
 tinygltf, fast-float (header-only, OBJ parsing).
 ```sh
 cmake -S . -B make -DHALFMESH_BUILD_TESTS=ON -DHALFMESH_BUILD_TOOLS=ON
-cmake --build make -j
+cmake --build make -j8
 ctest --test-dir make --output-on-failure
 ```
 Options: `HALFMESH_BUILD_TESTS`, `HALFMESH_BUILD_TOOLS`, `HALFMESH_BUILD_PERF`

@@ -59,7 +59,7 @@ to 14.
 ```sh
 git clone https://github.com/cdcseacave/halfmesh && cd halfmesh
 cmake -S . -B make
-cmake --build make --config Release -j
+cmake --build make --config Release -j8
 ```
 
 The build uses the newest C++ standard the compiler supports (C++23, else
@@ -85,7 +85,7 @@ standard the library was built with.
 
 ```sh
 cmake -S . -B make -DHALFMESH_BUILD_TESTS=ON -DHALFMESH_BUILD_TOOLS=ON
-cmake --build make --config Release -j
+cmake --build make --config Release -j8
 ctest --test-dir make -C Release --output-on-failure
 ```
 
