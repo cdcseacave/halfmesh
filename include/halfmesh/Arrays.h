@@ -221,8 +221,8 @@ struct SimplifyArraysResult
 	float maxError{0};
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only: the chunks the second round of a run in parts was cut
-	// into, those of its later passes together, and the passes whose chunks
-	// shared the working input for a reference
+	// into, those of its last pass, and the passes whose chunks shared the
+	// working input for a reference
 	unsigned numChunks{0}, numJointChunks{0}, numSharedPasses{0};
 	// test builds only, distance bound: the parts that began with a phase
 	// under the quadric bound and were measured whole after it, and how often

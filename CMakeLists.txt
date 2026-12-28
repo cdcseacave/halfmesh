@@ -235,6 +235,10 @@ add_library(halfmesh
 	src/MeshRepair.cpp
 	src/Repair.cpp
 	src/Decimator.cpp
+	src/SimplifyInput.cpp
+	src/DecimatePart.cpp
+	src/BorderRound.cpp
+	src/SimplifyParts.cpp
 	src/MeshSimplifyDriver.cpp
 	src/MeshSimplify.cpp
 	src/MeshPiece.cpp
@@ -320,6 +324,7 @@ target_include_directories(halfmesh PRIVATE ${BS_THREAD_POOL_INCLUDE_DIR} ${FAST
 # and every target linking it must see alike.
 if(HALFMESH_TEST_HOOKS)
 	target_compile_definitions(halfmesh PUBLIC HALFMESH_TEST_HOOKS)
+	target_sources(halfmesh PRIVATE src/EdgeRecordsCheck.cpp)
 	message(STATUS "halfmesh: test hooks compiled in (HALFMESH_TEST_HOOKS)")
 endif()
 
