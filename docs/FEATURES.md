@@ -607,8 +607,8 @@ Supporting machinery: `TQuadric` ([`Quadric.h`](../include/halfmesh/Quadric.h))
 and the indexed mutable heap `TPriorityQueue`
 ([`PriorityQueue.h`](../include/halfmesh/PriorityQueue.h)).
 Implementation: `src/MeshSimplify.cpp` (unbounded), `src/MeshSimplifyDriver.cpp`
-and `src/Decimator.cpp` (bounded and locked), `src/MeshPiece.cpp` · example:
-`examples/Decimate.cpp`.
+(bounded and locked; `src/AGENTS.md` maps the files behind it), `src/MeshPiece.cpp` ·
+example: `examples/Decimate.cpp`.
 
 ## Isotropic remeshing
 

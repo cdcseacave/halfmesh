@@ -37,12 +37,10 @@ auto Gather(const std::vector<uint32_t>& ids, const Rows& rows)
 	return taken;
 }
 
-// The faces at each vertex in their order: those of vertex v are
-// at[start[v]] to at[start[v + 1] - 1].
-struct FacesAtVertices
+// The faces at each vertex, in their order.
+class FacesAtVertices
 {
-	std::vector<uint32_t> start, at;
-
+	public:
 	FacesAtVertices() = default;
 	FacesAtVertices(size_t numVertices, std::span<const HalfMesh::Face> faces) :
 	    start(numVertices + 1, 0)
@@ -58,6 +56,10 @@ struct FacesAtVertices
 			for (int c = 0; c < 3; ++c)
 				at[next[faces[f][c]]++] = static_cast<uint32_t>(f);
 	}
+	std::span<const uint32_t> operator[](uint32_t v) const { return {at.data() + start[v], at.data() + start[v + 1]}; }
+
+	private:
+	std::vector<uint32_t> start, at; // those of vertex v from at[start[v]] to at[start[v + 1] - 1]
 };
 
 // an edge by its two vertices, whichever way it runs

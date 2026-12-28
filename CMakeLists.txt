@@ -235,6 +235,13 @@ add_library(halfmesh
 	src/MeshRepair.cpp
 	src/Repair.cpp
 	src/Decimator.cpp
+	src/DecimatorQuadrics.cpp
+	src/SurfaceGap.cpp
+	src/DistanceReference.cpp
+	src/DistanceBound.cpp
+	src/DistanceBoundEdges.cpp
+	src/DistanceBoundFaces.cpp
+	src/DistanceBoundSetup.cpp
 	src/SimplifyInput.cpp
 	src/DecimatePart.cpp
 	src/BorderRound.cpp

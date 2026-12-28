@@ -11,46 +11,18 @@
 // Library-internal header.
 #pragma once
 
+#include "DecimatorQuadrics.h" // PlaneQuadric() and the like, for the driver
+#include "DistanceReference.h" // SharedReference
+#include "SurfaceGap.h" // HighestOfLowest()
+
 #include <halfmesh/HalfMesh.h>
 #include <halfmesh/Mesh.h>
 #include <halfmesh/Quadric.h>
-#include <halfmesh/TriangleBVH.h>
 
-#include <array>
-#include <optional>
 #include <vector>
 
 namespace halfmesh {
 namespace detail {
-
-// A reference of the distance bound that several parts are run against at a
-// time, each naming its vertices by their index here. Nothing of it changes
-// during a run but `ownedNext`, where a part writes only at the vertices its
-// own faces hold.
-struct SharedReference
-{
-	// in: the surface, and per vertex its tolerance, a squared distance, and
-	// the link of the list it is held in; the faces at each vertex in their
-	// order, those of vertex v from start[v] to start[v + 1] in `at`
-	Mesh mesh;
-	const std::vector<float>* tolerance{nullptr};
-	std::vector<uint32_t>* ownedNext{nullptr};
-	const std::vector<uint32_t>* start{nullptr};
-	const std::vector<uint32_t>* at{nullptr};
-	// set by PrepareSharedReference(): the search structure and the scales
-	// of the test
-	std::optional<TriangleBVH> tree;
-	float shortest{0}, reach{0}, smallest{0};
-	// in, with DecimatorPart::outlineEdges: per vertex who held it when the
-	// pass began, as DecimatorPart::refHolder has it
-	const std::vector<uint32_t>* holder{nullptr};
-	// in: a part will run with DecimatorPart::wholeFaces. `across` is then
-	// set by PrepareSharedReference(): the face across each side of each
-	// face, NO_ID where the side has no single face running the other way
-	bool wholeFaces{false};
-	std::vector<uint32_t> across;
-};
-void PrepareSharedReference(SharedReference& shared);
 
 // One manifold piece with part-local indices. Every per-vertex array follows
 // the renumbering of the collapses; on return they describe the survivors.
@@ -211,8 +183,9 @@ struct DecimatorPart
 	// record of the reference edges that pass over a face without an end on
 	// it: before any collapse each edge with an end the part holds is followed
 	// once and goes on record at the faces it passes over. One that is not
-	// followed to its end is on record nowhere, and no collapse takes an end
-	// of it.
+	// followed to its end is on record nowhere: a collapse that takes an end of
+	// it follows it again, and passes if that succeeds; one that only changes a
+	// face under it does not test it.
 	bool unrecorded{false};
 	// out, quadric bound: per vertex, the root of the mean squared distance to
 	// the planes it merged, plus `spent`
@@ -263,26 +236,10 @@ struct DecimatorPart
 // the new position to the planes of the merged faces stays within the edge's
 // bound, or with `distance` while both surfaces stay within the tolerance of
 // each other. Two interior vertices merge at the optimal point of their quadric; a
-// locked or open-edge vertex keeps its place and takes the other. Single-threaded. Returns false, with the part untouched, when the
-// faces do not form a manifold the half-edge structure can hold.
+// locked or open-edge vertex keeps its place and takes the other. Single-threaded.
+// Returns false when the faces do not form a manifold the half-edge structure can
+// hold, or with `offending` when the part is not within the tolerance.
 bool Decimate(DecimatorPart& part);
-
-// The regularizer of one vertex: `weight` times the squared distance to the line
-// through `position` along the unit vector `normal`.
-DecimatorPart::Quadric LineQuadric(const HalfMesh::Vertex& position, const Eigen::Matrix<real, 3, 1>& normal, real weight);
-
-// The plane of a face, and in `normal` its normal with the length of twice its
-// area; a face without area gives nothing.
-DecimatorPart::Quadric PlaneQuadric(const HalfMesh::Vertex& a, const HalfMesh::Vertex& b, const HalfMesh::Vertex& c, Eigen::Matrix<real, 3, 1>& normal);
-
-// The weighted plane through the open edge tail -> head, perpendicular to its
-// face, whose normal is given at any length.
-DecimatorPart::Quadric OpenEdgeQuadric(const HalfMesh::Vertex& tail, const HalfMesh::Vertex& head, const Eigen::Matrix<real, 3, 1>& faceNormal);
-
-// Three planes over a triangle, each given by its values at the three corners:
-// `plane[i][c]` is plane i at corner c. Returns the largest value the lowest of
-// the three takes over the triangle.
-float HighestOfLowest(const float plane[3][3]);
 
 #ifdef HALFMESH_TEST_HOOKS
 // test builds only: whether the distance bound finds every point of the

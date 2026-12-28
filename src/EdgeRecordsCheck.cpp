@@ -75,7 +75,7 @@ size_t EdgePointsAdrift(const EdgeRecords& records)
 			if (holder[end] != NO_ID)
 				cover.push_back(holder[end]);
 			if (sits[end] != NO_ID)
-				cover.insert(cover.end(), facesAt.at.begin() + facesAt.start[sits[end]], facesAt.at.begin() + facesAt.start[sits[end] + 1]);
+				cover.insert(cover.end(), facesAt[sits[end]].begin(), facesAt[sits[end]].end());
 		}
 		if (goesBeyond && !held)
 			continue;

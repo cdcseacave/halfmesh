@@ -339,8 +339,7 @@ class BorderRound
 		shared->mesh.vertices.assign(input.vertices.begin(), input.vertices.end());
 		shared->mesh.faces.assign(input.faces.begin(), input.faces.end());
 		shared->tolerance = &input.tolerance;
-		shared->start = &facesAt.start;
-		shared->at = &facesAt.at;
+		shared->facesAt = &facesAt;
 		shared->ownedNext = &stage.ownedNext;
 		shared->holder = &holderOf;
 		shared->wholeFaces = input.params.wholeFaces;
@@ -456,9 +455,9 @@ class BorderRound
 					}
 			ring.clear();
 			for (const VIndex v : frontier)
-				for (uint32_t at = facesAt.start[v]; at < facesAt.start[v + 1]; ++at)
-					if (faceSet.Add(facesAt.at[at]))
-						ring.push_back(facesAt.at[at]);
+				for (const FIndex f : facesAt[v])
+					if (faceSet.Add(f))
+						ring.push_back(f);
 			frontier.clear();
 			for (const FIndex f : ring)
 				for (int c = 0; c < 3; ++c)
