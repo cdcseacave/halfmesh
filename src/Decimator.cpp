@@ -166,9 +166,9 @@ bool Decimation::Start()
 	if (part.options.distance) {
 		distanceBound.emplace(part, halfMesh, faceSlot);
 		halfMesh.faceMirror.values = &faceSlot;
-		if (part.unmeasured && !distanceBound->Adopt(part.offending))
+		if (part.record == DecimatorPart::Record::None && !distanceBound->Adopt(part.offending))
 			return false;
-		if (part.unrecorded)
+		if (part.record == DecimatorPart::Record::Vertices)
 			distanceBound->RecordEdges();
 		facePlanes.resize(halfMesh.FSize());
 		faceNormals.resize(halfMesh.FSize());

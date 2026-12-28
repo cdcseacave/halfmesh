@@ -88,9 +88,7 @@ void DistanceBound::ForgetCandidate()
 bool DistanceBound::Adopt(std::vector<uint32_t>& offending)
 {
 	ASSERT(!part.shared);
-	throughPool.clear();
-	throughFree = math::NO_ID;
-	std::fill(throughHead.begin(), throughHead.end(), uint32_t(math::NO_ID));
+	through.Reset(part.faces.size());
 	ForgetCandidate();
 	ratio = 0;
 	Adoption run{offending, std::vector<uint8_t>(holder.size(), 0), {}, {}, {}, {}, {}};
@@ -482,8 +480,8 @@ bool DistanceBound::MeasureFace(const Adoption& run, FIndex iF)
 	bool ends = false;
 	for (uint32_t r = ownedHead[slot]; r != math::NO_ID && !ends; r = ownedNext[r])
 		ends = reference.OnOpenEdge(r);
-	for (uint32_t t = throughHead[slot]; t != math::NO_ID && !ends; t = throughPool[t].next)
-		ends = reference.OnOpenEdge(throughPool[t].ra) && reference.OnOpenEdge(throughPool[t].rb);
+	for (const EdgeLists::Edge& edge : through[slot])
+		ends = ends || (reference.OnOpenEdge(edge.ra) && reference.OnOpenEdge(edge.rb));
 	for (int c = 0; c < 3 && !ends; ++c) {
 		Side beside;
 		if (Across(halfMesh.FHalfEdgeNth(iF, c), beside))

@@ -332,7 +332,7 @@ bool DistanceBound::WholeWithin(float known, float smallest, float floor, float&
 	if (inner <= frame.margin)
 		return true;
 	// what the sides leave of the tolerance
-	const float slack = part.faceErrorBothWays ? std::max(tolerance * (1 - kSideStrip) - known, 0.f) : 0.f;
+	const float slack = part.record != DecimatorPart::Record::Vertices ? std::max(tolerance * (1 - kSideStrip) - known, 0.f) : 0.f;
 	if (inner <= kNearSides * slack) {
 		whole = known + inner;
 		return true;

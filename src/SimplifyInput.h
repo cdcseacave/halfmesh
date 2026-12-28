@@ -39,6 +39,7 @@ struct SimplifyInput
 	const std::span<const Face> faces;
 	const bool distance; // the distance bound
 	const bool external; // under it, against a reference of the caller's
+	const bool wholeFaces; // under it, DecimatorPart::Options::wholeFaces
 	std::vector<uint8_t> locked; // by a mask; empty: none
 	// the error spent before this run, a distance; empty: none
 	std::vector<float> spent;

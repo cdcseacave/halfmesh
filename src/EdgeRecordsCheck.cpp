@@ -46,9 +46,9 @@ size_t EdgePointsAdrift(const EdgeRecords& records)
 		if (!records.ownedHead.empty())
 			for (uint32_t r = records.ownedHead[f]; r != NO_ID; r = records.ownedNext[r])
 				holder[r] = static_cast<FIndex>(f);
-		if (!records.throughHead.empty())
-			for (uint32_t t = records.throughHead[f]; t != NO_ID; t = records.throughPool[t].next)
-				throughs.emplace_back(EdgeKey(records.throughPool[t].ra, records.throughPool[t].rb), static_cast<FIndex>(f));
+		if (!records.through.heads.empty())
+			for (const EdgeLists::Edge& edge : records.through[f])
+				throughs.emplace_back(EdgeKey(edge.ra, edge.rb), static_cast<FIndex>(f));
 		for (int c = 0; c < 3; ++c)
 			if (records.on[records.faces[f][c]] != NO_ID)
 				sits[records.on[records.faces[f][c]]] = records.faces[f][c];

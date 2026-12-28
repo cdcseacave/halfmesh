@@ -402,7 +402,7 @@ TEST(InternalsTest, AnUnmeasuredPartIsMeasuredAgainstItsReference)
 		SCOPED_TRACE(height);
 		halfmesh::detail::DecimatorPart part = GridPart(n, tolerance * tolerance);
 		part.options.distance = true;
-		part.unmeasured = true;
+		part.record = halfmesh::detail::DecimatorPart::Record::None;
 		part.refVertices = part.vertices;
 		part.refVertices[lifted].z() = height;
 		part.refFaces = part.faces;

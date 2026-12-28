@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace halfmesh {
@@ -27,34 +28,41 @@ namespace detail {
 
 struct DecimatorPart;
 
-// A reference of the distance bound that several parts are run against at a
-// time, each naming its vertices by their index here. Nothing of it changes
-// during a run but `ownedNext`, where a part writes only at the vertices its
-// own faces hold.
-struct SharedReference
+// A surface with what the tests ask of it, all set up when it is made. "r" is a
+// vertex of it, "face" one of its faces.
+struct ReferenceSurface
 {
-	// in: the surface, and per vertex its tolerance, a squared distance, the
-	// link of the list it is held in, and its faces
-	Mesh mesh;
-	const std::vector<float>* tolerance{nullptr};
-	std::vector<uint32_t>* ownedNext{nullptr};
-	const FacesAtVertices* facesAt{nullptr};
-	// set by PrepareSharedReference(): the search structure and the scales
-	// of the test
-	std::optional<TriangleBVH> tree;
-	float shortest{0}, reach{0}, smallest{0};
-	// in, with DecimatorPart::outlineEdges: per vertex who held it when the
-	// pass began, as DecimatorPart::refHolder has it
-	const std::vector<uint32_t>* holder{nullptr};
-	// in: a part will run with DecimatorPart::Options::wholeFaces. `across` is then
-	// set by PrepareSharedReference(): the face across each side of each
-	// face, NO_ID where the side has no single face running the other way
-	bool wholeFaces{false};
-	std::vector<uint32_t> across;
-};
-void PrepareSharedReference(SharedReference& shared);
+	// `tolerance`, a squared distance per vertex, and `facesAt` have to outlive
+	// this. `wholeFaces`: for parts with DecimatorPart::Options::wholeFaces.
+	ReferenceSurface(Mesh surface, const std::vector<float>& tolerance, const FacesAtVertices& facesAt, bool wholeFaces);
+	ReferenceSurface(const ReferenceSurface&) = delete;
+	ReferenceSurface& operator=(const ReferenceSurface&) = delete;
 
-// The reference of one part. "r" is a vertex of it, "face" one of its faces.
+	const Mesh mesh;
+	const std::vector<float>& tolerance;
+	const FacesAtVertices& facesAt;
+	const TriangleBVH tree;
+	// with `wholeFaces`, else empty: the face across each side of each face,
+	// NO_ID where the side has no single face running the other way
+	std::vector<uint32_t> across;
+	// a piece of an edge this short is not cut further; the reach of a query; the
+	// smallest tolerance above zero, squared
+	float shortest{0}, reach{0}, smallest{0};
+};
+
+// One that several parts are run against at a time, each naming its vertices by
+// their index here. Nothing of it changes during a run but `ownedNext`, the links
+// of DecimatorPart::ownedHead, where a part writes only at the vertices its own
+// faces hold.
+struct SharedReference : ReferenceSurface
+{
+	SharedReference(Mesh surface, const std::vector<float>& tolerance, const FacesAtVertices& facesAt, bool wholeFaces, std::vector<uint32_t>& ownedNext) :
+	    ReferenceSurface(std::move(surface), tolerance, facesAt, wholeFaces), ownedNext(ownedNext) {}
+
+	std::vector<uint32_t>& ownedNext;
+};
+
+// The reference of one part: the shared one, or a surface of its own.
 class DistanceReference
 {
 	public:
@@ -66,6 +74,9 @@ class DistanceReference
 	explicit DistanceReference(DecimatorPart& part);
 	DistanceReference(const DistanceReference&) = delete;
 	DistanceReference& operator=(const DistanceReference&) = delete;
+
+	// the part's own input; set first, as taking the surface empties the part
+	const bool isInput;
 
 	// the tolerance over a face, squared: the smallest of its three corners
 	float ToleranceSq(uint32_t face) const
@@ -103,28 +114,25 @@ class DistanceReference
 	// an open edge.
 	bool GoesOnUnder(const Vertex& q, uint32_t face) const;
 	// the nearest face within the largest tolerance, looked for from `face` on
-	TriangleBVH::NearestNeighbor Nearest(const Vertex& q, uint32_t face) const { return tree->NearestPoint(q, reach, face); }
+	TriangleBVH::NearestNeighbor Nearest(const Vertex& q, uint32_t face) const { return surface.tree.NearestPoint(q, reach, face); }
 	// the nearest face of all
-	TriangleBVH::NearestNeighbor Nearest(const Vertex& q) const { return tree->NearestPoint(q); }
+	TriangleBVH::NearestNeighbor Nearest(const Vertex& q) const { return surface.tree.NearestPoint(q); }
 
 	private:
-	Mesh ownMesh;
-	std::optional<TriangleBVH> ownTree;
+	// the surface of a part that shares none, taken out of the part
+	const ReferenceSurface& Own(DecimatorPart& part);
+
 	FacesAtVertices ownFacesAt;
-	std::vector<uint32_t> ownAcross;
-	const TriangleBVH* tree{nullptr};
+	std::optional<ReferenceSurface> own;
+	const ReferenceSurface& surface;
 	mutable std::vector<uint32_t> around; // the neighbours of a vertex, OnOpenEdge()
 
 	public:
-	const Mesh& mesh;
-	const std::vector<float>& tolerance; // per vertex, squared
-	const FacesAtVertices& facesAt;
-	// SharedReference::across; empty without DecimatorPart::Options::wholeFaces
-	const std::vector<uint32_t>& across;
-	// a piece of an edge this short is not cut further; the reach of a query; the
-	// smallest tolerance above zero, squared
-	float shortest{0}, reach{0}, smallest{0};
-	bool isInput{false}; // the part's own input
+	const Mesh& mesh{surface.mesh};
+	const std::vector<float>& tolerance{surface.tolerance};
+	const FacesAtVertices& facesAt{surface.facesAt};
+	const std::vector<uint32_t>& across{surface.across};
+	const float shortest{surface.shortest}, reach{surface.reach}, smallest{surface.smallest};
 };
 
 } // namespace detail

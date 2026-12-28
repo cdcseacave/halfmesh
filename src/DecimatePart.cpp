@@ -124,7 +124,7 @@ DecimatorPart SecondPhase(const DecimatorPart& part, DecimatorPart first)
 {
 	DecimatorPart second;
 	second.options = part.options;
-	second.unmeasured = true;
+	second.record = DecimatorPart::Record::None;
 	second.refVertices = part.vertices;
 	second.refFaces = part.faces;
 	second.refId = part.vertexId;

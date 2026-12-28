@@ -27,22 +27,22 @@ namespace detail {
 static constexpr float kOwnerShare = 0.25f;
 
 DistanceBound::DistanceBound(DecimatorPart& part, const HalfMesh& halfMesh, std::vector<uint32_t>& faceSlot) :
-    part(part), halfMesh(halfMesh), reference(part), faceSlot(faceSlot), refIndex(part.refIndex), ownedHead(part.ownedHead), ownedNext(part.shared ? *part.shared->ownedNext : part.ownedNext), throughHead(part.throughHead), throughPool(part.throughPool), faceError(part.faceError)
+    part(part), halfMesh(halfMesh), reference(part), faceSlot(faceSlot), refIndex(part.refIndex), ownedHead(part.ownedHead), ownedNext(part.shared ? part.shared->ownedNext : part.ownedNext), through(part.through), faceError(part.faceError)
 {
 	const size_t numVertices = part.vertices.size(), numFaces = part.faces.size(), numRef = reference.mesh.vertices.size();
 	ASSERT(refIndex.size() == numVertices && reference.tolerance.size() == numRef);
 	ASSERT(ownedHead.empty() || ownedHead.size() == numFaces);
 	ASSERT(ownedNext.empty() || ownedNext.size() == numRef);
 	ASSERT(faceError.empty() || faceError.size() == numFaces);
-	ASSERT(throughHead.empty() || throughHead.size() == numFaces);
+	ASSERT(through.heads.empty() || through.heads.size() == numFaces);
 	if (ownedHead.empty())
 		ownedHead.assign(numFaces, math::NO_ID);
 	if (ownedNext.empty())
 		ownedNext.assign(numRef, math::NO_ID);
 	if (faceError.empty())
 		faceError.assign(numFaces, 0.f);
-	if (throughHead.empty())
-		throughHead.assign(numFaces, math::NO_ID);
+	if (through.heads.empty())
+		through.Reset(numFaces);
 	faceSlot.resize(numFaces);
 	std::iota(faceSlot.begin(), faceSlot.end(), 0u);
 	slotFace = faceSlot;
@@ -73,7 +73,7 @@ DistanceBound::DistanceBound(DecimatorPart& part, const HalfMesh& halfMesh, std:
 	slotFan.resize(numFaces);
 	// A face of the reference stands for itself; one that comes from an earlier
 	// run may stand for anything in the part.
-	least.assign(numFaces, reference.isInput || part.unmeasured ? std::numeric_limits<float>::max() : reference.smallest);
+	least.assign(numFaces, reference.isInput || part.record == DecimatorPart::Record::None ? std::numeric_limits<float>::max() : reference.smallest);
 	for (size_t f = 0; f < numFaces; ++f) {
 		const auto Take = [&](uint32_t r) { least[f] = reference.tolerance[r] > 0 ? std::min(least[f], reference.tolerance[r]) : 0.f; };
 		for (int c = 0; c < 3; ++c)
@@ -82,16 +82,14 @@ DistanceBound::DistanceBound(DecimatorPart& part, const HalfMesh& halfMesh, std:
 		for (uint32_t r = ownedHead[f]; r != math::NO_ID; r = ownedNext[r])
 			Take(r);
 	}
-	if (!part.handsOver)
+	if (!part.around)
 		return;
-	startHolder = part.shared ? part.shared->holder : &part.refHolder;
-	ASSERT(startHolder && startHolder->size() == numRef);
 	outlineAt.reserve(part.outlineEdges.size());
 	for (uint32_t i = 0; i < part.outlineEdges.size(); ++i) {
 		const DecimatorPart::OutlineEdge& edge = part.outlineEdges[i];
 		outlineAt.emplace(EdgeKey(edge.a, edge.b), i);
-		for (uint32_t t = (*part.callerThroughHead)[edge.inside]; t != math::NO_ID; t = (*part.callerThroughPool)[t].next)
-			outlineThrough.emplace_back(EdgeKey((*part.callerThroughPool)[t].ra, (*part.callerThroughPool)[t].rb), i);
+		for (const EdgeLists::Edge& passing : part.around->through[edge.inside])
+			outlineThrough.emplace_back(EdgeKey(passing.ra, passing.rb), i);
 	}
 	std::sort(outlineThrough.begin(), outlineThrough.end());
 }
@@ -249,12 +247,10 @@ bool DistanceBound::HoldEdges()
 			}
 		}
 	for (const FanFace& entry : fan)
-		for (uint32_t t = throughHead[entry.slot]; t != math::NO_ID; t = throughPool[t].next) {
-			const uint32_t ra = throughPool[t].ra, rb = throughPool[t].rb;
+		for (const EdgeLists::Edge& edge : through[entry.slot])
 			// (one with an end that changed hands was taken above)
-			if (!Changed(ra) && !Changed(rb) && !EdgeCovered(ra, rb))
+			if (!Changed(edge.ra) && !Changed(edge.rb) && !EdgeCovered(edge.ra, edge.rb))
 				return false;
-		}
 	return true;
 }
 
@@ -433,7 +429,7 @@ void DistanceBound::Commit()
 	StandBeyond();
 	// the edges on record at the faces before were followed again
 	for (const FanFace& entry : fan)
-		DropThrough(entry.slot);
+		through.Drop(through.heads[entry.slot]);
 	for (const Passed& one : passes)
 		AddThrough(one.slot, one.ra, one.rb);
 	RaiseTo(part.maxRatio, ratio);
@@ -466,7 +462,7 @@ void DistanceBound::Finish()
 	};
 	InFaceOrder(ownedHead);
 	InFaceOrder(faceError);
-	InFaceOrder(throughHead);
+	InFaceOrder(through.heads);
 	InFaceOrder(part.faceId);
 }
 
@@ -479,33 +475,14 @@ void DistanceBound::StandBeyond()
 	beyond.clear();
 }
 
-void DistanceBound::DropThrough(uint32_t slot)
-{
-	for (uint32_t t = throughHead[slot]; t != math::NO_ID;) {
-		const uint32_t next = throughPool[t].next;
-		throughPool[t].next = throughFree;
-		throughFree = t;
-		t = next;
-	}
-	throughHead[slot] = math::NO_ID;
-}
-
 void DistanceBound::AddThrough(uint32_t slot, uint32_t ra, uint32_t rb)
 {
 	if (ra > rb)
 		std::swap(ra, rb);
-	for (uint32_t t = throughHead[slot]; t != math::NO_ID; t = throughPool[t].next)
-		if (throughPool[t].ra == ra && throughPool[t].rb == rb)
+	for (const EdgeLists::Edge& edge : through[slot])
+		if (edge.ra == ra && edge.rb == rb)
 			return;
-	uint32_t t = throughFree;
-	if (t != math::NO_ID) {
-		throughFree = throughPool[t].next;
-	} else {
-		t = static_cast<uint32_t>(throughPool.size());
-		throughPool.emplace_back();
-	}
-	throughPool[t] = {ra, rb, throughHead[slot]};
-	throughHead[slot] = t;
+	through.Add(through.heads[slot], ra, rb);
 #ifdef HALFMESH_TEST_HOOKS
 	++part.counters.numThroughEdges;
 #endif

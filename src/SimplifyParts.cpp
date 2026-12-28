@@ -308,8 +308,8 @@ void Stitch(const SimplifyInput& input, const Partition& cut, std::vector<Decima
 					stage.ownedNext[part.RefName(r)] = row.owned;
 					row.owned = part.RefName(r);
 				}
-				for (uint32_t t = part.throughHead[i]; t != NO_ID; t = part.throughPool[t].next)
-					lists[p].throughs.push_back({f, part.RefName(part.throughPool[t].ra), part.RefName(part.throughPool[t].rb)});
+				for (const EdgeLists::Edge& edge : part.through[i])
+					lists[p].throughs.push_back({f, part.RefName(edge.ra), part.RefName(edge.rb)});
 			}
 			stage.SetFace(f, row);
 		}
@@ -322,10 +322,8 @@ void Stitch(const SimplifyInput& input, const Partition& cut, std::vector<Decima
 		// an open edge has its face in one part, so no two parts name the same vertex
 		for (auto& [vertex, chain] : list.chains)
 			stage.chains.emplace(vertex, std::move(chain));
-		for (const auto& [face, ra, rb] : list.throughs) {
-			stage.throughPool.push_back({ra, rb, stage.throughHead[face]});
-			stage.throughHead[face] = static_cast<uint32_t>(stage.throughPool.size() - 1);
-		}
+		for (const auto& [face, ra, rb] : list.throughs)
+			stage.through.Add(stage.through.heads[face], ra, rb);
 		list = Lists();
 	}
 }
@@ -365,7 +363,7 @@ SimplifiedMesh SimplifyInParts(const SimplifyInput& input, unsigned partFaces, s
 	report.numBorderFaces = DecimateBorders(input, partFaces, pool, stage, result);
 #ifdef HALFMESH_TEST_HOOKS
 	if (input.distance && input.params.checkEdgeRecordsForTest)
-		result.numEdgePointsAdrift = EdgePointsAdrift({.refVertices = input.vertices, .refFaces = input.faces, .refTolerance = input.tolerance, .vertices = stage.vertices, .faces = stage.faces, .on = stage.origin, .ownedHead = stage.ownedHead, .ownedNext = stage.ownedNext, .throughHead = stage.throughHead, .throughPool = stage.throughPool});
+		result.numEdgePointsAdrift = EdgePointsAdrift({.refVertices = input.vertices, .refFaces = input.faces, .refTolerance = input.tolerance, .vertices = stage.vertices, .faces = stage.faces, .on = stage.origin, .ownedHead = stage.ownedHead, .ownedNext = stage.ownedNext, .through = stage.through});
 #endif
 	report.borders = Lap();
 	SimplifiedMesh& mesh = stage; // the rest goes with the stage

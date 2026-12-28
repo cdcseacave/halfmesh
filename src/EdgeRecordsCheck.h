@@ -26,8 +26,8 @@ struct EdgeRecords
 	std::span<const Vertex> vertices;
 	std::span<const Face> faces;
 	std::span<const VIndex> on;
-	std::span<const uint32_t> ownedHead, ownedNext, throughHead;
-	std::span<const DecimatorPart::Through> throughPool;
+	std::span<const uint32_t> ownedHead, ownedNext;
+	const EdgeLists& through;
 	// Not empty: the mesh as it came, for a reference that goes on beyond it.
 	// Neither an edge with an end nothing holds nor a point this mesh was not
 	// within the tolerance of is then to be answered for.

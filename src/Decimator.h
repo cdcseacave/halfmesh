@@ -12,6 +12,7 @@
 #pragma once
 
 #include "DistanceReference.h" // SharedReference
+#include "EdgeLists.h"
 
 #include <halfmesh/Arrays.h>
 #include <halfmesh/HalfMesh.h>
@@ -22,6 +23,22 @@
 
 namespace halfmesh {
 namespace detail {
+
+// in a list of who holds each vertex of a reference: a vertex sits on it, by its
+// index; else a face holds it, or with NO_ID nobody
+inline constexpr uint32_t kOnVertex = 0x80000000u;
+
+// The mesh a pass over pieces of it began with, by the caller's ids; nothing of
+// it changes during the pass.
+struct Surroundings
+{
+	const std::vector<HalfMesh::Vertex>& vertices;
+	const std::vector<HalfMesh::Face>& faces;
+	const std::vector<uint32_t>& facePiece; // the piece each face runs in, NO_ID: none
+	const std::vector<float>& faceError; // DecimatorPart::faceError
+	const EdgeLists& through; // DecimatorPart::through, by the ids of the reference
+	const std::vector<uint32_t>& holder; // per vertex of the reference: who held it
+};
 
 // One manifold piece with part-local indices. Every per-vertex array follows
 // the renumbering of the collapses; on return they describe the survivors.
@@ -153,25 +170,13 @@ struct DecimatorPart
 	std::vector<uint32_t> ownedNext;
 	// largest deviation measured on each face, a distance. Empty: none yet.
 	std::vector<float> faceError;
-	// in and out, distance bound: the reference edges that pass over a face
-	// between the faces that hold their ends, a list per face (its head, NO_ID:
-	// none) linked through `throughPool`, by the indices of the reference. The
-	// kernel tests such an edge again when the face changes. Empty: none.
-	struct Through
-	{
-		uint32_t ra, rb;
-		uint32_t next;
-	};
-	std::vector<uint32_t> throughHead;
-	std::vector<Through> throughPool;
-	// In, distance bound, for a piece that runs beside others cut from the same
-	// mesh (`handsOver`): that mesh as the pass began, by the caller's ids. The
-	// edges of the outline of the piece with a face of the mesh on the other
-	// side, each with the face on either side; per reference vertex who held
-	// it, a face or a vertex with kOnVertex set, NO_ID: nobody; the faces and
-	// vertices of the mesh, and per face the piece it runs in (NO_ID: none),
-	// the largest deviation measured on it and the edges on record at it, by
-	// the ids of the working input.
+	// in and out, distance bound: per face the reference edges that pass over it
+	// between the faces that hold their ends, by the indices of the reference.
+	// The kernel tests such an edge again when the face changes. Empty: none.
+	EdgeLists through;
+	// In, distance bound: the mesh a piece was cut from, for one that runs beside
+	// others, and the edges of its outline with a face of that mesh on the other
+	// side, each with the face on either side.
 	// A reference edge with an end held beyond the outline is followed to the
 	// place where it is handed over, and the mesh as it was holds the rest.
 	// Both pieces find that place from the mesh as it was, so the edge stays
@@ -179,43 +184,38 @@ struct DecimatorPart
 	// the outline with the reference edge on record on both sides, where the
 	// faces beyond held the rest of it; with no such edge, a point both
 	// holders of its ends reached. An edge with neither is not handed over.
-	// Without `handsOver` a frozen edge of the outline is one the caller's
-	// mesh goes on behind, and any such edge is handed over there.
-	static constexpr uint32_t kOnVertex = 0x80000000u;
+	// Without `around` a frozen edge of the outline is one the caller's mesh
+	// goes on behind, and any such edge is handed over there.
 	struct OutlineEdge
 	{
 		uint32_t a, b; // its vertices, a < b
 		uint32_t inside, beyond;
 	};
-	bool handsOver{false};
+	const Surroundings* around{nullptr};
 	std::vector<OutlineEdge> outlineEdges;
-	std::vector<uint32_t> refHolder;
-	const std::vector<HalfMesh::Face>* callerFaces{nullptr};
-	const std::vector<HalfMesh::Vertex>* callerVertices{nullptr};
-	const std::vector<uint32_t>* callerFaceChunk{nullptr};
-	const std::vector<float>* callerFaceError{nullptr};
-	const std::vector<uint32_t>* callerThroughHead{nullptr};
-	const std::vector<Through>* callerThroughPool{nullptr};
-	// false when `faceError` was not left by a run of this kernel: it then says
-	// how far the held reference vertices are from each face, and nothing of how
-	// far the face is from the reference
-	bool faceErrorBothWays{true};
-	// With a reference given and nothing on record of how the part lies against
-	// it (`ownedHead`, `ownedNext` and `faceError` empty): before any collapse
-	// each reference vertex without a vertex on it goes to the nearest face,
-	// and the part is measured whole against the reference, the way a collapse
-	// measures the faces it changes. Where that finds the two further apart
-	// than the tolerance, or cannot show them within it, nothing is decimated:
-	// Decimate() returns false with the reference vertices around each such
-	// place in `offending`, and the part is not to be used again.
-	bool unmeasured{false};
+	// In, distance bound: what the rows say of how the part lies against its
+	// reference.
+	enum class Record : uint8_t {
+		// all there is: the part is its own reference, or an earlier run of the
+		// kernel left the rows
+		Whole,
+		// `ownedHead`, `ownedNext` and in `faceError` how far what they list is from
+		// each face, and nothing of how far a face is from the reference or of the
+		// edges that pass over it. Before any collapse each reference edge is
+		// followed once and goes on record at the faces it passes over, or, where
+		// it is not followed to its end, at every face that holds a piece of it.
+		Vertices,
+		// none of the rows. Before any collapse each reference vertex without a
+		// vertex on it goes to the nearest face, and the part is measured whole
+		// against the reference, the way a collapse measures the faces it changes.
+		// Where that finds the two further apart than the tolerance, or cannot
+		// show them within it, nothing is decimated: Decimate() returns false with
+		// the reference vertices around each such place in `offending`, and the
+		// part is not to be used again.
+		None
+	};
+	Record record{Record::Whole};
 	std::vector<uint32_t> offending;
-	// With a reference and the lists given (`ownedHead`, `ownedNext`) and no
-	// record of the reference edges that pass over a face without an end on
-	// it: before any collapse each edge is followed once and goes on record at
-	// the faces it passes over, or, where it is not followed to its end, at
-	// every face that holds a piece of it.
-	bool unrecorded{false};
 	// out, quadric bound: per vertex, the root of the mean squared distance to
 	// the planes it merged, plus `spent`
 	std::vector<float> error;

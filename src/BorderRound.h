@@ -32,8 +32,7 @@ struct StageFace
 	// the head of the list of working-input vertices it holds, linked through
 	// Stage::ownedNext
 	VIndex owned{math::NO_ID};
-	// the head of the list of working-input edges that pass over it between the
-	// faces that hold their ends, linked through Stage::throughPool
+	// the head of its list in Stage::through
 	uint32_t through{math::NO_ID};
 };
 
@@ -52,8 +51,7 @@ struct Stage : SimplifiedMesh
 	std::unordered_map<VIndex, Chain> chains;
 	std::vector<uint32_t> faceGroup;
 	std::vector<VIndex> ownedHead, ownedNext;
-	std::vector<uint32_t> throughHead;
-	std::vector<DecimatorPart::Through> throughPool;
+	EdgeLists through; // per face, edges of the working input: DecimatorPart::through
 
 	// every row of the faces, those of the distance bound included if `distance`
 	void ResizeFaces(size_t numFaces, bool distance);

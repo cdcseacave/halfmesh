@@ -202,8 +202,7 @@ void SetReference(const SimplifyInput& input, DecimatorPart& part)
 	part.ownedHead.assign(numFaces, NO_ID);
 	part.ownedNext.assign(part.refVertices.size(), NO_ID);
 	part.faceError.assign(numFaces, 0.f);
-	part.faceErrorBothWays = false;
-	part.unrecorded = true;
+	part.record = DecimatorPart::Record::Vertices;
 	for (size_t r = 0; r < local.size(); ++r) {
 		const FIndex f = held.holder[r];
 		if (f == NO_ID || local[r] == NO_ID)
@@ -269,7 +268,7 @@ SimplifiedMesh SimplifyWhole(const SimplifyInput& input, size_t targetFaces, Sim
 	mesh.faceError = std::move(part.faceError);
 #ifdef HALFMESH_TEST_HOOKS
 	if (checks) {
-		EdgeRecords records{.refVertices = input.vertices, .refFaces = input.faces, .refTolerance = input.tolerance, .vertices = mesh.vertices, .faces = mesh.faces, .on = mesh.origin, .ownedHead = part.ownedHead, .ownedNext = part.ownedNext, .throughHead = part.throughHead, .throughPool = part.throughPool};
+		EdgeRecords records{.refVertices = input.vertices, .refFaces = input.faces, .refTolerance = input.tolerance, .vertices = mesh.vertices, .faces = mesh.faces, .on = mesh.origin, .ownedHead = part.ownedHead, .ownedNext = part.ownedNext, .through = part.through};
 		if (input.external) {
 			records.refVertices = before.refVertices;
 			records.refFaces = before.refFaces;

@@ -45,7 +45,7 @@ void SwapPop(std::vector<T>& values, size_t index)
 // - each reference edge is held from end to end: the distance to one face is
 //   convex, so a face within the tolerance of two points of the edge holds what
 //   lies between them. The faces at its ends hold a piece each, and a face it
-//   passes over between those has it on record (`throughHead`);
+//   passes over between those has it on record (`through`);
 // - `faceError` is the largest distance measured at each face, and `least` the
 //   smallest squared tolerance among what the face stands for.
 // So a collapse is measured by the reference vertices the changed faces hold,
@@ -84,13 +84,13 @@ class DistanceBound
 	void Commit();
 	void Renumber(VIndex removed, VIndex survivor, const HalfMesh::RemovedData& removedData);
 
-	// A part that comes with nothing on record, DecimatorPart::unmeasured: gives
+	// A part that comes with nothing on record, DecimatorPart::Record::None: gives
 	// each reference vertex without a vertex on it to the nearest face, and
 	// measures the whole part the way Check() measures a fan. False when
 	// something is not shown within its tolerance: `offending` then lists the
 	// reference vertices around each such place.
 	bool Adopt(std::vector<uint32_t>& offending);
-	// A part that comes with its lists alone, DecimatorPart::unrecorded: each
+	// A part that comes with its lists alone, DecimatorPart::Record::Vertices: each
 	// reference edge is followed once and goes on record. Refuses nothing.
 	void RecordEdges();
 
@@ -102,8 +102,6 @@ class DistanceBound
 #endif
 
 	private:
-	// in `holder`: a vertex of the part sits on the reference vertex, by its index
-	static constexpr uint32_t kOnVertex = DecimatorPart::kOnVertex;
 	// in `holder`: nobody in this part; has the bit of kOnVertex
 	static constexpr uint32_t kOutside = math::NO_ID;
 	// one new edge is cut no more often than this, and one new face likewise
@@ -207,7 +205,7 @@ class DistanceBound
 	// is handed over: at an edge of the outline, no further from it than the face
 	// beyond stood for already, or at a point of the reference edge itself, or
 	// nowhere; see DecimatorPart::outlineEdges. A part with nothing known beyond
-	// its outline (DecimatorPart::unrecorded) has the edge of the outline each
+	// its outline (DecimatorPart::Record::Vertices) has the edge of the outline each
 	// reference edge left by before the first collapse, `exit`: the outline
 	// stays, so what lies beyond is asked for no more of the edge than then.
 	static constexpr uint64_t kNoExit = ~uint64_t(0);
@@ -334,7 +332,6 @@ class DistanceBound
 	}
 	void StandBeyond();
 	void AddThrough(uint32_t slot, uint32_t ra, uint32_t rb);
-	void DropThrough(uint32_t slot);
 
 	void RaiseRatio(float distanceSq, float toleranceSq)
 	{
@@ -461,9 +458,7 @@ class DistanceBound
 	std::vector<uint32_t>& refIndex;
 	std::vector<uint32_t>& ownedHead;
 	std::vector<uint32_t>& ownedNext;
-	std::vector<uint32_t>& throughHead;
-	std::vector<DecimatorPart::Through>& throughPool;
-	uint32_t throughFree{math::NO_ID}; // the entries of the pool that are free, a list
+	EdgeLists& through;
 	std::vector<float>& faceError;
 	std::vector<float> least;
 	// per vertex: the reference face nearest to it and its distance there, below
@@ -510,14 +505,13 @@ class DistanceBound
 	std::vector<uint32_t> walkStamp, walkStack, walkAnchor;
 	std::vector<Laid> walkLaid;
 
-	// With DecimatorPart::handsOver: who held each reference vertex when the pass
-	// began, the edges of the outline by their two vertices, and the reference
-	// edges on record at the faces inside the outline as the pass began, each
-	// with the edge of the outline its face is at, in their order.
-	const std::vector<uint32_t>* startHolder{nullptr};
+	// With DecimatorPart::around: the edges of the outline by their two vertices,
+	// and the reference edges on record at the faces inside the outline as the
+	// pass began, each with the edge of the outline its face is at, in their
+	// order.
 	std::unordered_map<uint64_t, uint32_t> outlineAt;
 	std::vector<std::pair<uint64_t, uint32_t>> outlineThrough;
-	// With DecimatorPart::unrecorded: Handover::exit of each reference edge that
+	// With DecimatorPart::Record::Vertices: Handover::exit of each reference edge that
 	// has one, and while RecordEdges() finds them, that of the last walk.
 	std::unordered_map<uint64_t, uint64_t> exits;
 	uint64_t exited{kNoExit};

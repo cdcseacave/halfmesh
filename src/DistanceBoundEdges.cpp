@@ -291,7 +291,7 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 bool DistanceBound::HandsOverAt(const Handover& handover, VIndex va, VIndex vb, float gap)
 {
 	const uint64_t side = EdgeKey(part.vertexId[va], part.vertexId[vb]);
-	if (part.handsOver) {
+	if (part.around) {
 		if (handover.edge == math::NO_ID)
 			return false;
 		const DecimatorPart::OutlineEdge& edge = part.outlineEdges[handover.edge];
@@ -299,27 +299,28 @@ bool DistanceBound::HandsOverAt(const Handover& handover, VIndex va, VIndex vb, 
 	}
 	if (recording)
 		exited = side;
-	return !part.unrecorded || recording || handover.exit == side;
+	return part.record != DecimatorPart::Record::Vertices || recording || handover.exit == side;
 }
 
 DistanceBound::Handover DistanceBound::HandoverOf(uint32_t ra, uint32_t rb) const
 {
 	Handover at;
-	if (!part.handsOver) {
+	if (!part.around) {
 		if (const auto found = exits.find(EdgeKey(ra, rb)); found != exits.end())
 			at.exit = found->second;
 		return at;
 	}
-	const uint32_t inside = (*startHolder)[ra], beyond = (*startHolder)[rb];
+	const Surroundings& around = *part.around;
+	const uint32_t inside = around.holder[part.RefName(ra)], beyond = around.holder[part.RefName(rb)];
 	if (inside == math::NO_ID || beyond == math::NO_ID || ((inside | beyond) & kOnVertex))
 		return at;
-	const std::vector<Face>& faces = *part.callerFaces;
+	const std::vector<Face>& faces = around.faces;
 	const uint64_t key = EdgeKey(part.RefName(ra), part.RefName(rb));
 	const auto OnRecord = [&](uint32_t face) {
 		if (face == inside || face == beyond)
 			return true;
-		for (uint32_t t = (*part.callerThroughHead)[face]; t != math::NO_ID; t = (*part.callerThroughPool)[t].next)
-			if (EdgeKey((*part.callerThroughPool)[t].ra, (*part.callerThroughPool)[t].rb) == key)
+		for (const EdgeLists::Edge& passing : around.through[face])
+			if (EdgeKey(passing.ra, passing.rb) == key)
 				return true;
 		return false;
 	};
@@ -344,12 +345,12 @@ DistanceBound::Handover DistanceBound::HandoverOf(uint32_t ra, uint32_t rb) cons
 		return HandoverAtPoint(ra, rb, inside, beyond);
 	// one: the face beyond it holds the edge up to the far end, or up to a
 	// point from which the holder of that end does
-	const std::vector<float>& errors = *part.callerFaceError;
+	const std::vector<float>& errors = around.faceError;
 	const uint32_t next = part.outlineEdges[at.edge].beyond;
 	at.most = errors[next] * kSameGap;
 	if (next == beyond)
 		return at;
-	const std::vector<Vertex>& positions = *part.callerVertices;
+	const std::vector<Vertex>& positions = around.vertices;
 	const float toleranceSq = std::min(reference.tolerance[ra], reference.tolerance[rb]);
 	const Vertex& xa = reference.mesh.vertices[ra];
 	const Vertex& xb = reference.mesh.vertices[rb];
@@ -376,7 +377,7 @@ DistanceBound::Handover DistanceBound::HandoverOf(uint32_t ra, uint32_t rb) cons
 	};
 	// Two faces that run in different pieces meet at a side: the piece of the
 	// far end then hands the edge over at that side.
-	const bool together = (*part.callerFaceChunk)[next] == (*part.callerFaceChunk)[beyond];
+	const bool together = around.facePiece[next] == around.facePiece[beyond];
 	const float mostFar = errors[beyond] * kSameGap;
 	if (Joins(faces[next], at.most, faces[beyond], mostFar, !together) || (together && Joins(faces[beyond], mostFar, faces[next], at.most, false)))
 		return at;
@@ -393,11 +394,11 @@ DistanceBound::Handover DistanceBound::HandoverAtPoint(uint32_t ra, uint32_t rb,
 		std::swap(ra, rb);
 		std::swap(inside, beyond);
 	}
-	const std::vector<Vertex>& positions = *part.callerVertices;
+	const std::vector<Vertex>& positions = part.around->vertices;
 	const float toleranceSq = std::min(reference.tolerance[ra], reference.tolerance[rb]);
 	const auto Reach = [&](uint32_t face, const Vertex& from, const Vertex& to) {
-		const Face& corners = (*part.callerFaces)[face];
-		const float most = (*part.callerFaceError)[face] * kSameGap;
+		const Face& corners = part.around->faces[face];
+		const float most = part.around->faceError[face] * kSameGap;
 		const auto Within = [&](Type t) {
 			const float distanceSq = math::DistanceBetweenTriangleAndPointSquared<Type>(positions[corners[0]], positions[corners[1]], positions[corners[2]], Vertex(from + (to - from) * t), nullptr);
 			return (t <= 0 || distanceSq <= toleranceSq) && std::sqrt(distanceSq) <= most;

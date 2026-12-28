@@ -74,9 +74,11 @@ struct Pass
 	// outside the region; `joint`: in two chunks and inside the region.
 	std::vector<uint8_t> outline, joint;
 	std::vector<Chunk> chunks;
-	// distance bound: the chunk of each face of the stage, and the sides of its
-	// faces that may lie between two chunks, sorted
-	std::vector<uint32_t> faceChunk;
+	// distance bound: the chunk of each face of the stage, who holds each vertex
+	// of the working input, the stage as the chunks are told of it, and the sides
+	// of its faces that may lie between two chunks, sorted
+	std::vector<uint32_t> faceChunk, holder;
+	std::optional<Surroundings> around;
 	std::vector<Side> sides;
 };
 
@@ -118,7 +120,7 @@ class BorderRound
 		if (input.distance)
 			for (const Chunk& chunk : pass.chunks)
 				for (const FIndex f : chunk.part.faceId)
-					for (uint32_t t = stage.throughHead[f]; t != NO_ID; t = stage.throughPool[t].next)
+					for ([[maybe_unused]] const EdgeLists::Edge& edge : stage.through[f])
 						++result.numThroughCarried;
 #endif
 		// The largest first: one long chunk started last would run alone. The
@@ -311,39 +313,35 @@ class BorderRound
 				for (int c = 0; c < 3; ++c)
 					frozen[stage.faces[f][c]] = pass.outline[stage.faces[f][c]];
 			}
-		holderOf.assign(input.vertices.size(), NO_ID);
+		pass.holder.assign(input.vertices.size(), NO_ID);
 		for (size_t f = 0; f < stage.faces.size(); ++f) {
 			const Face& face = stage.faces[f];
 			for (uint32_t c = 0; c < 3; ++c) {
 				const VIndex a = face[c], b = face[(c + 1) % 3];
 				if (stage.origin[a] != NO_ID)
-					holderOf[stage.origin[a]] = DecimatorPart::kOnVertex | a;
+					pass.holder[stage.origin[a]] = kOnVertex | a;
 				if (frozen[a] && frozen[b])
 					pass.sides.push_back({EdgeKey(a, b), static_cast<FIndex>(f), c});
 			}
 		}
 		// (a vertex of the working input is in the list of one face, and in none
 		// when a vertex sits on it)
-		ParallelForPool(pool, stage.faces.size(), [this](size_t f) {
+		ParallelForPool(pool, stage.faces.size(), [this, &pass](size_t f) {
 			for (VIndex r = stage.ownedHead[f]; r != NO_ID; r = stage.ownedNext[r])
-				holderOf[r] = static_cast<uint32_t>(f);
+				pass.holder[r] = static_cast<uint32_t>(f);
 		});
 		std::sort(pass.sides.begin(), pass.sides.end());
+		pass.around.emplace(Surroundings{stage.vertices, stage.faces, pass.faceChunk, stage.faceError, stage.through, pass.holder});
 	}
 
 	// The working input as the one reference of the chunks of the last pass,
 	// built next to the chunks of the first, which gather theirs.
 	void PrepareShared()
 	{
-		shared.emplace();
-		shared->mesh.vertices.assign(input.vertices.begin(), input.vertices.end());
-		shared->mesh.faces.assign(input.faces.begin(), input.faces.end());
-		shared->tolerance = &input.tolerance;
-		shared->facesAt = &facesAt;
-		shared->ownedNext = &stage.ownedNext;
-		shared->holder = &holderOf;
-		shared->wholeFaces = input.params.wholeFaces;
-		PrepareSharedReference(*shared);
+		Mesh mesh;
+		mesh.vertices.assign(input.vertices.begin(), input.vertices.end());
+		mesh.faces.assign(input.faces.begin(), input.faces.end());
+		shared.emplace(std::move(mesh), input.tolerance, facesAt, input.wholeFaces, stage.ownedNext);
 	}
 
 	// The part of a chunk, from the ids of its faces.
@@ -412,12 +410,10 @@ class BorderRound
 	template <class Fn>
 	void TakeThrough(DecimatorPart& part, const Fn& RefIndex) const
 	{
-		part.throughHead.assign(part.faceId.size(), NO_ID);
+		part.through.Reset(part.faceId.size());
 		for (size_t i = 0; i < part.faceId.size(); ++i)
-			for (uint32_t t = stage.throughHead[part.faceId[i]]; t != NO_ID; t = stage.throughPool[t].next) {
-				part.throughPool.push_back({RefIndex(stage.throughPool[t].ra), RefIndex(stage.throughPool[t].rb), part.throughHead[i]});
-				part.throughHead[i] = static_cast<uint32_t>(part.throughPool.size() - 1);
-			}
+			for (const EdgeLists::Edge& edge : stage.through[part.faceId[i]])
+				part.through.Add(part.through.heads[i], RefIndex(edge.ra), RefIndex(edge.rb));
 	}
 
 	// The reference of a chunk: the faces of the working input at the vertices
@@ -449,9 +445,9 @@ class BorderRound
 			// with a face each to come by)
 			if (i == 2)
 				for (const FIndex f : part.faceId)
-					for (uint32_t t = stage.throughHead[f]; t != NO_ID; t = stage.throughPool[t].next) {
-						Mark(stage.throughPool[t].ra);
-						Mark(stage.throughPool[t].rb);
+					for (const EdgeLists::Edge& edge : stage.through[f]) {
+						Mark(edge.ra);
+						Mark(edge.rb);
 					}
 			ring.clear();
 			for (const VIndex v : frontier)
@@ -483,7 +479,6 @@ class BorderRound
 		});
 		part.refVertices = Gather(part.refId, input.vertices);
 		part.refTolerance = Gather(part.refId, input.tolerance);
-		part.refHolder = Gather(part.refId, holderOf);
 		part.refIndex = Gather(part.vertexId, stage.origin);
 		for (uint32_t& index : part.refIndex)
 			if (index != NO_ID)
@@ -499,16 +494,10 @@ class BorderRound
 		TakeThrough(part, RefIndex);
 	}
 
-	// The mesh beyond the outline of a chunk, and the edges it goes on across.
+	// The mesh around a chunk, and the edges of its outline where that goes on.
 	void TakeOutline(const Pass& pass, DecimatorPart& part) const
 	{
-		part.handsOver = true;
-		part.callerFaces = &stage.faces;
-		part.callerVertices = &stage.vertices;
-		part.callerFaceChunk = &pass.faceChunk;
-		part.callerFaceError = &stage.faceError;
-		part.callerThroughHead = &stage.throughHead;
-		part.callerThroughPool = &stage.throughPool;
+		part.around = &*pass.around;
 		for (const FIndex f : part.faceId)
 			for (int c = 0; c < 3; ++c) {
 				const VIndex a = stage.faces[f][c], b = stage.faces[f][(c + 1) % 3];
@@ -613,10 +602,8 @@ class BorderRound
 						stage.ownedNext[part.RefName(r)] = row.owned;
 						row.owned = part.RefName(r);
 					}
-				for (uint32_t t = part.throughHead[i]; t != NO_ID; t = part.throughPool[t].next) {
-					stage.throughPool.push_back({part.RefName(part.throughPool[t].ra), part.RefName(part.throughPool[t].rb), row.through});
-					row.through = static_cast<uint32_t>(stage.throughPool.size() - 1);
-				}
+				for (const EdgeLists::Edge& edge : part.through[i])
+					stage.through.Add(row.through, part.RefName(edge.ra), part.RefName(edge.rb));
 			}
 			left.push_back(row);
 		}
@@ -628,10 +615,9 @@ class BorderRound
 	Stage& stage;
 	SimplifyArraysResult& result;
 	size_t numRegionFaces{0};
-	// distance bound: the faces of the working input at each of its vertices,
-	// who holds each as a pass begins, and the reference of the last pass
+	// distance bound: the faces of the working input at each of its vertices, and
+	// the reference of the last pass
 	FacesAtVertices facesAt;
-	std::vector<uint32_t> holderOf;
 	std::optional<SharedReference> shared;
 };
 
@@ -646,7 +632,7 @@ void Stage::ResizeFaces(size_t numFaces, bool distance)
 		return;
 	faceError.resize(numFaces);
 	ownedHead.resize(numFaces);
-	throughHead.resize(numFaces);
+	through.heads.resize(numFaces);
 }
 
 StageFace Stage::GetFace(size_t f) const
@@ -655,7 +641,7 @@ StageFace Stage::GetFace(size_t f) const
 	if (!faceError.empty()) {
 		row.error = faceError[f];
 		row.owned = ownedHead[f];
-		row.through = throughHead[f];
+		row.through = through.heads[f];
 	}
 	return row;
 }
@@ -668,7 +654,7 @@ void Stage::SetFace(size_t f, const StageFace& row)
 	if (!faceError.empty()) {
 		faceError[f] = row.error;
 		ownedHead[f] = row.owned;
-		throughHead[f] = row.through;
+		through.heads[f] = row.through;
 	}
 }
 

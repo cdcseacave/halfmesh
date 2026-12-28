@@ -29,10 +29,7 @@ typedef HalfMesh::Face Face;
 // the reference
 constexpr float kShortestShare = 1.f / 32;
 
-// few queries for each face of the reference: the tree that is quick to build
-void BuildTree(const Mesh& mesh, std::optional<TriangleBVH>& tree) { tree.emplace(mesh, 4u, TriangleBVH::Split::Morton); }
-
-// see DistanceReference::shortest
+// see ReferenceSurface::shortest
 void MeasureScale(const Mesh& mesh, const std::vector<float>& tolerances, float& shortest, float& reach, float& smallest)
 {
 	double edges = 0;
@@ -50,7 +47,7 @@ void MeasureScale(const Mesh& mesh, const std::vector<float>& tolerances, float&
 	reach = std::sqrt(largest) * 1.001f + std::numeric_limits<float>::min();
 }
 
-// SharedReference::across. Side c of a face runs from corner c to the next.
+// ReferenceSurface::across. Side c of a face runs from corner c to the next.
 void FacesAcross(const Mesh& mesh, const FacesAtVertices& facesAt, std::vector<uint32_t>& across)
 {
 	across.assign(mesh.faces.size() * 3, math::NO_ID);
@@ -80,41 +77,35 @@ void FacesAcross(const Mesh& mesh, const FacesAtVertices& facesAt, std::vector<u
 
 } // namespace
 
-void PrepareSharedReference(SharedReference& shared)
+// (few queries for each face: the tree that is quick to build)
+ReferenceSurface::ReferenceSurface(Mesh surface, const std::vector<float>& tolerance, const FacesAtVertices& facesAt, bool wholeFaces) :
+    mesh(std::move(surface)), tolerance(tolerance), facesAt(facesAt), tree(mesh, 4u, TriangleBVH::Split::Morton)
 {
-	BuildTree(shared.mesh, shared.tree);
-	MeasureScale(shared.mesh, *shared.tolerance, shared.shortest, shared.reach, shared.smallest);
-	if (shared.wholeFaces)
-		FacesAcross(shared.mesh, *shared.facesAt, shared.across);
+	MeasureScale(mesh, tolerance, shortest, reach, smallest);
+	if (wholeFaces)
+		FacesAcross(mesh, facesAt, across);
 }
 
 DistanceReference::DistanceReference(DecimatorPart& part) :
-    mesh(part.shared ? part.shared->mesh : ownMesh), tolerance(part.shared ? *part.shared->tolerance : part.refTolerance), facesAt(part.shared ? *part.shared->facesAt : ownFacesAt), across(part.shared ? part.shared->across : ownAcross)
+    isInput(!part.shared && part.refVertices.empty()), surface(part.shared ? *part.shared : Own(part))
 {
-	if (part.shared) {
-		tree = &*part.shared->tree;
-		shortest = part.shared->shortest;
-		reach = part.shared->reach;
-		smallest = part.shared->smallest;
-		return;
-	}
-	isInput = part.refVertices.empty();
+}
+
+const ReferenceSurface& DistanceReference::Own(DecimatorPart& part)
+{
+	Mesh mesh;
 	if (isInput) {
-		ownMesh.vertices = part.vertices;
-		ownMesh.faces = part.faces;
+		mesh.vertices = part.vertices;
+		mesh.faces = part.faces;
 		part.refId = part.vertexId;
 		part.refIndex.resize(part.vertices.size());
 		std::iota(part.refIndex.begin(), part.refIndex.end(), 0u);
 	} else {
-		ownMesh.vertices = std::move(part.refVertices);
-		ownMesh.faces = std::move(part.refFaces);
+		mesh.vertices = std::move(part.refVertices);
+		mesh.faces = std::move(part.refFaces);
 	}
-	BuildTree(ownMesh, ownTree);
-	tree = &*ownTree;
-	MeasureScale(ownMesh, tolerance, shortest, reach, smallest);
-	ownFacesAt = FacesAtVertices(ownMesh.vertices.size(), ownMesh.faces);
-	if (part.options.wholeFaces)
-		FacesAcross(ownMesh, ownFacesAt, ownAcross);
+	ownFacesAt = FacesAtVertices(mesh.vertices.size(), mesh.faces);
+	return own.emplace(std::move(mesh), part.refTolerance, ownFacesAt, part.options.wholeFaces);
 }
 
 uint32_t DistanceReference::Opposite(uint32_t face, int c) const
