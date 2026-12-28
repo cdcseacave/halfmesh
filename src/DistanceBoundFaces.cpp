@@ -541,10 +541,9 @@ uint32_t DistanceBound::AnchorOf(Under& under, uint32_t face, const Laid laid[3]
 	Vertex at[kMostClipped];
 	for (unsigned i = 0; i < count; ++i)
 		at[i] = under.frame.Under(piece[i]);
-	const uint32_t candidates[3] = {face, by, byAnchor};
-	for (const uint32_t candidate : candidates) {
-		// (one that is named twice is not tried)
-		if (candidate == math::NO_ID || std::count(candidates, candidates + 3, candidate) > 1)
+	// (the walk may have come by one that was taken for itself)
+	for (const uint32_t candidate : {face, by, byAnchor != by ? byAnchor : uint32_t(math::NO_ID)}) {
+		if (candidate == math::NO_ID)
 			continue;
 		const float toleranceSq = reference.ToleranceSq(candidate);
 		float most = 0;
