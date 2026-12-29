@@ -253,7 +253,9 @@ bool Decimate(DecimatorPart& part);
 // the faces it passes over, or, where it is not followed to its end, at every face
 // that holds a piece of it. `faceError` and `maxRatio` take what that measures, the
 // distance to the nearest face of the whole mesh, and `exits` where the edges leave
-// it. False when the structure refuses the part.
+// it. `maxRatio` goes in as the largest ratio known so far: an edge is asked to be
+// as near as that, and one that is not costs a closer look. False when the
+// structure refuses the part.
 bool RecordEdges(DecimatorPart& part, OutlineExits& exits);
 
 #ifdef HALFMESH_TEST_HOOKS

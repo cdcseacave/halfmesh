@@ -286,8 +286,8 @@ static bool Between(const HalfMesh::Vertex& middle, const HalfMesh::Vertex& x0, 
 
 // How far a segment is at most from a mesh, or `known` when that is more: a point of
 // it is no further than the nearer end is, and the way there, so it is cut until
-// that tells. The distance is no more than `most`.
-static float DistanceToMesh(const TriangleBVH& mesh, const HalfMesh::Vertex& x0, const HalfMesh::Vertex& x1, float known, float most)
+// that tells, or `mostCuts` times. The distance is no more than `most`.
+static float DistanceToMesh(const TriangleBVH& mesh, const HalfMesh::Vertex& x0, const HalfMesh::Vertex& x1, float known, float most, unsigned mostCuts)
 {
 	struct Piece
 	{
@@ -297,6 +297,7 @@ static float DistanceToMesh(const TriangleBVH& mesh, const HalfMesh::Vertex& x0,
 	const auto Distance = [&](const HalfMesh::Vertex& x) { return std::min(most, mesh.NearestPoint(x, most).dist); };
 	const float smallest = kSmallestSpan / 4 * most;
 	std::vector<Piece> pieces{{x0, x1, Distance(x0), Distance(x1)}};
+	unsigned cuts = 0;
 	while (!pieces.empty()) {
 		const Piece piece = pieces.back();
 		pieces.pop_back();
@@ -306,6 +307,8 @@ static float DistanceToMesh(const TriangleBVH& mesh, const HalfMesh::Vertex& x0,
 			known = std::max(known, reached);
 			continue;
 		}
+		if (++cuts > mostCuts)
+			return most;
 		const float distance = Distance(middle);
 		pieces.push_back({piece.x0, middle, piece.distance0, distance});
 		pieces.push_back({middle, piece.x1, distance, piece.distance1});
@@ -397,7 +400,7 @@ struct DistanceBound::EdgeSpans
 		// what would raise the ratio may have a nearer face beyond the part
 		const float ratio = bound.measured.ratio;
 		if (bound.part.outline && distance * distance > ratio * toleranceSq)
-			distance = DistanceToMesh(bound.part.outline->tree, span.x0, span.x1, std::sqrt(ratio * toleranceSq), distance);
+			distance = DistanceToMesh(bound.part.outline->tree, span.x0, span.x1, std::sqrt(ratio * toleranceSq), distance, kMostCuts);
 		bound.measured.RaiseRatio(distance * distance, toleranceSq);
 	}
 

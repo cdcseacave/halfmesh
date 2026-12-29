@@ -64,7 +64,8 @@ class CallerReference
 
 	private:
 	// per vertex of the reference, the face of the mesh nearest to it, NO_ID when
-	// that is beyond the tolerance; and the distances of `holder` and `under`
+	// that is beyond the tolerance; and the distances of `holder` and `under`, 0
+	// where there is none
 	struct Nearest
 	{
 		std::vector<FIndex> holder;

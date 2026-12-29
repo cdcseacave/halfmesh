@@ -20,7 +20,6 @@ namespace detail {
 struct PartRun
 {
 	bool decimated{false}; // false: the structure refused the part
-	uint8_t phaseRuns{0}; // how often the first phase was run, 0 without one
 	bool bare{false}; // nothing of its reference is near: it stays as it came
 };
 
@@ -36,7 +35,7 @@ PartRun DecimatePart(DecimatorPart& part);
 bool RecordPart(DecimatorPart& part, OutlineExits& exits);
 
 // The largest ratio and, in test builds, the counters of a part that was run.
-void CountRun(const DecimatorPart& part, const PartRun& run, SimplifyArraysResult& result);
+void CountRun(const DecimatorPart& part, SimplifyArraysResult& result);
 
 } // namespace detail
 } // namespace halfmesh

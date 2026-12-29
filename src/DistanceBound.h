@@ -105,7 +105,8 @@ class DistanceBound
 	private:
 	// in `holder`: nobody in this part; has the bit of kOnVertex
 	static constexpr uint32_t kOutside = math::NO_ID;
-	// one new edge is cut no more often than this, and one new face likewise
+	// one new edge is cut no more often than this, and so are one new face and one
+	// span of a reference edge
 	static constexpr unsigned kMostCuts = 512;
 	// places for the reference edges of one candidate, as a bit count
 	static constexpr unsigned kCutBits = 10;

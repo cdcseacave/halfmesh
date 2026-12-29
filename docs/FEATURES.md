@@ -580,7 +580,12 @@ three or none. Both passes together then stay within the bound.
 - `maxError` and `vertexError` are those of the whole output against the
   reference, also where no collapse touched it: every vertex of either, every
   edge of the reference, and every edge a collapse made. What stays because it is
-  out of reach of the reference is not in them.
+  out of reach of the reference is not in them. An edge a collapse made is bounded
+  only as closely as it takes to show it within the tolerance, so `maxError` can
+  come out near 1 where the surfaces lie on each other.
+- Weld the mesh first where its open edges coincide: along two that lie on each
+  other many more faces stay, since the nearest face does not say which of the two
+  a vertex of the reference belongs to.
 - A locked vertex on an open edge is taken for the outline of a piece cut from a
   larger mesh, where the reference goes on: no vertex merges onto it.
 - `Mesh::Simplify` refuses one that is not `Valid()`; `SimplifyArrays` needs it

@@ -359,7 +359,7 @@ void RunParts(const SimplifyInput& input, const Partition& cut, BS::light_thread
 		runs[p] = DecimatePart(parts[p]);
 	});
 	for (size_t p = 0; p < numParts; ++p)
-		CountRun(parts[p], runs[p], result);
+		CountRun(parts[p], result);
 	const auto numRefused = std::count_if(runs.begin(), runs.end(), [](const PartRun& run) { return !run.decimated; });
 	if (numRefused > 0)
 		REPORT_WARNING("Simplify: the half-edge structure refused {} of {} parts; they are not decimated", numRefused, numParts);
@@ -392,17 +392,16 @@ void SetStage(const SimplifyInput& input, CallerReference& held, Stage& stage)
 
 // The first round of a run against a reference of the caller's. An edge of that
 // passes over any border of two parts, so all go on record before any part changes,
-// and the parts are chunks of a stage from the start.
-void RunPartsOfStage(const Partition& cut, size_t targetFaces, CallerReference& held, StageRunner& runner, Stage& stage)
+// and the parts are chunks of a stage from the start. `followed`: as in Pass.
+void RunPartsOfStage(const Partition& cut, size_t targetFaces, bool followed, CallerReference& held, StageRunner& runner, Stage& stage)
 {
 	std::vector<std::vector<FIndex>> parts(cut.NumParts());
 	for (size_t p = 0; p < parts.size(); ++p)
 		parts[p].assign(cut.faces.begin() + cut.start[p], cut.faces.begin() + cut.start[p + 1]);
-	ASSERT(targetFaces == 1 || parts.size() == 1);
 	runner.RecordEdges(parts, HeldOutline(*held.searched->tree, stage.frozen), held.maxRatio);
 	held.searched.reset();
 	Pass pass;
-	pass.followed = parts.size() > 1;
+	pass.followed = followed;
 	pass.inRegion.assign(stage.faces.size(), 1);
 	pass.joint.resize(stage.vertices.size());
 	pass.outline.resize(stage.vertices.size());
@@ -430,6 +429,9 @@ SimplifiedMesh SimplifyInParts(const SimplifyInput& input, unsigned partFaces, s
 	std::optional<Partition> cut = CutInParts(input, partFaces, pool);
 	report.numParts = cut->NumParts();
 	report.partition = watch.Lap();
+	const bool hasBorders = report.numParts > 1;
+	// a face target is one part's to reach, and the parts below take none
+	ASSERT(targetFaces == 1 || (input.external && !hasBorders));
 
 	Stage stage;
 	FacesAtVertices facesAt;
@@ -446,12 +448,12 @@ SimplifiedMesh SimplifyInParts(const SimplifyInput& input, unsigned partFaces, s
 	if (input.external) {
 		result.maxError = std::sqrt(held->maxRatio);
 		SetStage(input, *held, stage);
-		RunPartsOfStage(*cut, targetFaces, *held, runner, stage);
+		RunPartsOfStage(*cut, targetFaces, hasBorders, *held, runner, stage);
 	}
 	cut.reset();
 	report.parts = watch.Lap();
 
-	if (report.numParts > 1)
+	if (hasBorders)
 		report.numBorderFaces = DecimateBorders(input, partFaces, runner, stage, result);
 #ifdef HALFMESH_TEST_HOOKS
 	if (input.distance && input.params.checkEdgeRecordsForTest) {

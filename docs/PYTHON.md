@@ -222,9 +222,11 @@ What an earlier pass spent of the bound enters by the kind of bound.
 
 For the reference:
 
-- All three or none, with `bound="distance"`; anything else, a wrong shape, a
-  face index outside the reference vertices, or a `reference_max_error` with a NaN
-  or infinite entry or without a positive one raises `ValueError`.
+- Three arguments and not one tuple: the names say what each array is, and an
+  error names the one at fault. Pass all three or none, with `bound="distance"`.
+  Anything else, a wrong shape, a face index outside the reference vertices, or a
+  `reference_max_error` with a NaN or infinite entry or without a positive one
+  raises `ValueError`.
 - It may be larger than the mesh and need not be manifold. It is read in place
   for the call.
 - A place is held to the smaller of the two bounds there, that of the reference
@@ -233,6 +235,10 @@ For the reference:
 - `info["max_error"]` and `info["vertex_error"]` are those of the whole output
   against the reference, also when nothing was removed. What stays because it is
   out of reach of the reference is not in them.
+- Weld the mesh first where its open edges coincide (`repair()` does). Along two
+  that lie on each other the nearest face does not say which of the two a vertex of
+  the reference belongs to. The result stays within the bound, with many more faces
+  along such a cut.
 - A locked vertex on an open edge is taken for the outline of a piece cut from
   a larger mesh, where the reference goes on: no vertex merges onto it.
 
@@ -303,7 +309,10 @@ holds:
   with a larger one.
 - `max_error`: under `bound="distance"`, the largest ratio of a distance, measured
   or bounded from above, to the tolerance at its place, never above 1. This is the
-  one to compare with the bound. `0` under `bound="quadric"`.
+  one to compare with the bound. It is not a measure of how far the surfaces are
+  apart: a distance is bounded only as closely as it takes to show it within the
+  tolerance, so it can come out near 1 where they lie on each other. `0` under
+  `bound="quadric"`.
 
 #### Large meshes, threads and memory
 

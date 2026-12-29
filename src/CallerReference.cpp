@@ -166,6 +166,7 @@ void CallerReference::TakeSmallerBounds(Nearest& nearest)
 		if (nearest.underGap[v] * nearest.underGap[v] <= toleranceAt[v])
 			continue;
 		under[v] = NO_ID;
+		nearest.underGap[v] = 0;
 		toleranceAt[v] = 0;
 	}
 }

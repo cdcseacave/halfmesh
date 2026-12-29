@@ -62,10 +62,9 @@ SimplifiedMesh SimplifyWhole(const SimplifyInput& input, size_t targetFaces, Sim
 	std::iota(part.vertexId.begin(), part.vertexId.end(), 0u);
 	part.options.targetFaces = targetFaces;
 	input.SetVertices(part);
-	const PartRun run = DecimatePart(part);
-	if (!run.decimated)
+	if (!DecimatePart(part).decimated)
 		REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
-	CountRun(part, run, result);
+	CountRun(part, result);
 	SimplifiedMesh mesh;
 	mesh.vertices = std::move(part.vertices);
 	mesh.faces = std::move(part.faces);
@@ -207,7 +206,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<
 	const size_t targetFaces = params.target == 1.f  ? size_t(1)
 	                           : params.target > 1.f ? static_cast<size_t>(std::llround(params.target))
 	                                                 : RoundCast<size_t>(numFaces * params.target);
-	const bool measures = params.reference.Given(); // also a mesh nothing is taken from
+	// (also a mesh nothing is taken from; the repair may leave no face)
+	const bool measures = params.reference.Given() && numFaces > 0;
 	if (repaired.unchanged && numFaces <= targetFaces && !measures) {
 		result.unchanged = true;
 		return result;

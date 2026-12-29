@@ -400,7 +400,7 @@ void StageRunner::PutBack(Pass& pass)
 		Chunk& chunk = pass.chunks[k];
 		const size_t before = left.size();
 		if (chunk.run.decimated) {
-			CountRun(chunk.part, chunk.run, result);
+			CountRun(chunk.part, result);
 			PutVertices(pass, chunk.part);
 			PutFaces(pass, chunk.part, left);
 		} else {

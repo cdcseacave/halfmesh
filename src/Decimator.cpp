@@ -133,7 +133,10 @@ class Decimation
 	bool JoinsBeyondLock(const Collapse& collapse) const;
 	bool ChainFits(EIndex iE, const Collapse& collapse, Chain& chain);
 	VIndex OpenNeighbor(VIndex v, bool next) const;
-	float ChainTolerance(VIndex v) const { return distanceBound ? distanceBound->Tolerance(v) : Tolerances()[v]; }
+	// of an open-edge vertex that has not moved. (A part that is its own reference
+	// has no row of tolerances under the distance bound; against a caller's
+	// reference a vertex need not sit on one of that.)
+	float ChainTolerance(VIndex v) const { return distanceBound && part.tolerance.empty() ? distanceBound->Tolerance(v) : Tolerances()[v]; }
 
 	VIndex Merge(EIndex iE, const Collapse& collapse, const Chain& chain);
 	void MergeChains(const Collapse& collapse, const Chain& chain);

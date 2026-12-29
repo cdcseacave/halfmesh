@@ -40,6 +40,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <chrono>
 #include <cmath>
 #include <numbers>
 #include <vector>
@@ -1536,7 +1537,7 @@ TEST(SimplifyDistance, BothSurfacesStayWithinTheBound)
 		EXPECT_GT(output.maxError, 0.f);
 		EXPECT_LE(output.maxError, 1.f);
 		// the first phase under the quadric bound was measured whole
-		EXPECT_GT(output.numPhasedParts, 0u);
+		EXPECT_GT(output.counters.numPhasedParts, 0u);
 		// an input edge that passes over a face which holds neither of its ends
 		// is on record there, and is tested again when that face changes
 		EXPECT_GT(output.counters.numThroughEdges, 0u);
@@ -1579,8 +1580,8 @@ TEST(SimplifyDistance, AFirstPhaseThatStraysIsRunAgainWithThePlaceHeld)
 	params.bound = ErrorBound::Distance;
 	params.partFaces = 4096;
 	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
-	EXPECT_GT(output.numPhasedParts, 0u);
-	EXPECT_GT(output.numPhaseRuns, output.numPhasedParts);
+	EXPECT_GT(output.counters.numPhasedParts, 0u);
+	EXPECT_GT(output.counters.numPhaseRuns, output.counters.numPhasedParts);
 	// (the edges on record at the faces of a part go with them into the next round)
 	EXPECT_GT(output.numThroughCarried, 0u);
 	EXPECT_LT(output.faces.size(), input.faces.size() / 2);
@@ -1978,6 +1979,94 @@ TEST(SimplifyDistance, AnEdgeOfTheReferenceLeavesOnlyWhereItIsGoneForGood)
 	}
 }
 
+// The outline of a mesh is decimated also where its vertices sit on none of the
+// reference: here the rim of a disc against the same disc, turned by half a step.
+TEST(SimplifyDistance, AnOpenEdgeNeedsNoVertexOfTheReference)
+{
+	constexpr unsigned kRim = 120, kRings = 12;
+	const auto Disc = [](float phase) {
+		Mesh disc;
+		disc.vertices.emplace_back(0.f, 0.f, 0.f);
+		for (unsigned ring = 1; ring <= kRings; ++ring)
+			for (unsigned i = 0; i < kRim; ++i) {
+				const float angle = 6.2831853f * (static_cast<float>(i) + phase) / kRim, radius = 10.f * static_cast<float>(ring) / kRings;
+				disc.vertices.emplace_back(radius * std::cos(angle), radius * std::sin(angle), 0.f);
+			}
+		for (unsigned i = 0; i < kRim; ++i) {
+			const unsigned next = (i + 1) % kRim;
+			disc.faces.emplace_back(0u, 1 + i, 1 + next);
+			for (unsigned ring = 0; ring + 1 < kRings; ++ring) {
+				const unsigned a = 1 + ring * kRim + i, b = 1 + ring * kRim + next;
+				disc.faces.emplace_back(a, a + kRim, b);
+				disc.faces.emplace_back(b, a + kRim, b + kRim);
+			}
+		}
+		return disc;
+	};
+	const Mesh input = Disc(0.5f), reference = Disc(0);
+	const float tolerance = 0.1f;
+	const std::vector<float> bound(input.vertices.size(), tolerance * tolerance);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	const size_t numAlone = SimplifyArrays(input.vertices, input.faces, params).faces.size();
+	params.reference = {reference.vertices, reference.faces, bound};
+	params.checkEdgeRecordsForTest = true;
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	EXPECT_LT(output.faces.size(), numAlone + numAlone / 2);
+	EXPECT_EQ(output.numEdgePointsAdrift, 0u);
+	EXPECT_LE(LargestDeviation(MeshOf(output), reference), tolerance * 1.001);
+}
+
+// How far an edge of the reference is from the mesh is told to a share of that
+// distance: where it is next to nothing, not in ever smaller pieces.
+TEST(SimplifyDistance, AReferenceNextToTheMeshTakesNoLonger)
+{
+	const auto Seconds = [](float slope) {
+		// a grid that misses the ridge of a roof of four triangles
+		Mesh input = corpus::GridPlane(41);
+		std::mt19937 rng(1);
+		for (Mesh::Vertex& v : input.vertices) {
+			const bool inside = v.x() > 0 && v.x() < 41 && v.y() > 0 && v.y() < 41;
+			const float y = (v.y() + (inside ? 0.3f * (static_cast<float>(rng() % 2001) / 1000 - 1) : 0.f)) / 41 - 0.5f;
+			v = Mesh::Vertex(v.x() / 41, y, -slope * std::abs(y));
+		}
+		const float low = -slope / 2;
+		const std::vector<Mesh::Vertex> refVertices{{0, -0.5f, low}, {1, -0.5f, low}, {0, 0, 0}, {1, 0, 0}, {0, 0.5f, low}, {1, 0.5f, low}};
+		const std::vector<Mesh::Face> refFaces{{0, 1, 3}, {0, 3, 2}, {2, 3, 5}, {2, 5, 4}};
+		const std::vector<float> bound(input.vertices.size(), 1e-4f), refBound(refVertices.size(), 1e-4f);
+		SimplifyParams params;
+		params.vertexMaxError = bound;
+		params.bound = ErrorBound::Distance;
+		params.reference = {refVertices, refFaces, refBound};
+		const auto start = std::chrono::steady_clock::now();
+		EXPECT_LE(SimplifyArrays(input.vertices, input.faces, params).maxError, 1.f);
+		return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+	};
+	const double apart = Seconds(0.1f);
+	EXPECT_LT(Seconds(1e-7f), 30 * apart);
+}
+
+// The repair may leave nothing to measure or to decimate.
+TEST(SimplifyDistance, AReferenceForAMeshWithoutAFace)
+{
+	const std::vector<Mesh::Vertex> vertices{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+	const std::vector<Mesh::Face> degenerate{{0, 0, 1}, {1, 1, 2}}, face{{0, 1, 2}};
+	const std::vector<float> bound(3, 1e-2f);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	params.reference = {vertices, face, bound};
+	for (const float target : {1.f, 0.5f, 100.f}) {
+		SCOPED_TRACE(target);
+		params.target = target;
+		const SimplifyArraysResult output = SimplifyArrays(vertices, degenerate, params);
+		EXPECT_FALSE(output.unchanged);
+		EXPECT_TRUE(output.faces.empty());
+		EXPECT_TRUE(output.vertices.empty());
+	}
+}
+
 // Edges of the reference longer than the faces of the mesh pass over many of them,
 // from part to part: all of each is held.
 TEST(SimplifyPartitioned, TheEdgesOfACoarserReferenceAreHeldFromPartToPart)
@@ -2140,6 +2229,30 @@ TEST(SimplifyDistance, WithAReferenceTheErrorIsThatOfTheWholeOutput)
 		const float largest = *std::max_element(held.vertexError.begin(), held.vertexError.end());
 		EXPECT_NEAR(std::sqrt(largest / boundSq), sampled, 0.05 * sampled);
 	}
+}
+
+// The distance of a vertex that its own bound puts out of reach of the reference is
+// not among the errors, of which the edges next to it leave no more than that bound.
+// Nothing moves here.
+TEST(SimplifyDistance, TheErrorLeavesOutWhatIsOutOfReach)
+{
+	const Mesh reference = corpus::GridPlane(20);
+	Mesh input = reference;
+	const unsigned away = 10 * 21 + 10;
+	input.vertices[away].z() = 0.3f;
+	const std::vector<float> refBound(input.vertices.size(), 0.25f);
+	std::vector<float> bound(refBound);
+	bound[away] = 0.01f;
+	const std::vector<uint8_t> all(input.vertices.size(), 1);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.bound = ErrorBound::Distance;
+	params.locked = all;
+	params.reference = {reference.vertices, reference.faces, refBound};
+	const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+	EXPECT_EQ(output.faces.size(), input.faces.size());
+	EXPECT_LE(output.maxError, 1.f);
+	EXPECT_LE(*std::max_element(output.vertexError.begin(), output.vertexError.end()), bound[away]);
 }
 
 // A run against a reference in parts: the same for any thread count, and within

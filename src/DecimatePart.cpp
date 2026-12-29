@@ -165,7 +165,11 @@ std::optional<PartRun> DecimateInPhases(DecimatorPart& part)
 		work = SecondPhase(part, std::move(work));
 		if (Decimate(work)) {
 			part = std::move(work);
-			return PartRun{true, static_cast<uint8_t>(attempt)};
+#ifdef HALFMESH_TEST_HOOKS
+			part.counters.numPhasedParts = 1;
+			part.counters.numPhaseRuns = attempt;
+#endif
+			return PartRun{.decimated = true};
 		}
 		if (work.offending.empty())
 			break;
@@ -193,7 +197,7 @@ PartRun DecimatePart(DecimatorPart& part)
 	if (phases)
 		run = DecimateInPhases(part);
 	if (!run)
-		run = PartRun{Decimate(part)};
+		run = PartRun{.decimated = Decimate(part)};
 	if (!run->decimated)
 		part.moved.resize(part.vertices.size(), 0);
 	return *run;
@@ -207,12 +211,10 @@ bool RecordPart(DecimatorPart& part, OutlineExits& exits)
 	return RecordEdges(part, exits);
 }
 
-void CountRun(const DecimatorPart& part, [[maybe_unused]] const PartRun& run, SimplifyArraysResult& result)
+void CountRun(const DecimatorPart& part, SimplifyArraysResult& result)
 {
 	result.maxError = std::max(result.maxError, std::sqrt(part.maxRatio));
 #ifdef HALFMESH_TEST_HOOKS
-	result.numPhasedParts += run.phaseRuns > 0;
-	result.numPhaseRuns += run.phaseRuns;
 	result.counters += part.counters;
 #endif
 }

@@ -216,6 +216,9 @@ struct SimplifyParams
 // test builds only: what the distance bound did, added up over all it ran on
 struct DistanceCounters
 {
+	// the parts that began with a phase under the quadric bound and were
+	// measured whole after it, and how often that phase was run for them in all
+	size_t numPhasedParts{0}, numPhaseRuns{0};
 	// the times an input edge was put on record at a face it passes over
 	// between the faces that hold its ends
 	size_t numThroughEdges{0};
@@ -232,6 +235,8 @@ struct DistanceCounters
 
 	DistanceCounters& operator+=(const DistanceCounters& other)
 	{
+		numPhasedParts += other.numPhasedParts;
+		numPhaseRuns += other.numPhaseRuns;
 		numThroughEdges += other.numThroughEdges;
 		numOutlineExits += other.numOutlineExits;
 		numTurnedFaces += other.numTurnedFaces;
@@ -272,17 +277,14 @@ struct SimplifyArraysResult
 	std::vector<float> vertexError;
 	// distance bound: the largest ratio of a distance, measured or bounded
 	// from above, to the tolerance at its place, never above 1. Of the
-	// collapses done, or with a reference of the whole output.
+	// collapses done, or with a reference of the whole output. Bounded only as
+	// closely as the tolerance asks: it may be near 1 for surfaces that touch.
 	float maxError{0};
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only: the chunks the second round of a run in parts was cut
 	// into, the passes after its first and their chunks, and the passes whose
 	// chunks shared one reference
 	unsigned numChunks{0}, numJointPasses{0}, numJointChunks{0}, numSharedPasses{0};
-	// test builds only, distance bound: the parts that began with a phase
-	// under the quadric bound and were measured whole after it, and how often
-	// that phase was run for them in all
-	unsigned numPhasedParts{0}, numPhaseRuns{0};
 	DistanceCounters counters;
 	// test builds only, distance bound: how many such records the chunks of
 	// the second round were handed with their faces
