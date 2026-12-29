@@ -10,7 +10,6 @@
 // See CallerReference.h.
 
 #include "CallerReference.h"
-#include "IndexUtils.h"
 #include "ParallelFor.h"
 
 #include <halfmesh/Mesh.h>
@@ -204,72 +203,6 @@ void CallerReference::ListHeld(const Nearest& nearest)
 	for (size_t f = 0; f < faceError.size(); ++f)
 		for (int c = 0; c < 3; ++c)
 			faceError[f] = std::max(faceError[f], nearest.underGap[input.faces[f][c]]);
-}
-
-// The faces of the reference at a vertex the mesh holds or under a vertex of the
-// mesh, and three rings more. Returns the index in the part of each vertex, NO_ID
-// when cut.
-std::vector<uint32_t> CallerReference::CutNear(DecimatorPart& part) const
-{
-	const size_t numRef = vertices.size();
-	std::vector<uint8_t> near(numRef, 0), taken(faces.size(), 0);
-	for (const uint32_t r : on)
-		if (r != NO_ID)
-			near[r] = 1;
-	for (const uint32_t head : ownedHead)
-		for (uint32_t r = head; r != NO_ID; r = ownedNext[r])
-			near[r] = 1;
-	for (const uint32_t f : under)
-		if (f != NO_ID)
-			near[faces[f][0]] = near[faces[f][1]] = near[faces[f][2]] = 1;
-	for (int ring = 0; ring < 4; ++ring) {
-		std::vector<uint8_t> next(near);
-		for (size_t f = 0; f < faces.size(); ++f) {
-			const Face& face = faces[f];
-			if (taken[f] || !(near[face[0]] || near[face[1]] || near[face[2]]))
-				continue;
-			taken[f] = 1;
-			next[face[0]] = next[face[1]] = next[face[2]] = 1;
-		}
-		near.swap(next);
-	}
-	std::vector<uint32_t> local(numRef, NO_ID);
-	for (size_t f = 0; f < faces.size(); ++f) {
-		if (!taken[f])
-			continue;
-		Face face = faces[f];
-		for (int c = 0; c < 3; ++c) {
-			uint32_t& index = local[face[c]];
-			if (index == NO_ID) {
-				index = static_cast<uint32_t>(part.refId.size());
-				part.refId.push_back(face[c]);
-			}
-			face[c] = index;
-		}
-		part.refFaces.push_back(face);
-	}
-	part.refVertices = Gather(part.refId, vertices);
-	part.refTolerance = Gather(part.refId, tolerance);
-	return local;
-}
-
-void CallerReference::SetPart(DecimatorPart& part) const
-{
-	const std::vector<uint32_t> local = CutNear(part);
-	const auto Local = [&local](uint32_t r) { return r == NO_ID ? r : local[r]; };
-	part.record = DecimatorPart::Record::Vertices;
-	part.tolerance = toleranceAt;
-	part.faceError = faceError;
-	part.frozen = frozen;
-	part.maxRatio = maxRatio;
-	part.refIndex.resize(on.size());
-	std::transform(on.begin(), on.end(), part.refIndex.begin(), Local);
-	part.ownedHead.resize(ownedHead.size());
-	std::transform(ownedHead.begin(), ownedHead.end(), part.ownedHead.begin(), Local);
-	part.ownedNext.assign(part.refVertices.size(), NO_ID);
-	for (size_t r = 0; r < local.size(); ++r)
-		if (local[r] != NO_ID)
-			part.ownedNext[local[r]] = Local(ownedNext[r]);
 }
 
 } // namespace detail

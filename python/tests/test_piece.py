@@ -221,6 +221,20 @@ def test_finish_seam_against_the_pieces_input_has_the_whole_bound():
     assert _distance_to_vertices_of(halves[0], v, f).max() <= limit
 
 
+@pytest.mark.parametrize("rim_bound", [0.0, -1.0, float("nan"), float("inf")])
+def test_any_bound_on_the_rim_of_a_closed_hole_goes_with_a_reference(rim_bound):
+    v, f = _piece_with_defects()
+    bound = np.full(len(v), 1e-5, np.float32)
+    rim = _open_edges(f)
+    hole = rim[np.hypot(v[rim[:, 0], 0] - 0.5, v[rim[:, 0], 1] - 0.5) < 0.1]
+    uneven = bound.copy()
+    uneven[hole[0, 0]] = rim_bound
+    of, info = hm.decimate_piece(v, f, uneven, bound="distance", max_hole_edges=40, return_info=True,
+                                 reference_vertices=v, reference_faces=f, reference_max_error=bound)[1:]
+    assert info["holes_closed"] == 1
+    assert len(of) < len(f) / 2
+
+
 def test_a_reference_out_of_reach_leaves_the_mesh_as_it_is():
     v, f = _wavy_grid(33, seed=3)
     bound = np.full(len(v), 1e-5, np.float32)

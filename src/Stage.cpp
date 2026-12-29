@@ -12,6 +12,7 @@
 // order are given, so the result is the same for any thread count.
 
 #include "Stage.h"
+#include "HeldOutline.h"
 #include "ParallelFor.h"
 
 #include <halfmesh/Util/Log.h>
@@ -24,9 +25,12 @@ namespace detail {
 
 using math::NO_ID;
 
-// rings of faces around a part whose reference edges are followed: an edge that
-// crosses its outline is then followed the same way in the part on the other side
+// Rings of faces around a part whose reference edges are followed: enough for most
+// edges that cross its outline to be followed to their end.
 static constexpr unsigned kHaloRings = 2;
+// Rings of reference faces a part is given: at the vertices it stands for, and
+// next to those, since a face is measured against what lies next to it too.
+static constexpr unsigned kReferenceRings = 3;
 // Where the mesh has no more than one face for this many of its reference, a face
 // stands for much of that and a pass costs by its reference: the passes after are
 // then run against the whole one, in place of one gathered for each chunk. For a
@@ -69,9 +73,7 @@ void StageRunner::Run(Pass& pass)
 			return PrepareShared();
 		Chunk& chunk = *jobs[i];
 		BuildChunk(pass, beyond, chunk.part);
-		chunk.bare = reference && !chunk.part.shared && chunk.part.refFaces.empty();
-		if (!chunk.bare)
-			chunk.run = DecimatePart(chunk.part);
+		chunk.run = DecimatePart(chunk.part);
 	});
 	PutBack(pass);
 	if (!pass.followed)
@@ -81,73 +83,76 @@ void StageRunner::Run(Pass& pass)
 		stage.seed[v] = pass.joint[v] && stage.bound[v] > 0;
 }
 
-void StageRunner::RecordEdges(const std::vector<std::vector<FIndex>>& parts, const TriangleBVH& mesh)
+// An edge that no part follows from end to end is held in spans by each part it
+// comes near, and two parts may follow one edge over different faces: what each
+// finds is kept at the faces around it too, so what it took for held is on record.
+void StageRunner::RecordEdges(const std::vector<std::vector<FIndex>>& parts, const HeldOutline& outline, float knownRatio)
 {
+	ASSERT(std::all_of(stage.through.heads.begin(), stage.through.heads.end(), [](uint32_t head) { return head == NO_ID; }));
 	const FacesAtVertices facesAt(stage.vertices.size(), stage.faces);
 	// a ring of faces around those listed, behind them
-	const auto AddRing = [&](std::vector<FIndex>& faces, std::vector<uint8_t>& taken) {
+	const auto AddRing = [&](std::vector<FIndex>& faces, IndexSet& taken) {
 		for (size_t i = 0, count = faces.size(); i < count; ++i)
 			for (int c = 0; c < 3; ++c)
 				for (const FIndex f : facesAt[stage.faces[faces[i]][c]])
-					if (!taken[f]) {
-						taken[f] = 1;
+					if (taken.Add(f))
 						faces.push_back(f);
-					}
 	};
 	struct Recorded
 	{
+		std::vector<FIndex> faces;
 		std::vector<float> faceError;
 		std::vector<std::pair<FIndex, std::pair<uint32_t, uint32_t>>> through;
 		OutlineExits exits;
 		float maxRatio{0};
 	};
 	std::vector<Recorded> recorded(parts.size());
-	const float knownRatio = result.maxError * result.maxError;
 	ParallelForEach(pool, parts.size(), [&](size_t p) {
 		DecimatorPart part;
 		part.faceId = parts[p];
 		const size_t numOwn = parts[p].size();
 		TakeFaces(part);
 		const size_t numOwnVertices = part.vertexId.size();
-		std::vector<uint8_t> taken(stage.faces.size(), 0);
+		IndexSet taken(stage.faces.size());
 		for (const FIndex f : part.faceId)
-			taken[f] = 1;
+			taken.Add(f);
 		for (unsigned ring = 0; ring < kHaloRings; ++ring)
 			AddRing(part.faceId, taken);
 		TakeFaces(part);
 		part.frozen.resize(part.vertexId.size());
 		for (size_t i = 0; i < part.vertexId.size(); ++i) {
 			const std::span<const uint32_t> faces = facesAt[part.vertexId[i]];
-			part.frozen[i] = stage.Frozen(part.vertexId[i]) || std::any_of(faces.begin(), faces.end(), [&](FIndex f) { return !taken[f]; });
+			part.frozen[i] = stage.Frozen(part.vertexId[i]) || std::any_of(faces.begin(), faces.end(), [&](FIndex f) { return !taken.Has(f); });
 		}
 		GatherReference(part, numOwn, numOwnVertices);
-		Recorded& row = recorded[p];
+		part.outline = &outline;
 		part.maxRatio = knownRatio;
-		if (part.refFaces.empty() || !RecordPart(part, mesh, row.exits))
+		Recorded& row = recorded[p];
+		if (!RecordPart(part, row.exits))
 			return;
-		// what the walks found of the faces around is for the parts those are in
-		row.faceError.assign(part.faceError.begin(), part.faceError.begin() + numOwn);
-		for (size_t i = 0; i < numOwn; ++i)
+		for (size_t i = 0; i < part.faceId.size(); ++i)
 			for (const EdgeLists::Edge& edge : part.through[i])
 				row.through.push_back({part.faceId[i], {part.RefName(edge.ra), part.RefName(edge.rb)}});
+		row.faces = std::move(part.faceId);
+		row.faceError = std::move(part.faceError);
 		row.maxRatio = part.maxRatio;
-		// one that left by the edge of the part, and not of the stage
-		std::erase_if(row.exits, [&](const auto& exit) {
-			const VIndex a = static_cast<VIndex>(exit.second >> 32), b = static_cast<VIndex>(exit.second);
-			const auto HasB = [&](FIndex f) { return stage.faces[f][0] == b || stage.faces[f][1] == b || stage.faces[f][2] == b; };
-			return !stage.Frozen(a) || !stage.Frozen(b) || std::count_if(facesAt[a].begin(), facesAt[a].end(), HasB) != 1;
-		});
 	});
-	for (size_t p = 0; p < parts.size(); ++p) {
-		Recorded& row = recorded[p];
-		for (size_t i = 0; i < row.faceError.size(); ++i)
-			stage.faceError[parts[p][i]] = row.faceError[i];
-		for (const auto& [face, edge] : row.through)
-			stage.through.Add(stage.through.heads[face], edge.first, edge.second);
+	for (Recorded& row : recorded) {
+		for (size_t i = 0; i < row.faces.size(); ++i) {
+			float& error = stage.faceError[row.faces[i]];
+			error = std::max(error, row.faceError[i]);
+		}
+		for (const auto& [face, edge] : row.through) {
+			if (!stage.through[face].Has(edge.first, edge.second))
+				stage.through.Add(stage.through.heads[face], edge.first, edge.second);
+		}
 		stage.exits.merge(row.exits);
 		result.maxError = std::max(result.maxError, std::sqrt(row.maxRatio));
 		row = Recorded();
 	}
+#ifdef HALFMESH_TEST_HOOKS
+	result.counters.numOutlineExits += stage.exits.size();
+#endif
 }
 
 // What the chunks are told of the mesh beyond their outlines, as the pass
@@ -236,6 +241,7 @@ void StageRunner::BuildChunk(const Pass& pass, const Beyond& beyond, DecimatorPa
 	if (!reference)
 		return;
 	if (shares) {
+		part.reference = Kind();
 		// in the indices of the reference, as the stage has them
 		part.shared = &*shared;
 		part.refIndex = Gather(ids, stage.on.empty() ? stage.origin : stage.on);
@@ -277,12 +283,12 @@ void StageRunner::TakeThrough(DecimatorPart& part, const Fn& RefIndex) const
 
 // The reference of a part: the faces of it at the vertices the faces of the part
 // stand for or still sit on, and at the face each descends from or that was under
-// it, which lies near it also when it holds no vertex; then two more rings, since
-// a face is measured against what lies next to it too. In the order of the
-// reference. By the first `numFaces` faces and their `numVertices` vertices alone;
+// it, which lies near it also when it holds no vertex, with the rings around. In
+// the order of the reference. By the first `numFaces` faces and their `numVertices` vertices alone;
 // what others behind those hold is left out where it is not in there.
 void StageRunner::GatherReference(DecimatorPart& part, size_t numFaces, size_t numVertices) const
 {
+	part.reference = Kind();
 	const FacesAtVertices& facesAt = reference->facesAt;
 	IndexSet vertexSet(reference->vertices.size()), faceSet(reference->faces.size());
 	std::vector<uint32_t> frontier;
@@ -309,10 +315,10 @@ void StageRunner::GatherReference(DecimatorPart& part, size_t numFaces, size_t n
 	}
 	// a face comes with the first of its vertices to get here
 	std::vector<uint32_t> ring;
-	for (int i = 0; i < 3; ++i) {
+	for (unsigned i = 0; i < kReferenceRings; ++i) {
 		// (the ends of the edges that pass over its faces: the vertices alone,
 		// with a face each to come by)
-		if (i == 2)
+		if (i == kReferenceRings - 1)
 			for (size_t f = 0; f < numFaces; ++f)
 				for (const EdgeLists::Edge& edge : stage.through[part.faceId[f]]) {
 					Mark(edge.ra);
@@ -363,9 +369,7 @@ void StageRunner::GatherReference(DecimatorPart& part, size_t numFaces, size_t n
 			part.ownedNext[held] = part.ownedHead[i];
 			part.ownedHead[i] = held;
 		}
-	part.through.Reset(part.faceId.size());
-	if (numFaces == part.faceId.size())
-		TakeThrough(part, RefIndex);
+	TakeThrough(part, RefIndex);
 }
 
 // The mesh around a chunk, and the edges of its outline where that goes on.
@@ -400,7 +404,7 @@ void StageRunner::PutBack(Pass& pass)
 			PutVertices(pass, chunk.part);
 			PutFaces(pass, chunk.part, left);
 		} else {
-			numRefused += !chunk.bare;
+			numRefused += !chunk.run.bare;
 			for (const FIndex f : chunk.part.faceId)
 				left.push_back(stage.GetFace(f));
 		}

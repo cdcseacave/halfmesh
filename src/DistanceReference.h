@@ -69,8 +69,8 @@ class DistanceReference
 	typedef HalfMesh::Vertex Vertex;
 	typedef HalfMesh::Face Face;
 
-	// Takes the reference out of the part. One that comes without is its own:
-	// `refId` and `refIndex` are then set to say so.
+	// Takes the reference out of the part. For one that is its own `refId` and
+	// `refIndex` are set to say so.
 	explicit DistanceReference(DecimatorPart& part);
 	DistanceReference(const DistanceReference&) = delete;
 	DistanceReference& operator=(const DistanceReference&) = delete;

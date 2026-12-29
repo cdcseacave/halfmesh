@@ -13,6 +13,8 @@
 
 #include "DistanceBound.h"
 
+#include "HeldOutline.h"
+
 #include <cmath>
 #include <limits>
 
@@ -230,7 +232,7 @@ void DistanceBound::AdoptEdges(Adoption& run)
 				for (const Crossed& step : notes.steps)
 					run.passings.push_back({step.edge >> 1, step.edge & 1 ? Type(1) - step.along : step.along, step.gap, {face, opposite}});
 			}
-			if (!followed && !HoldInPieces(run.surface, ra, rb, true)) {
+			if (!followed && !HoldInPieces(run.surface, ra, rb)) {
 				run.Blame(ra);
 				run.Blame(rb);
 			}
@@ -259,13 +261,12 @@ bool DistanceBound::Follow(uint32_t ra, uint32_t rb, WalkNotes& notes)
 	const uint32_t from = holder[ra], to = holder[rb];
 	bool followed = false;
 	if (from & kOnVertex) {
-		// an edge of the part passes over no face, and one that leaves at the
-		// frozen outline lies in faces that are not the part's
-		const VIndex va = from & ~kOnVertex;
+		// an edge of the part passes over no face, and neither does one that
+		// leaves where it starts
 		if (to == kOutside) {
-			followed = Frozen(va);
+			followed = part.outline && part.outline->StaysClear(reference.mesh.vertices[ra], reference.mesh.vertices[rb], std::min(reference.tolerance[ra], reference.tolerance[rb]));
 		} else {
-			for (const VIndex neighbor : halfMesh.VAdjacentVertices(va))
+			for (const VIndex neighbor : halfMesh.VAdjacentVertices(from & ~kOnVertex))
 				followed = followed || neighbor == (to & ~kOnVertex);
 		}
 		if (followed)
@@ -313,98 +314,152 @@ static float DistanceToMesh(const TriangleBVH& mesh, const HalfMesh::Vertex& x0,
 }
 
 // An edge the walk does not follow to its end, against the faces themselves: a
-// piece of it lies within the tolerance of a face that both its ends are within
-// the tolerance of, and any other piece is cut in two. The edge goes on record at
-// each face that holds a piece.
-// `all`: every point has to be within the tolerance of some face, and the search
-// ends at the first that is not. Else what is beyond it is passed over.
-bool DistanceBound::HoldInPieces(PartSurface& surface, uint32_t ra, uint32_t rb, bool all, const TriangleBVH* mesh)
+// span of it lies within the tolerance of a face that both its ends are within
+// the tolerance of, and any other span is cut in two.
+struct DistanceBound::EdgeSpans
 {
-	constexpr float kNowhere = std::numeric_limits<float>::infinity();
 	struct Span
 	{
 		Vertex x0, x1;
 		FIndex face0, face1; // the nearest to its ends, NO_ID: none in reach
 		float distance0, distance1;
+
+		float Length() const { return (x1 - x0).norm(); }
+		Vertex Middle() const { return (x0 + x1) / Type(2); }
 	};
-	const float toleranceSq = std::min(reference.tolerance[ra], reference.tolerance[rb]);
-	if (!(toleranceSq > 0))
-		return false;
-	const float tolerance = std::sqrt(toleranceSq), within = PartSurface::Within(toleranceSq), known = tolerance * std::sqrt(measured.ratio);
-	const TriangleBVH& tree = surface.Tree(part);
-	const auto ToFace = [&](FIndex iF, const Vertex& x) { return iF == math::NO_ID ? kNowhere : std::sqrt(PartDistanceSq(iF, x)); };
-	const auto Holds = [&](const Span& span, FIndex iF, float distance) {
-		AddThrough(faceSlot[iF], ra, rb);
-		Stand(faceSlot[iF], distance, toleranceSq);
-		// what would raise the ratio may have a nearer face beyond the part
-		if (mesh && distance * distance > measured.ratio * toleranceSq)
-			distance = DistanceToMesh(*mesh, span.x0, span.x1, std::sqrt(measured.ratio * toleranceSq), distance);
-		measured.RaiseRatio(distance * distance, toleranceSq);
-	};
-	const Vertex& xa = reference.mesh.vertices[ra];
-	const Vertex& xb = reference.mesh.vertices[rb];
-	const auto Nearest = [&](const Vertex& x, float reach, FIndex hint) {
-		const TriangleBVH::NearestNeighbor nearest = tree.NearestPoint(x, reach, hint);
-		return nearest.IsValid() ? nearest.idxFace : FIndex(math::NO_ID);
-	};
-	const FIndex at0 = Nearest(xa, within, math::NO_ID), at1 = Nearest(xb, within, math::NO_ID);
-	const float smallest = std::max(kSmallestSpan * tolerance, kSmallestShare * (xb - xa).norm());
-	std::vector<Span> spans{{xa, xb, at0, at1, ToFace(at0, xa), ToFace(at1, xb)}};
-	unsigned cuts = 0;
-	bool whole = true;
-	while (!spans.empty()) {
-		const Span span = spans.back();
-		spans.pop_back();
-		const bool held0 = span.distance0 <= tolerance, held1 = span.distance1 <= tolerance;
-		const float length = (span.x1 - span.x0).norm();
-		// (what is only passed over is also reported: as near as is known of it)
-		const float near = all ? tolerance : std::max({std::min(known, tolerance), span.distance0, span.distance1});
-		if (held0 && held1) {
-			if (span.face0 == span.face1) {
-				Holds(span, span.face0, std::max(span.distance0, span.distance1));
-				continue;
-			}
-			const float across0 = ToFace(span.face0, span.x1);
-			if (across0 <= near) {
-				Holds(span, span.face0, std::max(span.distance0, across0));
-				continue;
-			}
-			const float across1 = ToFace(span.face1, span.x0);
-			if (across1 <= near) {
-				Holds(span, span.face1, std::max(span.distance1, across1));
-				continue;
-			}
-			const float reachable = (span.distance0 + span.distance1 + length) / 2;
-			if (reachable <= near) {
-				Holds(span, span.face0, reachable);
-				Holds(span, span.face1, reachable);
-				continue;
-			}
-		} else {
-			whole = false;
-		}
-		if (all && (!whole || ++cuts > kMostCuts))
+
+	EdgeSpans(DistanceBound& bound, PartSurface& surface, uint32_t ra, uint32_t rb) :
+	    bound(bound), tree(surface.Tree(bound.part)), ra(ra), rb(rb),
+	    toleranceSq(std::min(bound.reference.tolerance[ra], bound.reference.tolerance[rb])), tolerance(toleranceSq > 0 ? std::sqrt(toleranceSq) : 0.f), within(PartSurface::Within(std::max(toleranceSq, 0.f)))
+	{
+		const Vertex& xa = bound.reference.mesh.vertices[ra];
+		const Vertex& xb = bound.reference.mesh.vertices[rb];
+		const FIndex at0 = Nearest(xa, within, math::NO_ID), at1 = Nearest(xb, within, math::NO_ID);
+		spans.push_back({xa, xb, at0, at1, ToFace(at0, xa), ToFace(at1, xb)});
+	}
+
+	bool Next(Span& span)
+	{
+		if (spans.empty())
 			return false;
-		const Vertex middle = (span.x0 + span.x1) / Type(2);
-		if (!all && (!(length > smallest) || !Between(middle, span.x0, span.x1))) {
-			whole = false;
-			if (held0)
-				Holds(span, span.face0, span.distance0);
-			if (held1)
-				Holds(span, span.face1, span.distance1);
-			continue;
+		span = spans.back();
+		spans.pop_back();
+		return true;
+	}
+	bool Held(float distance) const { return distance <= tolerance; }
+
+	// Whether one face, or the two at its ends, are shown to hold a span of which
+	// both ends are held, no further from it than `near`. The edge goes on record
+	// there.
+	bool HeldByFaces(const Span& span, float near)
+	{
+		if (span.face0 == span.face1) {
+			Record(span, span.face0, std::max(span.distance0, span.distance1));
+			return true;
 		}
-		// (no face this near the middle: none is within the tolerance of the span)
-		const FIndex at = Nearest(middle, all ? within : within + length / 2, span.face0);
-		if (at == math::NO_ID) {
-			whole = false;
-			continue;
+		const float across0 = ToFace(span.face0, span.x1);
+		if (across0 <= near) {
+			Record(span, span.face0, std::max(span.distance0, across0));
+			return true;
 		}
+		const float across1 = ToFace(span.face1, span.x0);
+		if (across1 <= near) {
+			Record(span, span.face1, std::max(span.distance1, across1));
+			return true;
+		}
+		const float reachable = (span.distance0 + span.distance1 + span.Length()) / 2;
+		if (!(reachable <= near))
+			return false;
+		Record(span, span.face0, reachable);
+		Record(span, span.face1, reachable);
+		return true;
+	}
+
+	// The two halves of a span, for a face within `reach` of its middle; false
+	// when there is none.
+	bool Cut(const Span& span, float reach)
+	{
+		const Vertex middle = span.Middle();
+		const FIndex at = Nearest(middle, reach, span.face0);
+		if (at == math::NO_ID)
+			return false;
 		const float distance = ToFace(at, middle);
 		spans.push_back({span.x0, middle, span.face0, at, span.distance0, distance});
 		spans.push_back({middle, span.x1, at, span.face1, distance, span.distance1});
+		return true;
 	}
-	return whole;
+
+	void Record(const Span& span, FIndex iF, float distance)
+	{
+		const uint32_t slot = bound.faceSlot[iF];
+		bound.AddThrough(slot, ra, rb);
+		bound.Stand(slot, distance, toleranceSq);
+		// what would raise the ratio may have a nearer face beyond the part
+		const float ratio = bound.measured.ratio;
+		if (bound.part.outline && distance * distance > ratio * toleranceSq)
+			distance = DistanceToMesh(bound.part.outline->tree, span.x0, span.x1, std::sqrt(ratio * toleranceSq), distance);
+		bound.measured.RaiseRatio(distance * distance, toleranceSq);
+	}
+
+	DistanceBound& bound;
+	const TriangleBVH& tree;
+	const uint32_t ra, rb;
+	const float toleranceSq, tolerance, within;
+
+	private:
+	FIndex Nearest(const Vertex& x, float reach, FIndex hint) const
+	{
+		const TriangleBVH::NearestNeighbor nearest = tree.NearestPoint(x, reach, hint);
+		return nearest.IsValid() ? nearest.idxFace : FIndex(math::NO_ID);
+	}
+	float ToFace(FIndex iF, const Vertex& x) const { return iF == math::NO_ID ? std::numeric_limits<float>::infinity() : std::sqrt(bound.PartDistanceSq(iF, x)); }
+
+	std::vector<Span> spans;
+};
+
+// Whether every point of an edge is within the tolerance of some face; it is then
+// on record at each that holds a span. Ends at the first span that is not.
+bool DistanceBound::HoldInPieces(PartSurface& surface, uint32_t ra, uint32_t rb)
+{
+	EdgeSpans edge(*this, surface, ra, rb);
+	if (!(edge.toleranceSq > 0))
+		return false;
+	unsigned cuts = 0;
+	for (EdgeSpans::Span span; edge.Next(span);) {
+		if (!edge.Held(span.distance0) || !edge.Held(span.distance1))
+			return false;
+		if (edge.HeldByFaces(span, edge.tolerance))
+			continue;
+		if (++cuts > kMostCuts || !edge.Cut(span, edge.within))
+			return false;
+	}
+	return true;
+}
+
+// Puts an edge on record wherever a face is within the tolerance of it, the
+// nearest one for the distance to be told, and passes over the rest.
+void DistanceBound::RecordPieces(PartSurface& surface, uint32_t ra, uint32_t rb)
+{
+	EdgeSpans edge(*this, surface, ra, rb);
+	if (!(edge.toleranceSq > 0))
+		return;
+	const float known = std::min(edge.tolerance * std::sqrt(measured.ratio), edge.tolerance);
+	const float smallest = std::max(kSmallestSpan * edge.tolerance, kSmallestShare * (reference.mesh.vertices[rb] - reference.mesh.vertices[ra]).norm());
+	for (EdgeSpans::Span span; edge.Next(span);) {
+		const bool held0 = edge.Held(span.distance0), held1 = edge.Held(span.distance1);
+		if (held0 && held1 && edge.HeldByFaces(span, std::max({known, span.distance0, span.distance1})))
+			continue;
+		const float length = span.Length();
+		if (!(length > smallest) || !Between(span.Middle(), span.x0, span.x1)) {
+			if (held0)
+				edge.Record(span, span.face0, span.distance0);
+			if (held1)
+				edge.Record(span, span.face1, span.distance1);
+			continue;
+		}
+		// (no face this near the middle: none is within the tolerance of the span)
+		edge.Cut(span, edge.within + length / 2);
+	}
 }
 
 // Part to reference, the edges, each once.
@@ -506,21 +561,21 @@ bool DistanceBound::MeasureFace(const Adoption& run, FIndex iF, Measure& measure
 	const uint32_t slot = faceSlot[iF];
 	if (!part.options.wholeFaces && !Open(face[0]) && !Open(face[1]) && !Open(face[2]))
 		return true;
-	pieces.resize(1);
+	Piece piece;
 	for (int c = 0; c < 3; ++c) {
-		pieces[0].x[c] = vertices[face[c]];
-		pieces[0].hit[c] = run.hits[face[c]];
+		piece.x[c] = vertices[face[c]];
+		piece.hit[c] = run.hits[face[c]];
 	}
 	if (part.options.wholeFaces) {
 		seeds.clear();
 		for (uint32_t r = ownedHead[slot]; r != math::NO_ID; r = ownedNext[r])
 			seeds.push_back(r);
-		return WholeWithin(faceError[slot], least[slot], faceError[slot], measure);
+		return WholeWithin(piece, seeds, faceError[slot], least[slot], faceError[slot], measure);
 	}
 	const Vertex normal = (vertices[face[1]] - vertices[face[0]]).cross(vertices[face[2]] - vertices[face[0]]);
 	const Type length = normal.norm();
 	const Vertex unit = length > 0 ? Vertex(normal / length) : Vertex(Vertex::Zero());
-	if (!Turned(unit))
+	if (!Turned(piece, unit))
 		return true;
 	bool ends = false;
 	for (uint32_t r = ownedHead[slot]; r != math::NO_ID && !ends; r = ownedNext[r])
@@ -531,9 +586,9 @@ bool DistanceBound::MeasureFace(const Adoption& run, FIndex iF, Measure& measure
 		Side beside;
 		if (Across(halfMesh.FHalfEdgeNth(iF, c), beside))
 			for (uint32_t r = ownedHead[beside.slot]; r != math::NO_ID && !ends; r = ownedNext[r])
-				ends = Over(pieces[0].x, unit, reference.mesh.vertices[r]) && reference.OnOpenEdge(r);
+				ends = Over(piece.x, unit, reference.mesh.vertices[r]) && reference.OnOpenEdge(r);
 	}
-	return TurnedWithin(ends, measure);
+	return TurnedWithin(piece, ends, measure);
 }
 
 // the reference vertices at a face, and those at a vertex
@@ -557,7 +612,7 @@ void DistanceBound::BlameAround(Adoption& run, VIndex v) const
 			run.Blame(reference.mesh.faces[nearest.idxFace][c]);
 }
 
-void DistanceBound::RecordEdges(const TriangleBVH* mesh)
+void DistanceBound::RecordEdges(OutlineExits& exits)
 {
 	ForgetCandidate();
 	measured.ratio = part.maxRatio;
@@ -578,7 +633,7 @@ void DistanceBound::RecordEdges(const TriangleBVH* mesh)
 			// leaves.
 			notes.share = std::clamp(measured.ratio, kLeastShare, 1.f);
 			if (holder[ra] == kOutside || !FollowOnce(ra, rb, notes)) {
-				HoldInPieces(surface, ra, rb, false, mesh);
+				RecordPieces(surface, ra, rb);
 				if (holder[ra] == kOutside || holder[rb] != kOutside)
 					continue;
 				const Measure before = measured;
@@ -592,9 +647,6 @@ void DistanceBound::RecordEdges(const TriangleBVH* mesh)
 				exits.emplace(EdgeKey(part.RefName(ra), part.RefName(rb)), notes.exit);
 		}
 	RaiseTo(part.maxRatio, measured.ratio);
-#ifdef HALFMESH_TEST_HOOKS
-	part.counters.numOutlineExits = exits.size();
-#endif
 }
 
 } // namespace detail

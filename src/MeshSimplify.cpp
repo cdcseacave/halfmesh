@@ -499,21 +499,12 @@ bool Mesh::Accepts(const SimplifyParams& params, const char* caller) const
 		return false;
 	};
 	const auto Fits = [this](size_t size) { return size == 0 || size == vertices.size(); };
-	const bool distance = params.bound == ErrorBound::Distance;
 	if (!Fits(params.vertexMaxError.size()) || !Fits(params.vertexError.size()) || !Fits(params.locked.size()) || !Fits(params.lockBoundaryMask.size()))
 		return Refuse("a per-vertex argument does not have one entry for each vertex");
 	if (!(params.target > 0))
 		return Refuse("the target is not a face count or a fraction");
-	if (params.vertexMaxError.empty() && (distance || !params.vertexError.empty()))
-		return Refuse("the distance bound and vertexError need vertexMaxError");
-	if (distance && !params.vertexError.empty())
-		return Refuse("vertexError belongs to the quadric bound; give a later pass under the distance bound the first input as its reference");
-	if (distance && params.maxStep > 0)
-		return Refuse("maxStep limits a collapse of the quadric bound; the distance bound already bounds the distance");
-	if (!distance && params.wholeFaces)
-		return Refuse("wholeFaces belongs to the distance bound");
-	if (params.reference.Given() && !(distance && params.reference.Valid()))
-		return Refuse("a reference needs its vertices, its faces with every index inside them, one finite bound per reference vertex with at least one of them positive, and the distance bound");
+	if (const char* conflict = params.Conflict())
+		return Refuse(conflict);
 	return true;
 }
 

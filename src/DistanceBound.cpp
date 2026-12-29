@@ -370,12 +370,12 @@ bool DistanceBound::CertifyFace(FanFace& entry, bool survivorOpen)
 		open = open || (v != math::NO_ID && Open(v));
 	if (!open && !part.options.wholeFaces)
 		return true;
-	pieces.resize(1);
+	Piece face;
 	for (int c = 0; c < 3; ++c) {
-		pieces[0].x[c] = entry.corner[c];
+		face.x[c] = entry.corner[c];
 		if (entry.ids[c] == math::NO_ID)
-			pieces[0].hit[c] = survivorHit;
-		else if (!VertexHit(entry.ids[c], pieces[0].hit[c], measured))
+			face.hit[c] = survivorHit;
+		else if (!VertexHit(entry.ids[c], face.hit[c], measured))
 			return false;
 	}
 	if (part.options.wholeFaces) {
@@ -393,20 +393,20 @@ bool DistanceBound::CertifyFace(FanFace& entry, bool survivorOpen)
 			}
 		// how far its inside is, is its own; the limits go for the candidate
 		Measure whole;
-		if (!WholeWithin(known, smallest, std::max(entry.error, known), whole))
+		if (!WholeWithin(face, seeds, known, smallest, std::max(entry.error, known), whole))
 			return false;
 		RaiseTo(entry.error, whole.most);
 		measured.JoinLimits(whole);
 		return true;
 	}
-	if (!Turned(entry.normal))
+	if (!Turned(face, entry.normal))
 		return true;
 	bool ends = false;
 	for (size_t i = 0; i < points.size() && !ends; ++i)
 		ends = (points[i].owner == entry.fanIndex || Over(entry.corner, entry.normal, reference.mesh.vertices[points[i].ref])) && reference.OnOpenEdge(points[i].ref);
 	for (size_t i = 0; i < passes.size() && !ends; ++i)
 		ends = passes[i].slot == entry.slot && reference.OnOpenEdge(passes[i].ra) && reference.OnOpenEdge(passes[i].rb);
-	return TurnedWithin(ends, measured);
+	return TurnedWithin(face, ends, measured);
 }
 
 void DistanceBound::Commit()
@@ -595,12 +595,13 @@ bool DistanceBound::SegmentWithin(const Vertex& from, const Hit& hitFrom, const 
 bool DistanceBound::TriangleWithinForTest(const Vertex corners[3])
 {
 	Measure measure;
-	pieces.resize(1);
+	Piece face;
 	for (int c = 0; c < 3; ++c) {
-		pieces[0].x[c] = corners[c];
-		if (!Query(corners[c], math::NO_ID, pieces[0].hit[c], measure))
+		face.x[c] = corners[c];
+		if (!Query(corners[c], math::NO_ID, face.hit[c], measure))
 			return false;
 	}
+	pieces.assign(1, face);
 	return PiecesWithin(measure);
 }
 

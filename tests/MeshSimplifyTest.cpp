@@ -1920,6 +1920,154 @@ static Mesh MeshOf(const SimplifyArraysResult& result)
 	return mesh;
 }
 
+// A grid of nx by ny cells over a rectangle, its inside vertices moved about and
+// its cells cut either way.
+static Mesh ScatteredGrid(unsigned nx, unsigned ny, float width, float depth, std::mt19937& rng)
+{
+	std::uniform_real_distribution<float> shift(-0.35f, 0.35f);
+	Mesh mesh;
+	for (unsigned j = 0; j <= ny; ++j)
+		for (unsigned i = 0; i <= nx; ++i) {
+			const float x = i + (i > 0 && i < nx ? shift(rng) : 0.f), y = j + (j > 0 && j < ny ? shift(rng) : 0.f);
+			mesh.vertices.emplace_back(x * width / nx, y * depth / ny, 0.f);
+		}
+	for (unsigned j = 0; j < ny; ++j)
+		for (unsigned i = 0; i < nx; ++i) {
+			const unsigned a = j * (nx + 1) + i, b = a + 1, c = a + nx + 1, d = c + 1;
+			if (rng() & 1) {
+				mesh.faces.emplace_back(a, b, c);
+				mesh.faces.emplace_back(b, d, c);
+			} else {
+				mesh.faces.emplace_back(a, b, d);
+				mesh.faces.emplace_back(a, d, c);
+			}
+		}
+	return mesh;
+}
+
+// The ridge of a thin roof is one edge of the reference, from the held outline of
+// the mesh, or from next to it, over the mesh and out at its other end: it does
+// not count as gone where it starts.
+TEST(SimplifyDistance, AnEdgeOfTheReferenceLeavesOnlyWhereItIsGoneForGood)
+{
+	const std::vector<Mesh::Vertex> refVertices{{0, -0.15f, 0}, {0, 0, 1}, {0, 0.15f, 0}, {10, -0.15f, 0}, {10, 0, 1}, {10, 0.15f, 0}};
+	const std::vector<Mesh::Face> refFaces{{0, 3, 4}, {0, 4, 1}, {1, 4, 5}, {1, 5, 2}};
+	const float tolerance = 0.2f;
+	const std::vector<float> refBound(refVertices.size(), tolerance * tolerance);
+	for (const float from : {0.f, -0.1f}) {
+		SCOPED_TRACE(from);
+		Mesh input = corpus::GridPlane(24);
+		for (Mesh::Vertex& v : input.vertices)
+			v = Mesh::Vertex(from + (6 - from) * v.x() / 24, 0.15f * (v.y() / 12 - 1), 1 - std::abs(v.y() / 12 - 1));
+		const std::vector<float> bound(input.vertices.size(), tolerance * tolerance);
+		SimplifyParams params;
+		params.vertexMaxError = bound;
+		params.bound = ErrorBound::Distance;
+		params.reference = {refVertices, refFaces, refBound};
+		params.lockBoundary = true;
+		params.maxNormalChange = 0; // the distance alone keeps the ridge
+		params.minAngle = 0;
+		params.checkEdgeRecordsForTest = true;
+		const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		EXPECT_LT(output.faces.size(), input.faces.size() / 2);
+		EXPECT_EQ(output.numEdgePointsAdrift, 0u);
+		const Mesh mesh = MeshOf(output);
+		const TriangleBVH bvh(mesh);
+		for (int i = 0; i <= 60; ++i)
+			EXPECT_LE(bvh.NearestPoint(Mesh::Vertex(i * 0.1f, 0, 1)).dist, tolerance * 1.001f) << i;
+	}
+}
+
+// Edges of the reference longer than the faces of the mesh pass over many of them,
+// from part to part: all of each is held.
+TEST(SimplifyPartitioned, TheEdgesOfACoarserReferenceAreHeldFromPartToPart)
+{
+	for (const uint32_t seed : {3u, 7u}) {
+		SCOPED_TRACE(seed);
+		std::mt19937 rng(seed);
+		Mesh reference = ScatteredGrid(16, 32, 20, 20, rng), input = ScatteredGrid(64, 64, 20, 20, rng);
+		for (Mesh::Vertex& v : reference.vertices)
+			v.z() = 0.6f * std::sin(1.3f * v.x()) * std::cos(v.y());
+		const TriangleBVH surface(reference);
+		for (Mesh::Vertex& v : input.vertices)
+			v.z() = 10 - surface.IntersectedPoint(Eigen::ParametrizedLine<float, 3>(Mesh::Vertex(v.x(), v.y(), 10), Mesh::Vertex(0, 0, -1))).dist;
+		const float tolerance = 0.2f;
+		const std::vector<float> bound(input.vertices.size(), tolerance * tolerance), refBound(reference.vertices.size(), tolerance * tolerance);
+		SimplifyParams params;
+		params.vertexMaxError = bound;
+		params.bound = ErrorBound::Distance;
+		params.reference = {reference.vertices, reference.faces, refBound};
+		params.lockBoundary = true;
+		params.partFaces = 300;
+		params.checkEdgeRecordsForTest = true;
+		const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		EXPECT_GT(output.numChunks, 1u);
+		EXPECT_LT(output.faces.size(), input.faces.size() * 3 / 4);
+		EXPECT_EQ(output.numEdgePointsAdrift, 0u);
+		EXPECT_LE(output.maxError, 1.f);
+		EXPECT_LE(LargestDeviation(MeshOf(output), reference), tolerance * 1.001);
+	}
+}
+
+// With wholeFaces a face in a part is held to the reference all over, also where
+// the reference has holes under it.
+TEST(SimplifyPartitioned, WholeFacesHoldAgainstAReferenceInParts)
+{
+	for (const uint32_t seed : {0u, 1u}) {
+		SCOPED_TRACE(seed);
+		std::mt19937 rng(seed);
+		std::uniform_real_distribution<float> place(0, 60);
+		const unsigned n = 120;
+		Mesh reference = corpus::GridPlane(n);
+		std::vector<Mesh::Vertex> holes(40);
+		for (Mesh::Vertex& hole : holes)
+			hole = Mesh::Vertex(place(rng), place(rng), 0);
+		for (Mesh::Vertex& v : reference.vertices)
+			v = Mesh::Vertex(v.x() / 2, v.y() / 2, 0);
+		std::erase_if(reference.faces, [&](const Mesh::Face& face) {
+			return std::any_of(holes.begin(), holes.end(), [&](const Mesh::Vertex& hole) {
+				for (int c = 0; c < 3; ++c)
+					if ((reference.vertices[face[c]] - hole).norm() < 0.95f)
+						return true;
+				return false;
+			});
+		});
+		const Mesh input = ScatteredGrid(15, 60, 60, 60, rng);
+		const float tolerance = 1;
+		const std::vector<float> bound(input.vertices.size(), tolerance), refBound(reference.vertices.size(), tolerance);
+		SimplifyParams params;
+		params.vertexMaxError = bound;
+		params.bound = ErrorBound::Distance;
+		params.wholeFaces = true;
+		params.reference = {reference.vertices, reference.faces, refBound};
+		params.partFaces = 300;
+		const Mesh mesh = MeshOf(SimplifyArrays(input.vertices, input.faces, params));
+		EXPECT_LT(mesh.faces.size(), input.faces.size() / 2);
+		// the faces that are new, all over
+		std::set<std::array<float, 9>> given;
+		const auto KeyOf = [](const Mesh& of, const Mesh::Face& face) {
+			std::array<float, 9> key;
+			for (int c = 0; c < 3; ++c)
+				for (int axis = 0; axis < 3; ++axis)
+					key[3 * c + axis] = of.vertices[face[c]][axis];
+			return key;
+		};
+		for (const Mesh::Face& face : input.faces)
+			for (int c = 0; c < 3; ++c)
+				given.insert(KeyOf(input, Mesh::Face(face[c], face[(c + 1) % 3], face[(c + 2) % 3])));
+		const TriangleBVH surface(reference);
+		float most = 0;
+		for (const Mesh::Face& face : mesh.faces) {
+			if (given.count(KeyOf(mesh, face)))
+				continue;
+			for (int i = 1; i < 20; ++i)
+				for (int j = 1; i + j < 20; ++j)
+					most = std::max(most, surface.NearestPoint((mesh.vertices[face[0]] * float(20 - i - j) + mesh.vertices[face[1]] * float(i) + mesh.vertices[face[2]] * float(j)) / 20.f).dist);
+		}
+		EXPECT_LE(most, tolerance * 1.001f);
+	}
+}
+
 // With a reference there are two bounds at a place, that of the mesh and that of
 // the reference under it: the smaller one holds. A triangle of the reference may
 // be larger than the mesh.
@@ -2918,6 +3066,22 @@ TEST(DecimatePiece, TheFillOfAHoleJoinsTheReference)
 	EXPECT_LE(result.maxError, 1.f);
 	EXPECT_TRUE(finished.BuildHalfEdges());
 	EXPECT_TRUE(finished.ValidateHalfMesh());
+	// a bound on the rim that locks its vertex, or is no limit, is one to the fill too
+	const size_t rim = std::min_element(joined.vertices.begin(), joined.vertices.end(), [](const Mesh::Vertex& a, const Mesh::Vertex& b) {
+		                   return (a - Mesh::Vertex(0.5f, 0.5f, a.z())).norm() < (b - Mesh::Vertex(0.5f, 0.5f, b.z())).norm();
+	                   })
+	                   - joined.vertices.begin();
+	for (const float value : {0.f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+		SCOPED_TRACE(value);
+		std::vector<float> uneven = full;
+		uneven[rim] = value;
+		params.simplify.vertexMaxError = uneven;
+		Mesh taken = joined;
+		taken.DecimatePiece(params, &result);
+		EXPECT_EQ(result.holesClosed, 1u);
+		EXPECT_LT(taken.faces.size(), joined.faces.size());
+		EXPECT_LE(DeviationFrom(whole, taken).vertices, std::sqrt(boundSq) * 1.001);
+	}
 }
 
 // An option of the one bound is refused with the other, where it would do

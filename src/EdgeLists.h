@@ -55,6 +55,14 @@ class EdgeLists
 		    pool(pool), head(head) {}
 		Iterator begin() const { return Iterator(pool, head); }
 		Iterator end() const { return Iterator(pool, math::NO_ID); }
+		// the edge between two vertices, in either order
+		bool Has(uint32_t a, uint32_t b) const
+		{
+			for (const Edge& edge : *this)
+				if ((edge.ra == a && edge.rb == b) || (edge.ra == b && edge.rb == a))
+					return true;
+			return false;
+		}
 
 		private:
 		const std::vector<Edge>& pool;

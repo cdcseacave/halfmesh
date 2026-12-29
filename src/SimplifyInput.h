@@ -45,7 +45,8 @@ struct SimplifyInput
 	std::vector<float> spent;
 	// Squared. Distance bound: what the distance around each vertex is held to.
 	// With `spent`: what that leaves of each bound, below zero for a vertex its
-	// bound locks. Empty: the bound itself.
+	// bound locks. Empty: the bound itself, or with `external` what CallerReference
+	// has.
 	std::vector<float> tolerance;
 
 	// the caller's vertex or face behind one of the working input
@@ -61,7 +62,8 @@ struct SimplifyInput
 	std::vector<uint8_t> OpenVertices() const;
 
 	void SetOptions(DecimatorPart& part) const;
-	// the options, and every row of the vertices that `vertexId` names
+	// The options, and every row of the vertices that `vertexId` names; not for
+	// `external`, where a part is cut from a Stage.
 	void SetVertices(DecimatorPart& part) const;
 };
 

@@ -11,6 +11,7 @@
 // every edge of its reference. Library-internal header.
 #pragma once
 
+#include "HeldOutline.h"
 #include "SimplifyInput.h"
 
 namespace halfmesh {
@@ -28,11 +29,10 @@ struct EdgeRecords
 	std::span<const VIndex> on;
 	std::span<const uint32_t> ownedHead, ownedNext;
 	const EdgeLists& through;
-	// Not empty: the mesh as it came, for a reference that goes on beyond it.
-	// Neither an edge with an end nothing holds nor a point this mesh was not
-	// within the tolerance of is then to be answered for.
-	std::span<const Vertex> givenVertices{};
-	std::span<const Face> givenFaces{};
+	// for a reference that goes on beyond the mesh: that mesh as it came. A point
+	// it was not within the tolerance of is not to be answered for, nor one that
+	// what never moves is within the tolerance of.
+	const HeldOutline* outline{nullptr};
 };
 
 // SimplifyArraysResult::numEdgePointsAdrift

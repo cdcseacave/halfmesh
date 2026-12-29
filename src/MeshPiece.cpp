@@ -112,7 +112,7 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 		if (origin != NO_ID && origin >= numInput)
 			origin = NO_ID; // a fill vertex stands for no input vertex
 	// The reference has the holes that were closed here: their fills join it,
-	// each vertex with the bound it has.
+	// each vertex with the bound it has, which in a reference is finite.
 	std::vector<Vertex> refVertices;
 	std::vector<Face> refFaces;
 	std::vector<float> refBounds;
@@ -130,7 +130,7 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 				if (slot == NO_ID) {
 					slot = static_cast<VIndex>(refVertices.size());
 					refVertices.push_back(vertices[face[c]]);
-					refBounds.push_back(bounds[face[c]]);
+					refBounds.push_back(bounds[face[c]] > 0 ? std::min(bounds[face[c]], std::numeric_limits<float>::max()) : 0.f);
 				}
 				face[c] = slot;
 			}

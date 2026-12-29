@@ -42,7 +42,7 @@ class CallerReference
 	// when it is further than that.
 	std::vector<uint32_t> on, under;
 	std::vector<float> toleranceAt;
-	// The lists of a part, DecimatorPart::Record::Vertices, in the ids of the
+	// The lists of the faces of the mesh, DecimatorPart::ownedHead, in the ids of the
 	// reference: each vertex of it goes to the vertex of the mesh that sits on it, or
 	// to the nearest face when that is within its tolerance; any other is held by
 	// nothing, like one beyond the outline of a piece.
@@ -62,10 +62,6 @@ class CallerReference
 	// outline of a piece cut from a larger mesh, which the reference goes on beyond.
 	std::vector<uint8_t> frozen;
 
-	// Gives the part, which is the whole mesh, these rows and what of the reference
-	// is near; no face where nothing is.
-	void SetPart(DecimatorPart& part) const;
-
 	private:
 	// per vertex of the reference, the face of the mesh nearest to it, NO_ID when
 	// that is beyond the tolerance; and the distances of `holder` and `under`
@@ -77,7 +73,6 @@ class CallerReference
 	void FindNearest(BS::light_thread_pool& pool, Nearest& nearest);
 	void TakeSmallerBounds(Nearest& nearest);
 	void ListHeld(const Nearest& nearest);
-	std::vector<uint32_t> CutNear(DecimatorPart& part) const;
 
 	const SimplifyInput& input;
 };

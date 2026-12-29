@@ -403,6 +403,7 @@ TEST(InternalsTest, AnUnmeasuredPartIsMeasuredAgainstItsReference)
 		halfmesh::detail::DecimatorPart part = GridPart(n, tolerance * tolerance);
 		part.options.distance = true;
 		part.record = halfmesh::detail::DecimatorPart::Record::None;
+		part.reference = halfmesh::detail::DecimatorPart::Reference::Ancestor;
 		part.refVertices = part.vertices;
 		part.refVertices[lifted].z() = height;
 		part.refFaces = part.faces;

@@ -61,7 +61,6 @@ size_t EdgePointsAdrift(const EdgeRecords& records)
 	std::sort(edges.begin(), edges.end());
 	edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
 
-	const bool goesBeyond = !records.givenFaces.empty();
 	size_t adrift = 0;
 	std::vector<FIndex> cover;
 	for (const uint64_t edge : edges) {
@@ -69,19 +68,17 @@ size_t EdgePointsAdrift(const EdgeRecords& records)
 		if (!(std::min(records.refTolerance[ends[0]], records.refTolerance[ends[1]]) > 0))
 			continue;
 		cover.clear();
-		bool held = true;
 		for (const VIndex end : ends) {
-			held = held && (holder[end] != NO_ID || sits[end] != NO_ID);
 			if (holder[end] != NO_ID)
 				cover.push_back(holder[end]);
 			if (sits[end] != NO_ID)
 				cover.insert(cover.end(), facesAt[sits[end]].begin(), facesAt[sits[end]].end());
 		}
-		if (goesBeyond && !held)
-			continue;
 		for (auto at = std::lower_bound(throughs.begin(), throughs.end(), std::pair<uint64_t, FIndex>(edge, 0)); at != throughs.end() && at->first == edge; ++at)
 			cover.push_back(at->second);
 		const Vertex &a = records.refVertices[ends[0]], &b = records.refVertices[ends[1]];
+		// (what the kernel asks of the whole edge, less what the samples are allowed)
+		const float askedSq = std::min(records.refTolerance[ends[0]], records.refTolerance[ends[1]]) / kSlack;
 		const float reachA = std::sqrt(records.refTolerance[ends[0]]), reachB = std::sqrt(records.refTolerance[ends[1]]);
 		for (int i = 0; i <= kPieces; ++i) {
 			const Vertex point = a + (b - a) * (Type(i) / kPieces);
@@ -89,9 +86,7 @@ size_t EdgePointsAdrift(const EdgeRecords& records)
 			const float reach = reachA + (reachB - reachA) * (float(i) / kPieces);
 			const float mostSq = reach * reach * kSlack;
 			const bool covered = std::any_of(cover.begin(), cover.end(), [&](FIndex f) { return Within(records.vertices, records.faces[f], point, mostSq); });
-			if (covered)
-				continue;
-			adrift += !goesBeyond || std::any_of(records.givenFaces.begin(), records.givenFaces.end(), [&](const Face& face) { return Within(records.givenVertices, face, point, mostSq); });
+			adrift += !covered && !(records.outline && records.outline->StaysClear(point, point, askedSq));
 		}
 	}
 	return adrift;

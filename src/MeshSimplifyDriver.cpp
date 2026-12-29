@@ -11,7 +11,6 @@
 // kernel on the whole mesh (Decimator.h) or one per part of a large one
 // (SimplifyParts.h), and the output in the caller's terms.
 
-#include "CallerReference.h"
 #include "DecimatePart.h"
 #include "SimplifyInput.h"
 #include "SimplifyParts.h"
@@ -52,7 +51,7 @@ double SecondsSince(std::chrono::steady_clock::time_point start)
 	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-// One kernel on the whole mesh.
+// One kernel on the whole mesh, for a run without a reference of the caller's.
 SimplifiedMesh SimplifyWhole(const SimplifyInput& input, size_t targetFaces, SimplifyArraysResult& result)
 {
 	DecimatorPart part;
@@ -63,23 +62,9 @@ SimplifiedMesh SimplifyWhole(const SimplifyInput& input, size_t targetFaces, Sim
 	std::iota(part.vertexId.begin(), part.vertexId.end(), 0u);
 	part.options.targetFaces = targetFaces;
 	input.SetVertices(part);
-	if (input.external) {
-		BS::light_thread_pool pool(input.params.threads);
-		CallerReference(input, pool).SetPart(part);
-	}
-#ifdef HALFMESH_TEST_HOOKS
-	const bool checks = input.distance && input.params.checkEdgeRecordsForTest;
-	// (the kernel takes the reference of the part)
-	const DecimatorPart before = checks && input.external ? part : DecimatorPart();
-#endif
-	PartRun run;
-	if (input.external && part.refFaces.empty()) {
-		part.moved.resize(part.vertices.size(), 0); // the reference is nowhere near: the mesh stays as it is
-	} else {
-		run = DecimatePart(part);
-		if (!run.decimated)
-			REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
-	}
+	const PartRun run = DecimatePart(part);
+	if (!run.decimated)
+		REPORT_WARNING("Simplify: the half-edge structure refused the mesh; nothing decimated");
 	CountRun(part, run, result);
 	SimplifiedMesh mesh;
 	mesh.vertices = std::move(part.vertices);
@@ -93,18 +78,8 @@ SimplifiedMesh SimplifyWhole(const SimplifyInput& input, size_t targetFaces, Sim
 	mesh.error = std::move(part.error);
 	mesh.faceError = std::move(part.faceError);
 #ifdef HALFMESH_TEST_HOOKS
-	if (checks) {
-		EdgeRecords records{.refVertices = input.vertices, .refFaces = input.faces, .refTolerance = input.tolerance, .vertices = mesh.vertices, .faces = mesh.faces, .on = mesh.origin, .ownedHead = part.ownedHead, .ownedNext = part.ownedNext, .through = part.through};
-		if (input.external) {
-			records.refVertices = before.refVertices;
-			records.refFaces = before.refFaces;
-			records.refTolerance = before.refTolerance;
-			records.on = part.refIndex;
-			records.givenVertices = input.vertices;
-			records.givenFaces = input.faces;
-		}
-		result.numEdgePointsAdrift = EdgePointsAdrift(records);
-	}
+	if (input.distance && input.params.checkEdgeRecordsForTest)
+		result.numEdgePointsAdrift = EdgePointsAdrift({.refVertices = input.vertices, .refFaces = input.faces, .refTolerance = input.tolerance, .vertices = mesh.vertices, .faces = mesh.faces, .on = mesh.origin, .ownedHead = part.ownedHead, .ownedNext = part.ownedNext, .through = part.through});
 #endif
 	return mesh;
 }
@@ -184,6 +159,22 @@ bool SimplifyReference::Valid() const
 	return numVertices > 0 && !faces.empty() && maxError.size() == numVertices && std::all_of(maxError.begin(), maxError.end(), [](float bound) { return std::isfinite(bound); }) && std::any_of(maxError.begin(), maxError.end(), [](float bound) { return bound > 0; }) && std::all_of(faces.begin(), faces.end(), [numVertices](const Face& face) { return face[0] < numVertices && face[1] < numVertices && face[2] < numVertices; });
 }
 
+const char* SimplifyParams::Conflict() const
+{
+	const bool distance = bound == ErrorBound::Distance;
+	if (vertexMaxError.empty() && (distance || !vertexError.empty()))
+		return "the distance bound and vertexError need vertexMaxError";
+	if (distance && !vertexError.empty())
+		return "vertexError belongs to the quadric bound; give a later pass under the distance bound the first input as its reference";
+	if (distance && maxStep > 0)
+		return "maxStep limits a collapse of the quadric bound; the distance bound already bounds the distance";
+	if (!distance && wholeFaces)
+		return "wholeFaces belongs to the distance bound";
+	if (reference.Given() && !(distance && reference.Valid()))
+		return "a reference needs its vertices, its faces with every index inside them, one finite bound per reference vertex with at least one of them positive, and the distance bound";
+	return nullptr;
+}
+
 SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<const Face> faces, const SimplifyParams& params)
 {
 	SimplifyArraysResult result;
@@ -192,9 +183,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<
 	ASSERT(!hasBound || params.vertexMaxError.size() == vertices.size());
 	ASSERT(params.locked.empty() || params.locked.size() == vertices.size());
 	ASSERT(params.lockBoundaryMask.empty() || params.lockBoundaryMask.size() == vertices.size());
-	ASSERT(params.vertexError.empty() || (hasBound && params.bound == ErrorBound::Quadric && params.vertexError.size() == vertices.size()));
-	ASSERT(params.bound == ErrorBound::Quadric || hasBound);
-	ASSERT(!params.reference.Given() || (params.bound == ErrorBound::Distance && params.reference.Valid()));
+	ASSERT(params.vertexError.empty() || params.vertexError.size() == vertices.size());
+	ASSERT(!params.Conflict());
 	if (faces.empty() || (!hasBound && params.target == 1.f)) {
 		result.unchanged = true;
 		return result;
@@ -231,7 +221,9 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<
 	if (numFaces <= targetFaces && !measures)
 		mesh = TakeRepaired(input, repaired);
 	else if (params.target == 1.f && numFaces >= size_t(partFaces) * kMinParts)
-		mesh = SimplifyInParts(input, partFaces, start, result, report);
+		mesh = SimplifyInParts(input, partFaces, targetFaces, start, result, report);
+	else if (input.external)
+		mesh = SimplifyInParts(input, 0, targetFaces, start, result, report);
 	else
 		mesh = SimplifyWhole(input, targetFaces, result);
 	WriteResult(input, std::move(mesh), result);

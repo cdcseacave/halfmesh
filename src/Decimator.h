@@ -25,6 +25,8 @@
 namespace halfmesh {
 namespace detail {
 
+class HeldOutline;
+
 // in a list of who holds each vertex of a reference: a vertex sits on it, by its
 // index; else a face holds it, or with NO_ID nobody
 inline constexpr uint32_t kOnVertex = 0x80000000u;
@@ -154,9 +156,20 @@ struct DecimatorPart
 	std::vector<float> spent;
 
 	// The rows of the distance bound, Options::distance.
-	// The reference, with its own indices. Left empty, the part's input is its
-	// own reference: `refTolerance` then has one entry per vertex of the part,
-	// and `refId` returns the caller's id of each.
+	// What the part is measured against.
+	enum class Reference : uint8_t {
+		// itself, as it comes: `refTolerance` has one entry per vertex of the part,
+		// `refId` returns the caller's id of each, and the rest is not read
+		Input,
+		// the surface the part descends from, in the rows below. Its faces were
+		// measured against that: `faceError` bounds their sides as well.
+		Ancestor,
+		// a surface of the caller's, in the rows below: nothing tells how far the
+		// sides of the faces that came in are from it
+		Caller
+	};
+	Reference reference{Reference::Input};
+	// The reference, with its own indices; no face when nothing of it is near.
 	// With `shared` set none of them is read, nor `ownedNext`: the reference
 	// is that one, and `refIndex` and `ownedHead` are in its indices.
 	const SharedReference* shared{nullptr};
@@ -191,8 +204,6 @@ struct DecimatorPart
 	// the outline with the reference edge on record on both sides, where the
 	// faces beyond held the rest of it; with no such edge, a point both
 	// holders of its ends reached. An edge with neither is not handed over.
-	// Without `around` a frozen edge of the outline is one the caller's mesh
-	// goes on behind, and any such edge is handed over there.
 	struct OutlineEdge
 	{
 		uint32_t a, b; // its vertices, a < b
@@ -200,19 +211,13 @@ struct DecimatorPart
 	};
 	const Surroundings* around{nullptr};
 	std::vector<OutlineEdge> outlineEdges;
-	// In, distance bound: what the rows say of how the part lies against its
-	// reference.
+	// In, for RecordEdges(): the mesh this is a piece of, or all of.
+	const HeldOutline* outline{nullptr};
+	// In, distance bound: whether the rows say how the part lies against its
+	// reference. Always so for one that is its own.
 	enum class Record : uint8_t {
-		// all there is: the part is its own reference, or an earlier run of the
-		// kernel left the rows
 		Whole,
-		// `ownedHead`, `ownedNext` and in `faceError` how far what they list is from
-		// each face, and nothing of how far a face is from the reference or of the
-		// edges that pass over it. Before any collapse each reference edge is
-		// followed once and goes on record at the faces it passes over, or, where
-		// it is not followed to its end, at every face that holds a piece of it.
-		Vertices,
-		// none of the rows. Before any collapse each reference vertex without a
+		// None of them. Before any collapse each reference vertex without a
 		// vertex on it goes to the nearest face, and the part is measured whole
 		// against the reference, the way a collapse measures the faces it changes.
 		// Where that finds the two further apart than the tolerance, or cannot
@@ -243,11 +248,13 @@ struct DecimatorPart
 // hold, or with `offending` when the part is not within the tolerance.
 bool Decimate(DecimatorPart& part);
 
-// What Decimate() does with a part of Record::Vertices before its first collapse,
-// and no more: its edges go on record, with what they measure in `faceError` and
-// `maxRatio`, that to the nearest face of the whole `mesh`, and in `exits` where
-// they leave. False when the structure refuses it.
-bool RecordEdges(DecimatorPart& part, const TriangleBVH& mesh, OutlineExits& exits);
+// For a part of `outline` that holds the vertices of a caller's reference and has
+// none of its edges on record: each edge is followed once, and goes on record at
+// the faces it passes over, or, where it is not followed to its end, at every face
+// that holds a piece of it. `faceError` and `maxRatio` take what that measures, the
+// distance to the nearest face of the whole mesh, and `exits` where the edges leave
+// it. False when the structure refuses the part.
+bool RecordEdges(DecimatorPart& part, OutlineExits& exits);
 
 #ifdef HALFMESH_TEST_HOOKS
 // test builds only: whether the distance bound finds every point of the

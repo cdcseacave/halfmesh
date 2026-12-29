@@ -25,11 +25,12 @@ struct PartsReport
 };
 
 // One kernel per part of about `partFaces` faces with the vertices between two
-// parts frozen, then a second round around those. For a run without a face
-// target; `start` is when it began. Against a reference of the caller's the parts
-// are chunks of a stage from the start, since an edge of that passes over any
-// border: it is on record on both sides before either changes.
-SimplifiedMesh SimplifyInParts(const SimplifyInput& input, unsigned partFaces, std::chrono::steady_clock::time_point start, SimplifyArraysResult& result, PartsReport& report);
+// parts frozen, then a second round around those; `start` is when it began. Against
+// a reference of the caller's the parts are chunks of a stage from the start, since
+// an edge of that passes over any border: it is on record on both sides before
+// either changes. Such a run may be of one part, `partFaces` 0, and only one of one
+// part has a face target.
+SimplifiedMesh SimplifyInParts(const SimplifyInput& input, unsigned partFaces, size_t targetFaces, std::chrono::steady_clock::time_point start, SimplifyArraysResult& result, PartsReport& report);
 
 } // namespace detail
 } // namespace halfmesh

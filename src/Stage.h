@@ -98,7 +98,6 @@ struct Chunk
 {
 	DecimatorPart part;
 	PartRun run;
-	bool bare{false}; // no reference anywhere near: it stays as it is
 };
 
 struct Pass
@@ -123,12 +122,12 @@ class StageRunner
 	// are seeds, of a pass that follows.
 	void Run(Pass& pass);
 
-	// For a stage with its lists of reference vertices alone, as
-	// DecimatorPart::Record::Vertices: puts the edges of the reference on record,
-	// and finds where they leave by the outline of the stage. `parts` has all the
-	// faces, each part next to the others with a few rings of faces around it, and
-	// `mesh` is all of them to search.
-	void RecordEdges(const std::vector<std::vector<FIndex>>& parts, const TriangleBVH& mesh);
+	// For a stage that holds the vertices of a caller's reference and has none of its
+	// edges on record: puts them on record, and finds where they leave the stage,
+	// which `outline` is of. `parts` has all the faces, and each part is looked at with
+	// a few rings of faces around it. `knownRatio`: the largest squared ratio of a
+	// distance to its tolerance known so far; an edge is asked to be that near.
+	void RecordEdges(const std::vector<std::vector<FIndex>>& parts, const HeldOutline& outline, float knownRatio);
 
 	private:
 	// what the chunks of a pass are told of the mesh beyond their outlines
@@ -140,6 +139,7 @@ class StageRunner
 		std::optional<Surroundings> around;
 	};
 
+	DecimatorPart::Reference Kind() const { return reference->under ? DecimatorPart::Reference::Caller : DecimatorPart::Reference::Ancestor; }
 	void LookAcross(const Pass& pass, Beyond& beyond) const;
 	void PrepareShared();
 	void BuildChunk(const Pass& pass, const Beyond& beyond, DecimatorPart& part) const;

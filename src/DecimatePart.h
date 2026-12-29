@@ -21,6 +21,7 @@ struct PartRun
 {
 	bool decimated{false}; // false: the structure refused the part
 	uint8_t phaseRuns{0}; // how often the first phase was run, 0 without one
+	bool bare{false}; // nothing of its reference is near: it stays as it came
 };
 
 // Decimate a part; one the half-edge structure refuses is left as it came. A
@@ -30,8 +31,9 @@ struct PartRun
 // record begins under the quadric bound.
 PartRun DecimatePart(DecimatorPart& part);
 
-// RecordEdges() for a piece, the vertices it pinches at split first.
-bool RecordPart(DecimatorPart& part, const TriangleBVH& mesh, OutlineExits& exits);
+// RecordEdges() for a piece, the vertices it pinches at split first; false also
+// when nothing of its reference is near.
+bool RecordPart(DecimatorPart& part, OutlineExits& exits);
 
 // The largest ratio and, in test builds, the counters of a part that was run.
 void CountRun(const DecimatorPart& part, const PartRun& run, SimplifyArraysResult& result);

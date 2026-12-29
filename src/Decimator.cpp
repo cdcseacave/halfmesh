@@ -169,8 +169,6 @@ bool Decimation::Start()
 		halfMesh.faceMirror.values = &faceSlot;
 		if (part.record == DecimatorPart::Record::None && !distanceBound->Adopt(part.offending))
 			return false;
-		if (part.record == DecimatorPart::Record::Vertices)
-			distanceBound->RecordEdges();
 		facePlanes.resize(halfMesh.FSize());
 		faceNormals.resize(halfMesh.FSize());
 		for (FIndex iF = 0; iF < halfMesh.FSize(); ++iF)
@@ -685,15 +683,15 @@ bool Decimate(DecimatorPart& part)
 	return true;
 }
 
-bool RecordEdges(DecimatorPart& part, const TriangleBVH& mesh, OutlineExits& exits)
+bool RecordEdges(DecimatorPart& part, OutlineExits& exits)
 {
+	ASSERT(part.outline);
 	HalfMesh halfMesh;
 	if (!halfMesh.Build(static_cast<VIndex>(part.vertices.size()), part.faces))
 		return false;
 	std::vector<uint32_t> faceSlot;
 	DistanceBound bound(part, halfMesh, faceSlot);
-	bound.RecordEdges(&mesh);
-	exits = bound.TakeExits();
+	bound.RecordEdges(exits);
 	return true;
 }
 

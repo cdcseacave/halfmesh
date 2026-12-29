@@ -13,6 +13,7 @@
 
 #include "DistanceBound.h"
 
+#include "HeldOutline.h"
 #include "SurfaceGap.h"
 
 #include <cmath>
@@ -250,9 +251,11 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 					if (!Frozen(va) || !Frozen(vb))
 						continue;
 					const uint64_t side = EdgeKey(part.vertexId[va], part.vertexId[vb]);
-					if (notes)
+					if (notes) {
+						if (!part.outline || !part.outline->Has(part.vertexId[va], part.vertexId[vb]) || !part.outline->StaysClear(x + (xb - x) * s, xb, toleranceSq))
+							continue;
 						notes->exit = side;
-					else if (!HandsOverAt(handover, side, std::sqrt(distanceSq)))
+					} else if (!HandsOverAt(handover, side, std::sqrt(distanceSq)))
 						continue;
 					return HoldsRest(std::sqrt(distanceSq), toleranceSq);
 				}
@@ -321,38 +324,31 @@ bool DistanceBound::HandsOverAt(const Handover& handover, uint64_t side, float g
 {
 	if (handover.exit != kNoExit)
 		return handover.exit == side;
-	if (part.around) {
-		if (handover.edge == math::NO_ID)
-			return false;
-		const DecimatorPart::OutlineEdge& edge = part.outlineEdges[handover.edge];
-		return gap <= handover.most && side == EdgeKey(edge.a, edge.b);
-	}
-	return part.record != DecimatorPart::Record::Vertices;
+	if (handover.edge == math::NO_ID)
+		return false;
+	const DecimatorPart::OutlineEdge& edge = part.outlineEdges[handover.edge];
+	return gap <= handover.most && side == EdgeKey(edge.a, edge.b);
 }
 
 DistanceBound::Handover DistanceBound::HandoverOf(uint32_t ra, uint32_t rb) const
 {
 	Handover at;
+	if (!part.around)
+		return at;
+	const Surroundings& around = *part.around;
 	const uint64_t key = EdgeKey(part.RefName(ra), part.RefName(rb));
-	const uint32_t beyond = part.around ? part.around->holder[part.RefName(rb)] : uint32_t(math::NO_ID);
+	const uint32_t beyond = around.holder[part.RefName(rb)];
 	if (beyond == math::NO_ID) {
-		const OutlineExits& known = part.around ? part.around->exits : exits;
-		if (const auto found = known.find(key); found != known.end())
+		if (const auto found = around.exits.find(key); found != around.exits.end())
 			at.exit = found->second;
 		return at;
 	}
-	const Surroundings& around = *part.around;
 	const uint32_t inside = around.holder[part.RefName(ra)];
 	if (inside == math::NO_ID || ((inside | beyond) & kOnVertex))
 		return at;
 	const std::vector<Face>& faces = around.faces;
 	const auto OnRecord = [&](uint32_t face) {
-		if (face == inside || face == beyond)
-			return true;
-		for (const EdgeLists::Edge& passing : around.through[face])
-			if (EdgeKey(passing.ra, passing.rb) == key)
-				return true;
-		return false;
+		return face == inside || face == beyond || around.through[face].Has(part.RefName(ra), part.RefName(rb));
 	};
 	// the edges of the outline with the edge on record on both sides
 	unsigned count = 0;

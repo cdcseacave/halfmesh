@@ -10,7 +10,6 @@
 // A face of the part against the reference, all over: cut in pieces that are
 // measured, or with DecimatorPart::Options::wholeFaces by the reference that lies
 // straight under it, followed from triangle to triangle.
-// The face in question is `pieces[0]`, with the reference known at its corners.
 
 #include "DistanceBound.h"
 
@@ -164,13 +163,15 @@ struct DistanceBound::Frame
 // One walk over the reference under a face, FollowUnder().
 struct DistanceBound::Under
 {
-	Frame frame;
-	Vertex middle; // of the face
-	float floor; // what the face stands at: a height below it is not looked at closer
+	const Piece& face;
+	std::span<const uint32_t> seeds; // the reference vertices it holds
+	Frame frame{};
+	Vertex middle{0, 0, 0}; // of the face
+	float floor{0}; // what the face stands at: a height below it is not looked at closer
 	// How far from each side an edge comes that the walk did not cross, to a
 	// triangle not taken or with none across, where that side is the nearest.
 	float need[3]{0, 0, 0};
-	Measure taken; // of the triangles taken, where they lie over the face
+	Measure taken{}; // of the triangles taken, where they lie over the face
 
 	// Turns of a triangle around the middle, by the sides that cross a ray from
 	// it: taken from the lower of the two vertices, for one answer from both
@@ -195,9 +196,9 @@ struct DistanceBound::Under
 };
 
 // whether the face is turned against the reference at one of its corners
-bool DistanceBound::Turned(const Vertex& normal) const
+bool DistanceBound::Turned(const Piece& face, const Vertex& normal) const
 {
-	for (const Hit& hit : pieces[0].hit) {
+	for (const Hit& hit : face.hit) {
 		const Vertex across = reference.Normal(hit.face);
 		if (!(std::abs(across.dot(normal)) >= kCosTurned * across.norm()))
 			return true;
@@ -207,10 +208,9 @@ bool DistanceBound::Turned(const Vertex& normal) const
 
 // Whether a turned face at an open edge is within the tolerance. `ends`: the
 // reference was found to end under it; else its middle tells.
-bool DistanceBound::TurnedWithin(bool ends, Measure& measure)
+bool DistanceBound::TurnedWithin(const Piece& face, bool ends, Measure& measure)
 {
 	if (!ends) {
-		const Piece& face = pieces[0];
 		const Vertex center = (face.x[0] + face.x[1] + face.x[2]) / Type(3);
 		Hit hit;
 		if (!Query(center, face.hit[0].face, hit, measure))
@@ -221,7 +221,10 @@ bool DistanceBound::TurnedWithin(bool ends, Measure& measure)
 	++part.counters.numTurnedFaces;
 	part.counters.numWholeFaces += ends;
 #endif
-	return !ends || PiecesWithin(measure);
+	if (!ends)
+		return true;
+	pieces.assign(1, face);
+	return PiecesWithin(measure);
 }
 
 // whether a point lies over a face, along its normal
@@ -233,7 +236,8 @@ bool DistanceBound::Over(const Vertex corner[3], const Vertex& normal, const Ver
 	return true;
 }
 
-// Whether every piece in `pieces` lies within the tolerance of the reference.
+// Whether every piece in `pieces`, which this empties, lies within the tolerance
+// of the reference.
 // The distance to one triangle is convex over a piece, so it lies under the
 // plane through its values at the corners, and the reference is no further than
 // the lowest of the three planes the corners' faces give. A piece is within the
@@ -291,8 +295,8 @@ bool DistanceBound::PiecesWithin(Measure& measure)
 	return true;
 }
 
-// DecimatorPart::Options::wholeFaces: whether the face, with the reference vertices it
-// holds in `seeds`, lies within the tolerance of the reference all over.
+// DecimatorPart::Options::wholeFaces: whether the face, which holds the reference
+// vertices `seeds`, lies within the tolerance of the reference all over.
 // `known`: what its sides are within, against tolerances, squared, no smaller
 // than `smallest`; `floor`: what the face stands at. `whole`: what is measured of
 // it, given empty.
@@ -301,16 +305,16 @@ bool DistanceBound::PiecesWithin(Measure& measure)
 // leave of the tolerance. What lies further in has the reference straight under
 // it, FollowUnder(); a wider band is cut in pieces, and so is a face that does
 // not show.
-bool DistanceBound::WholeWithin(float known, float smallest, float floor, Measure& whole)
+bool DistanceBound::WholeWithin(const Piece& face, std::span<const uint32_t> seeds, float known, float smallest, float floor, Measure& whole)
 {
-	const Vertex* corner = pieces[0].x;
-	const Hit* hit = pieces[0].hit;
+	const Vertex* corner = face.x;
+	const Hit* hit = face.hit;
 	const Vertex cross = (corner[1] - corner[0]).cross(corner[2] - corner[0]);
 	const float twice = cross.norm();
 	// no inside: its sides are all of it
 	if (!(twice > 0))
 		return true;
-	Under under;
+	Under under{.face = face, .seeds = seeds};
 	Frame& frame = under.frame;
 	frame.normal = cross / twice;
 	float length[3], around = 0;
@@ -330,8 +334,8 @@ bool DistanceBound::WholeWithin(float known, float smallest, float floor, Measur
 	frame.margin = tolerance * kSideStrip;
 	if (inner <= frame.margin)
 		return true;
-	// what the sides leave of the tolerance
-	const float slack = part.record != DecimatorPart::Record::Vertices ? std::max(tolerance * (1 - kSideStrip) - known, 0.f) : 0.f;
+	// what the sides leave of the tolerance, where they were measured
+	const float slack = part.reference != DecimatorPart::Reference::Caller ? std::max(tolerance * (1 - kSideStrip) - known, 0.f) : 0.f;
 	if (inner <= kNearSides * slack) {
 		whole.most = known + inner;
 		return true;
@@ -359,16 +363,20 @@ bool DistanceBound::WholeWithin(float known, float smallest, float floor, Measur
 	bool narrow = followed;
 	for (const float need : under.need)
 		narrow = narrow && (need <= most || need <= kNarrowBand * inner);
-	return (!narrow || CutBands(under, inner, most, known, whole)) && PiecesWithin(whole);
+	pieces.clear();
+	if (!narrow)
+		pieces.push_back(face);
+	else if (!CutBands(under, inner, most, known, whole))
+		return false;
+	return PiecesWithin(whole);
 }
 
-// Replaces the face in `pieces` by the band of each side that needs more than the
+// Puts in `pieces` the band of each side of the face that needs more than the
 // sides leave: between the side and where the lines from its ends to the middle
 // are that deep. `whole` takes what the rest of the face is within.
 bool DistanceBound::CutBands(const Under& under, float inner, float most, float known, Measure& whole)
 {
-	const Piece face = pieces[0];
-	pieces.clear();
+	const Piece& face = under.face;
 	whole = under.taken;
 	for (int side = 0; side < 3; ++side) {
 		if (under.need[side] <= most) {
@@ -412,7 +420,7 @@ bool DistanceBound::FollowUnder(Under& under)
 	// The first triangle may do no more than touch the face, and the walk then
 	// ends with nothing over the middle: it goes on from the one nearest to that.
 	const auto StartAtMiddle = [&]() {
-		const TriangleBVH::NearestNeighbor nearest = reference.Nearest(under.middle, pieces[0].hit[0].face);
+		const TriangleBVH::NearestNeighbor nearest = reference.Nearest(under.middle, under.face.hit[0].face);
 		return nearest.IsValid() && StartAt(under, nearest.idxFace, false);
 	};
 	for (size_t next = 0; next < walkStack.size() || (turns == 0 && StartAtMiddle()); ++next) {
@@ -460,10 +468,10 @@ void DistanceBound::StartUnder(Under& under)
 				return true;
 		return false;
 	};
-	for (const uint32_t seed : seeds)
+	for (const uint32_t seed : under.seeds)
 		if (under.frame.Inside(under.frame.Lay(reference.mesh.vertices[seed])) && StartAround(seed, true))
 			return;
-	for (const Hit& hit : pieces[0].hit) {
+	for (const Hit& hit : under.face.hit) {
 		if (StartAt(under, hit.face, false))
 			return;
 		for (int c = 0; c < 3; ++c)

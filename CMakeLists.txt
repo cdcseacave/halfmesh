@@ -245,6 +245,7 @@ add_library(halfmesh
 	src/SimplifyInput.cpp
 	src/DecimatePart.cpp
 	src/CallerReference.cpp
+	src/HeldOutline.cpp
 	src/Stage.cpp
 	src/BorderRound.cpp
 	src/SimplifyParts.cpp

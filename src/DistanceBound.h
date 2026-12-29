@@ -21,6 +21,7 @@
 #include "Decimator.h"
 #include "DistanceReference.h"
 
+#include <span>
 #include <unordered_map>
 #include <utility>
 
@@ -91,12 +92,8 @@ class DistanceBound
 	// something is not shown within its tolerance: `offending` then lists the
 	// reference vertices around each such place.
 	bool Adopt(std::vector<uint32_t>& offending);
-	// A part that comes with its lists alone, DecimatorPart::Record::Vertices: each
-	// reference edge is followed once and goes on record. Refuses nothing. `mesh` is what
-	// the part is a piece of, where what is nearest to an edge may be a face beyond
-	// the part; null for a part that is the whole.
-	void RecordEdges(const TriangleBVH* mesh = nullptr);
-	OutlineExits TakeExits() { return std::move(exits); }
+	// detail::RecordEdges()
+	void RecordEdges(OutlineExits& exits);
 
 	// the per-face rows of the part in the order of the faces that are left
 	void Finish();
@@ -278,8 +275,9 @@ class DistanceBound
 		float gap;
 	};
 	// What a walk before the first collapse is asked to tell: its steps, and the
-	// edge of the outline it left by. Such a walk may leave by any. `share` is asked
-	// of it: the share of each squared tolerance the edge has to be within.
+	// edge of the outline it left by, which it may only where the rest of the edge
+	// stays clear of the whole mesh. `share` is asked of it: the share of each
+	// squared tolerance the edge has to be within.
 	struct WalkNotes
 	{
 		float share{1};
@@ -306,6 +304,7 @@ class DistanceBound
 	struct Frame; // of a face the reference is laid over
 	struct Under; // one walk over the reference under a face
 	struct PartSurface; // the part as a surface to search
+	struct EdgeSpans; // a reference edge cut in spans that a face each may hold
 	struct Adoption; // what the steps of Adopt() share
 
 	// The steps of Check(). Each leaves what it finds in the members below.
@@ -338,11 +337,11 @@ class DistanceBound
 	bool HandsOverAt(const Handover& handover, uint64_t side, float gap) const;
 
 	// DistanceBoundFaces.cpp
-	bool Turned(const Vertex& normal) const;
-	bool TurnedWithin(bool ends, Measure& measure);
+	bool Turned(const Piece& face, const Vertex& normal) const;
+	bool TurnedWithin(const Piece& face, bool ends, Measure& measure);
 	static bool Over(const Vertex corner[3], const Vertex& normal, const Vertex& q);
 	bool PiecesWithin(Measure& measure);
-	bool WholeWithin(float known, float smallest, float floor, Measure& whole);
+	bool WholeWithin(const Piece& face, std::span<const uint32_t> seeds, float known, float smallest, float floor, Measure& whole);
 	bool CutBands(const Under& under, float inner, float most, float known, Measure& whole);
 	bool FollowUnder(Under& under);
 	void StartUnder(Under& under);
@@ -355,7 +354,8 @@ class DistanceBound
 	void ForgetCandidate();
 	bool FollowOnce(uint32_t ra, uint32_t rb, WalkNotes& notes);
 	bool Follow(uint32_t ra, uint32_t rb, WalkNotes& notes);
-	bool HoldInPieces(PartSurface& surface, uint32_t ra, uint32_t rb, bool all, const TriangleBVH* mesh = nullptr);
+	bool HoldInPieces(PartSurface& surface, uint32_t ra, uint32_t rb);
+	void RecordPieces(PartSurface& surface, uint32_t ra, uint32_t rb);
 	void AdoptVertices(Adoption& run);
 	void AdoptVertex(Adoption& run, uint32_t r, FIndex from);
 	void AdoptEdges(Adoption& run);
@@ -525,13 +525,13 @@ class DistanceBound
 
 	// scratch of the tests
 	std::vector<uint32_t> between; // the slots the last EdgeWalk() passed between the two ends
-	std::vector<Segment> segments;
-	std::vector<Piece> pieces;
+	std::vector<Segment> segments; // the stack of SegmentWithin()
+	std::vector<Piece> pieces; // and of PiecesWithin()
+	std::vector<uint32_t> seeds; // the reference vertices of a face, for WholeWithin()
 
-	// With DecimatorPart::Options::wholeFaces: the reference vertices the tested face
-	// holds, and the triangles the last FollowUnder() took, by its stamp, with
-	// how each lies over the face and the one it was taken for, if not itself.
-	std::vector<uint32_t> seeds;
+	// With DecimatorPart::Options::wholeFaces: the triangles the last FollowUnder()
+	// took, by its stamp, with how each lies over the face and the one it was
+	// taken for, if not itself.
 	uint32_t walkId{0};
 	std::vector<uint32_t> walkStamp, walkStack, walkAnchor;
 	std::vector<Laid> walkLaid;
@@ -542,9 +542,6 @@ class DistanceBound
 	// order.
 	std::unordered_map<uint64_t, uint32_t> outlineAt;
 	std::vector<std::pair<uint64_t, uint32_t>> outlineThrough;
-	// With DecimatorPart::Record::Vertices: Handover::exit of each reference edge
-	// that has one. A part with `around` finds them there.
-	OutlineExits exits;
 };
 
 } // namespace detail

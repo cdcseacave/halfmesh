@@ -92,8 +92,8 @@ void SplitPinchedVertices(DecimatorPart& part)
 	Extend(part.tolerance);
 	Extend(part.spent);
 	Extend(part.refIndex);
-	if (part.refVertices.empty())
-		Extend(part.refTolerance); // its own reference: per vertex of the part
+	if (part.reference == DecimatorPart::Reference::Input)
+		Extend(part.refTolerance); // per vertex of the part
 	part.copyOf.assign(origins.size(), NO_ID);
 	for (size_t v = numBefore; v < origins.size(); ++v)
 		part.copyOf[v] = part.copyOf[origins[v]] = origins[v];
@@ -125,6 +125,7 @@ DecimatorPart SecondPhase(const DecimatorPart& part, DecimatorPart first)
 	DecimatorPart second;
 	second.options = part.options;
 	second.record = DecimatorPart::Record::None;
+	second.reference = DecimatorPart::Reference::Ancestor;
 	second.refVertices = part.vertices;
 	second.refFaces = part.faces;
 	second.refId = part.vertexId;
@@ -179,8 +180,12 @@ std::optional<PartRun> DecimateInPhases(DecimatorPart& part)
 
 PartRun DecimatePart(DecimatorPart& part)
 {
+	if (part.options.distance && part.reference != DecimatorPart::Reference::Input && !part.shared && part.refFaces.empty()) {
+		part.moved.resize(part.vertices.size(), 0);
+		return PartRun{.bare = true};
+	}
 	// its own reference, and nothing on record
-	const bool phases = part.options.distance && !part.shared && part.refVertices.empty() && part.seed.empty() && part.ownedHead.empty();
+	const bool phases = part.options.distance && part.reference == DecimatorPart::Reference::Input && part.seed.empty() && part.ownedHead.empty();
 	// (most pieces of a large mesh pinch somewhere along their outline)
 	if (!part.frozen.empty())
 		SplitPinchedVertices(part);
@@ -194,11 +199,12 @@ PartRun DecimatePart(DecimatorPart& part)
 	return *run;
 }
 
-bool RecordPart(DecimatorPart& part, const TriangleBVH& mesh, OutlineExits& exits)
+bool RecordPart(DecimatorPart& part, OutlineExits& exits)
 {
+	if (part.refFaces.empty())
+		return false;
 	SplitPinchedVertices(part);
-	part.record = DecimatorPart::Record::Vertices;
-	return RecordEdges(part, mesh, exits);
+	return RecordEdges(part, exits);
 }
 
 void CountRun(const DecimatorPart& part, [[maybe_unused]] const PartRun& run, SimplifyArraysResult& result)

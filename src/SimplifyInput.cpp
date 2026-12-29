@@ -48,7 +48,7 @@ SimplifyInput::SimplifyInput(std::span<const Vertex> inVertices, std::span<const
 			spent[v] = error >= 0 ? std::sqrt(error) : std::numeric_limits<float>::infinity();
 		}
 	}
-	if (hasSpent || distance) {
+	if (hasSpent || (distance && !external)) {
 		tolerance.assign(numVertices, -1.f);
 		for (VIndex v = 0; v < numVertices; ++v) {
 			const float bound = CallerBound(v);
@@ -58,7 +58,7 @@ SimplifyInput::SimplifyInput(std::span<const Vertex> inVertices, std::span<const
 			tolerance[v] = left > 0 ? left * left : 0.f;
 		}
 	}
-	if (distance)
+	if (distance && !external)
 		SpreadTolerance(tolerance, faces);
 }
 
@@ -101,6 +101,7 @@ void SimplifyInput::SetOptions(DecimatorPart& part) const
 
 void SimplifyInput::SetVertices(DecimatorPart& part) const
 {
+	ASSERT(!external);
 	SetOptions(part);
 	const std::vector<uint32_t>& ids = part.vertexId;
 	part.vertices = Gather(ids, vertices);
@@ -108,8 +109,7 @@ void SimplifyInput::SetVertices(DecimatorPart& part) const
 	for (size_t i = 0; i < ids.size(); ++i)
 		part.bound[i] = KernelBound(ids[i]);
 	if (distance) {
-		if (!external)
-			part.refTolerance = Gather(ids, tolerance);
+		part.refTolerance = Gather(ids, tolerance);
 	} else if (!spent.empty()) {
 		part.spent = Gather(ids, spent);
 		part.tolerance = Gather(ids, tolerance);

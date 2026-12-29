@@ -117,7 +117,7 @@ struct SimplifyReference
 // entry per input vertex; on input that needs the implicit repair a copy of a
 // split vertex takes its source's entries. Through Mesh::Simplify,
 // maxNormalChange, minAngle, maxStep, regularize and threads apply only with a
-// bound or a lock, and an option of the other bound is refused.
+// bound or a lock.
 struct SimplifyParams
 {
 	// faces to keep: in (0,1) a fraction of the input, > 1 a count, 1 no face
@@ -147,8 +147,6 @@ struct SimplifyParams
 	// A locked vertex on an open edge is taken for the outline of a piece
 	// cut from a larger mesh, where the reference goes on: no vertex merges onto
 	// it.
-	// Mesh::Simplify refuses one that is not Valid(); SimplifyArrays needs it to
-	// be.
 	SimplifyReference reference;
 	// vertices that must stay: a locked vertex that a face uses is in the output
 	// at its exact position (one that no face uses goes with the repair, like any
@@ -202,6 +200,11 @@ struct SimplifyParams
 	unsigned partFaces{0};
 	// worker threads, 0 = all; the result does not depend on it
 	unsigned threads{0};
+
+	// Why these options cannot be run together, null when they can: an option of
+	// the other bound, or one whose bound is missing. Mesh::Simplify refuses
+	// them; SimplifyArrays needs options without a conflict.
+	const char* Conflict() const;
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only, distance bound: the result counts the points of input
 	// edges that nothing on record holds, SimplifyArraysResult::numEdgePointsAdrift
@@ -287,8 +290,8 @@ struct SimplifyArraysResult
 	// test builds only, distance bound, with SimplifyParams::checkEdgeRecordsForTest:
 	// the points sampled on input edges further than the tolerance from every
 	// face that holds an end of the edge or has it on record; with a reference
-	// given, on its edges with both ends held, where the mesh as it came was
-	// within the tolerance
+	// given, of those the mesh as it came was within the tolerance of, unless
+	// that of a place that stays
 	size_t numEdgePointsAdrift{0};
 #endif
 };

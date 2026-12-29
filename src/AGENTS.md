@@ -44,9 +44,11 @@ The `Mesh` class is split across several TUs by concern:
   - `SimplifyInput.h` / `.cpp` — the working input: locks, bounds, tolerances, error spent.
   - `CallerReference.h` / `.cpp` — a reference given by the caller, and how the mesh lies
     against it before anything is decimated: who holds what, and the smaller bound at each
-    place.
+    place. `HeldOutline.h` / `.cpp` — that mesh as it came: where an edge of the reference
+    leaves it for good, over an outline that stays.
   - `SimplifyParts.h` / `.cpp` — a large mesh: the partition, the first round over its
-    parts in parallel, and the stitch.
+    parts in parallel, and the stitch. Also any run against a caller's reference, a small
+    mesh as one part.
   - `Stage.h` / `.cpp` — the mesh between the rounds with its rows (`Stage`), and a pass
     over chunks of it in parallel (`StageRunner`): each chunk is built as a part with its
     share of the reference, decimated and put back.

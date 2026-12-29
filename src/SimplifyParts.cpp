@@ -15,6 +15,7 @@
 #include "CallerReference.h"
 #include "DecimatePart.h"
 #include "DecimatorQuadrics.h"
+#include "HeldOutline.h"
 #include "IndexUtils.h"
 #include "Morton.h"
 #include "ParallelFor.h"
@@ -87,8 +88,8 @@ std::vector<uint32_t> CellsOfFaces(const SimplifyInput& input, BS::light_thread_
 	return cellOf;
 }
 
-// Runs of cells of about `partFaces` faces. They depend on the input alone, so
-// the result is the same for any thread count.
+// Runs of cells of about `partFaces` faces, 0: all in one. They depend on the
+// input alone, so the result is the same for any thread count.
 Partition CutInParts(const SimplifyInput& input, unsigned partFaces, BS::light_thread_pool& pool)
 {
 	const size_t numFaces = input.faces.size(), numVertices = input.vertices.size();
@@ -103,7 +104,7 @@ Partition CutInParts(const SimplifyInput& input, unsigned partFaces, BS::light_t
 		for (VIndex& cell : cellPart) {
 			total += cell;
 			cell = static_cast<VIndex>(cut.start.size() - 1);
-			if (total - cut.start.back() >= partFaces)
+			if (partFaces > 0 && total - cut.start.back() >= partFaces)
 				cut.start.push_back(total);
 		}
 		if (cut.start.back() != numFaces)
@@ -392,15 +393,16 @@ void SetStage(const SimplifyInput& input, CallerReference& held, Stage& stage)
 // The first round of a run against a reference of the caller's. An edge of that
 // passes over any border of two parts, so all go on record before any part changes,
 // and the parts are chunks of a stage from the start.
-void RunPartsOfStage(const Partition& cut, CallerReference& held, StageRunner& runner, Stage& stage)
+void RunPartsOfStage(const Partition& cut, size_t targetFaces, CallerReference& held, StageRunner& runner, Stage& stage)
 {
 	std::vector<std::vector<FIndex>> parts(cut.NumParts());
 	for (size_t p = 0; p < parts.size(); ++p)
 		parts[p].assign(cut.faces.begin() + cut.start[p], cut.faces.begin() + cut.start[p + 1]);
-	runner.RecordEdges(parts, *held.searched->tree);
+	ASSERT(targetFaces == 1 || parts.size() == 1);
+	runner.RecordEdges(parts, HeldOutline(*held.searched->tree, stage.frozen), held.maxRatio);
 	held.searched.reset();
 	Pass pass;
-	pass.followed = true;
+	pass.followed = parts.size() > 1;
 	pass.inRegion.assign(stage.faces.size(), 1);
 	pass.joint.resize(stage.vertices.size());
 	pass.outline.resize(stage.vertices.size());
@@ -409,14 +411,16 @@ void RunPartsOfStage(const Partition& cut, CallerReference& held, StageRunner& r
 		pass.outline[v] = cut.OnBorder(v) || stage.Frozen(v);
 	}
 	pass.chunks.resize(parts.size());
-	for (size_t p = 0; p < parts.size(); ++p)
+	for (size_t p = 0; p < parts.size(); ++p) {
 		pass.chunks[p].part.faceId = std::move(parts[p]);
+		pass.chunks[p].part.options.targetFaces = targetFaces;
+	}
 	runner.Run(pass);
 }
 
 } // namespace
 
-SimplifiedMesh SimplifyInParts(const SimplifyInput& input, unsigned partFaces, std::chrono::steady_clock::time_point start, SimplifyArraysResult& result, PartsReport& report)
+SimplifiedMesh SimplifyInParts(const SimplifyInput& input, unsigned partFaces, size_t targetFaces, std::chrono::steady_clock::time_point start, SimplifyArraysResult& result, PartsReport& report)
 {
 	Stopwatch watch(start);
 	BS::light_thread_pool pool(input.params.threads);
@@ -442,19 +446,25 @@ SimplifiedMesh SimplifyInParts(const SimplifyInput& input, unsigned partFaces, s
 	if (input.external) {
 		result.maxError = std::sqrt(held->maxRatio);
 		SetStage(input, *held, stage);
-		RunPartsOfStage(*cut, *held, runner, stage);
+		RunPartsOfStage(*cut, targetFaces, *held, runner, stage);
 	}
 	cut.reset();
 	report.parts = watch.Lap();
 
-	report.numBorderFaces = DecimateBorders(input, partFaces, runner, stage, result);
+	if (report.numParts > 1)
+		report.numBorderFaces = DecimateBorders(input, partFaces, runner, stage, result);
 #ifdef HALFMESH_TEST_HOOKS
 	if (input.distance && input.params.checkEdgeRecordsForTest) {
 		EdgeRecords records{.refVertices = reference->vertices, .refFaces = reference->faces, .refTolerance = reference->tolerance, .vertices = stage.vertices, .faces = stage.faces, .on = stage.on.empty() ? stage.origin : stage.on, .ownedHead = stage.ownedHead, .ownedNext = stage.ownedNext, .through = stage.through};
+		Mesh given;
 		if (input.external) {
-			records.givenVertices = input.vertices;
-			records.givenFaces = input.faces;
+			given.vertices.assign(input.vertices.begin(), input.vertices.end());
+			given.faces.assign(input.faces.begin(), input.faces.end());
 		}
+		const TriangleBVH tree(given);
+		const HeldOutline outline(tree, stage.frozen);
+		if (input.external)
+			records.outline = &outline;
 		result.numEdgePointsAdrift = EdgePointsAdrift(records);
 	}
 #endif

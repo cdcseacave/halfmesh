@@ -87,7 +87,7 @@ ReferenceSurface::ReferenceSurface(Mesh surface, const std::vector<float>& toler
 }
 
 DistanceReference::DistanceReference(DecimatorPart& part) :
-    isInput(!part.shared && part.refVertices.empty()), surface(part.shared ? *part.shared : Own(part))
+    isInput(part.reference == DecimatorPart::Reference::Input), surface(part.shared ? *part.shared : Own(part))
 {
 }
 
@@ -101,6 +101,7 @@ const ReferenceSurface& DistanceReference::Own(DecimatorPart& part)
 		part.refIndex.resize(part.vertices.size());
 		std::iota(part.refIndex.begin(), part.refIndex.end(), 0u);
 	} else {
+		ASSERT(!part.refFaces.empty());
 		mesh.vertices = std::move(part.refVertices);
 		mesh.faces = std::move(part.refFaces);
 	}
