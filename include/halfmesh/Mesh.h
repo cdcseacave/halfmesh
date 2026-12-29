@@ -715,11 +715,13 @@ class Mesh
 		// when the call ran without a bound.
 		std::vector<float> vertexMaxError;
 		// with a bound: the error spent at each surviving vertex, a squared
-		// distance; under the quadric bound, pass it as
-		// SimplifyParams::vertexError to a later pass
+		// distance. Under the quadric bound, pass it as
+		// SimplifyParams::vertexError to a later pass; under the distance bound it
+		// is no input to one, and may exceed vertexMaxError of its vertex. See
+		// SimplifyArraysResult.
 		std::vector<float> vertexError;
 		// ErrorBound::Distance: the largest ratio of a distance, measured or
-		// bounded from above, to its tolerance, never above 1
+		// bounded from above, to the tolerance at its place, never above 1
 		float maxError{0};
 	};
 	// Array-native (SimplifyArrays): the faces are harvested, decimated over
@@ -728,9 +730,9 @@ class Mesh
 	// With no bound and no lock this is Simplify(params.target); with locks alone
 	// the target is the stopping rule, and target == 1 is then the identity.
 	// ErrorBound::Distance and vertexError need a bound, and exclude each other.
-	// A reference needs all three of its arrays, one bound per reference vertex,
-	// every face index inside the vertices and the distance bound. Anything else
-	// is refused with a warning.
+	// A reference needs all three of its arrays, one finite bound per reference
+	// vertex with one of them positive, every face index inside the vertices and
+	// the distance bound. Anything else is refused with a warning.
 	void Simplify(const SimplifyParams& params, SimplifyResult* result = nullptr);
 
 	// fill every hole (boundary loop) spanned by at most maxHoleEdges edges,

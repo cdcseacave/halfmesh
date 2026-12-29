@@ -127,10 +127,10 @@ class IndexMap
 	size_t count{0};
 };
 
-// The vertices or the faces of the input that a chunk has in its reference, a
-// bit each: a face on a flat place stands for so much of the input that a map
+// The vertices or the faces of a reference that a chunk needs, a
+// bit each: a face on a flat place stands for so much of it that a map
 // with an entry each leaves the cache. The bits are in blocks that are there
-// once something in them is: a chunk is not to pay for the input elsewhere.
+// once something in them is: a chunk is not to pay for the rest of it.
 class IndexSet
 {
 	public:
@@ -152,6 +152,11 @@ class IndexSet
 		return added;
 	}
 	size_t Size() const { return count; }
+	bool Has(uint32_t id) const
+	{
+		const uint32_t block = blockOf[id / kBlockIds];
+		return block != math::NO_ID && (blocks[block].words[id % kBlockIds / 64] >> (id % 64) & 1);
+	}
 	// in ascending order
 	template <class Fn>
 	void ForEach(Fn&& fn) const

@@ -40,13 +40,19 @@ The `Mesh` class is split across several TUs by concern:
 - Bounded decimation (`SimplifyArrays`, everything `Mesh::Simplify` runs with bounds or
   locks) is a driver over a single-threaded kernel. Each header explains its part.
   - `MeshSimplifyDriver.cpp` — `SimplifyArrays` itself: repair, the run on the whole mesh
-    or in parts, a reference given by the caller, and the result in the caller's terms.
+    or in parts, and the result in the caller's terms.
   - `SimplifyInput.h` / `.cpp` — the working input: locks, bounds, tolerances, error spent.
+  - `CallerReference.h` / `.cpp` — a reference given by the caller, and how the mesh lies
+    against it before anything is decimated: who holds what, and the smaller bound at each
+    place.
   - `SimplifyParts.h` / `.cpp` — a large mesh: the partition, the first round over its
     parts in parallel, and the stitch.
-  - `BorderRound.h` / `.cpp` — the mesh between the rounds (`Stage`) and the second round:
-    a pass over chunks that follow the part borders, then one around the vertices those
-    chunks shared.
+  - `Stage.h` / `.cpp` — the mesh between the rounds with its rows (`Stage`), and a pass
+    over chunks of it in parallel (`StageRunner`): each chunk is built as a part with its
+    share of the reference, decimated and put back.
+  - `BorderRound.h` / `.cpp` — the second round, passes of the runner: over chunks that
+    follow the part borders, then around the vertices those chunks shared, where a large
+    island is itself cut.
   - `DecimatePart.h` / `.cpp` — one part: pinched outline vertices split, and the two
     phases of the distance bound (a run under the quadric bound at a share of each
     tolerance, then measured whole and continued).
@@ -64,6 +70,7 @@ The `Mesh` class is split across several TUs by concern:
     part's own or one that parts share.
   - `EdgeLists.h` — the reference edges that pass over each face, a linked list per face.
   - `IndexUtils.h` — row gathering, faces at vertices, edge keys and the index containers.
+    `Morton.h` — the Z-order of points, also of `TriangleBVH.cpp`.
   - `EdgeRecordsCheck.h` / `.cpp` — test hooks only: checks the record from outside.
 - `MeshPiece.cpp` — `Mesh::DecimatePiece`: repair, hole closing, component removal and
   bounded `Simplify` as one call, carrying the per-vertex arguments through the stages.

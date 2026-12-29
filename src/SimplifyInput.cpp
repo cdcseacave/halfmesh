@@ -127,7 +127,8 @@ void SpreadTolerance(std::vector<float>& tolerance, std::span<const Face> faces)
 	if (smallest == std::numeric_limits<float>::max())
 		smallest = 0;
 	std::vector<float> next;
-	for (int ring = 0; ring < 2; ++ring) {
+	const bool given = std::none_of(tolerance.begin(), tolerance.end(), [](float value) { return value < 0; });
+	for (int ring = 0; ring < 2 && !given; ++ring) {
 		next = tolerance;
 		for (const Face& face : faces)
 			for (int c = 0; c < 3; ++c) {

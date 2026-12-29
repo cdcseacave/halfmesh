@@ -154,6 +154,7 @@ class Decimation
 	bool regularized{false};
 	bool foldGuarded{false}, guarded{false}; // by the normal change; by that or the smallest angle
 	double cosNormalChange{-2}, cosMinAngle{2}; // of the limits; past any cosine: none
+	double sinSqMinAngle{0}; // a little over
 };
 
 bool Decimation::Start()
@@ -184,8 +185,10 @@ bool Decimation::Start()
 	if (part.options.maxNormalChange > 0)
 		cosNormalChange = CosOfDegrees(part.options.maxNormalChange);
 	foldGuarded = cosNormalChange > -2;
-	if (part.options.minAngle > 0)
+	if (part.options.minAngle > 0) {
 		cosMinAngle = CosOfDegrees(part.options.minAngle);
+		sinSqMinAngle = (1 - cosMinAngle * cosMinAngle) * (1 + 1e-6);
+	}
 	guarded = foldGuarded || cosMinAngle < 2;
 
 	const EIndex numEdges = halfMesh.ESize();
@@ -292,8 +295,7 @@ bool Decimation::Accept(EIndex iE, Collapse& collapse, Chain& chain)
 	// under the distance bound two vertices merge at one of them or at their
 	// optimal point, whichever the bound takes
 	const bool endsToTry = distanceBound && collapse.BothMove();
-	const bool fits = ShapeFits(iE, collapse);
-	if (!fits && !endsToTry)
+	if (!endsToTry && !ShapeFits(iE, collapse))
 		return false;
 	if (!distanceBound && ((part.options.maxStep > 0 && !StepFits(collapse, candidate.point)) || (part.options.leaveWithin > 0 && !PlacesStayNear(collapse))))
 		return false;
@@ -319,7 +321,7 @@ bool Decimation::Accept(EIndex iE, Collapse& collapse, Chain& chain)
 			}
 		}
 	}
-	return fits && distanceBound->Check(collapse);
+	return (!endsToTry || ShapeFits(iE, collapse)) && distanceBound->Check(collapse);
 }
 
 // A closed tetrahedron collapses into two faces back to back, and those into
@@ -384,7 +386,10 @@ bool Decimation::GuardsPass(const Collapse& collapse) const
 			return false; // a face without area
 		if (lenOld > 0 && normalOld.dot(normalNew) < cosNormalChange * lenOld * lenNew)
 			return false;
-		worstNew = std::max(worstNew, MaxCornerCos(na, nb, nc));
+		// (the sine and the cosine of the smallest angle, by the sides at it)
+		const double ab = (nb - na).squaredNorm(), bc = (nc - nb).squaredNorm(), ca = (na - nc).squaredNorm();
+		if (cosMinAngle < 1 && lenNew * lenNew * std::min({ab, bc, ca}) <= sinSqMinAngle * ab * bc * ca)
+			worstNew = std::max(worstNew, MaxCornerCos(na, nb, nc));
 		return true;
 	});
 	if (!turnsLittle)
@@ -677,6 +682,18 @@ bool Decimate(DecimatorPart& part)
 		return false;
 	run.Run();
 	run.Finish();
+	return true;
+}
+
+bool RecordEdges(DecimatorPart& part, const TriangleBVH& mesh, OutlineExits& exits)
+{
+	HalfMesh halfMesh;
+	if (!halfMesh.Build(static_cast<VIndex>(part.vertices.size()), part.faces))
+		return false;
+	std::vector<uint32_t> faceSlot;
+	DistanceBound bound(part, halfMesh, faceSlot);
+	bound.RecordEdges(&mesh);
+	exits = bound.TakeExits();
 	return true;
 }
 

@@ -131,10 +131,22 @@ bool DistanceBound::ThroughWithin(uint32_t ra, uint32_t rb, Cut& cut)
 bool DistanceBound::WalkFromHolder(uint32_t ra, uint32_t rb, Cut& cut, WalkNotes* notes)
 {
 	Cover start;
-	if (!(holder[ra] & kOnVertex))
-		return CoverOfFace(slotFace[holder[ra]], start) && EdgeWalk(ra, rb, cut, start, notes);
-	for (const FIndex iF : halfMesh.VAdjacentFaces(holder[ra] & ~kOnVertex))
+	const auto Walk = [&](FIndex iF) {
+		const size_t numBeyond = beyond.size();
+		const Measure before = measured;
 		if (CoverOfFace(iF, start) && EdgeWalk(ra, rb, cut, start, notes))
+			return true;
+		// (a candidate counts what it measured, to the end of it or not)
+		if (notes) {
+			beyond.erase(beyond.begin() + numBeyond, beyond.end());
+			measured = before;
+		}
+		return false;
+	};
+	if (!(holder[ra] & kOnVertex))
+		return Walk(slotFace[holder[ra]]);
+	for (const FIndex iF : halfMesh.VAdjacentFaces(holder[ra] & ~kOnVertex))
+		if (Walk(iF))
 			return true;
 	return false;
 }
@@ -172,6 +184,8 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 		targetSlot = holder[rb];
 	const Vertex& xb = reference.mesh.vertices[rb];
 	const float toleranceSq = std::min(reference.tolerance[ra], reference.tolerance[rb]);
+	// how near it has to be
+	const float share = notes ? notes->share : 1.f, nearSq = toleranceSq * share;
 	Vertex x = reference.mesh.vertices[ra];
 	Cover current = start, target;
 	if (targetSlot != math::NO_ID && !CoverOfFace(slotFace[targetSlot], target))
@@ -188,13 +202,13 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 	for (unsigned step = 0; step < kMostSteps; ++step) {
 		if (leaves) {
 			const float distanceSq = DistanceSq(current, xb);
-			if (distanceSq <= reference.tolerance[rb])
+			if (distanceSq <= reference.tolerance[rb] * share)
 				return HoldsRest(std::sqrt(distanceSq), reference.tolerance[rb]);
 			// at the point where the edge is handed over: the face holds it
 			// up to there, or the faces before it did
 			if (handover.pointed) {
 				const float gapSq = DistanceSq(current, handover.point);
-				if (gapSq <= toleranceSq)
+				if (gapSq <= nearSq)
 					return HoldsRest(std::sqrt(gapSq), toleranceSq);
 				if ((handover.point - x).dot(xb - x) <= 0)
 					return true;
@@ -206,44 +220,53 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 		int chosen = -1, score = -1;
 		float gapSq = 0;
 		Type where = 0, along = 0;
+		// what is beyond each side
+		Side beside[3];
+		bool closed[3], there[3];
+		bool near = false; // one of them is the face looked for
 		for (int c = 0; c < 3; ++c) {
-			if (c == entry)
-				continue;
-			Type s, u;
-			const Vertex& e0 = current.corner[c];
-			const Vertex& e1 = current.corner[(c + 1) % 3];
-			ClosestOnSegments(x, xb, e0, e1, s, u);
-			const float distanceSq = ((x + (xb - x) * s) - (e0 + (e1 - e0) * u)).squaredNorm();
-			if (!(distanceSq <= toleranceSq))
-				continue;
-			Side tried;
-			if (!Beside(current, c, tried)) {
-				// Out through the frozen outline, at an edge where the edge
-				// may be handed over: the face beyond holds what is left
-				// of it from a point this close to that side on.
-				const VIndex va = current.name[c], vb = current.name[(c + 1) % 3];
-				if (!leaves || !Frozen(va) || !Frozen(vb))
-					continue;
-				const uint64_t side = EdgeKey(part.vertexId[va], part.vertexId[vb]);
-				if (notes)
-					notes->exit = side;
-				else if (!HandsOverAt(handover, side, std::sqrt(distanceSq)))
-					continue;
-				return HoldsRest(std::sqrt(distanceSq), toleranceSq);
-			}
-			// towards the face looked for, then where the edge runs over
-			// the side and not past an end of it
-			const bool there = !leaves && (targetVertex != math::NO_ID ? HasCorner(tried, targetVertex) : tried.slot == targetSlot);
-			const int rank = (there ? 4 : 0) + (u > 0 && u < 1 && s > 0 ? 2 : 0);
-			if (rank > score || (rank == score && distanceSq < gapSq)) {
-				score = rank;
-				chosen = c;
-				gapSq = distanceSq;
-				where = s;
-				along = u;
-				next = tried;
-			}
+			closed[c] = c != entry && Beside(current, c, beside[c]);
+			there[c] = closed[c] && !leaves && (targetVertex != math::NO_ID ? HasCorner(beside[c], targetVertex) : beside[c].slot == targetSlot);
+			near = near || there[c];
 		}
+		// towards the face looked for, and only where that is not to be had by
+		// another side
+		for (int round = near ? 0 : 1; round < 2 && chosen < 0; ++round)
+			for (int c = 0; c < 3; ++c) {
+				if (c == entry || there[c] != (round == 0) || (!closed[c] && !leaves))
+					continue;
+				Type s, u;
+				const Vertex& e0 = current.corner[c];
+				const Vertex& e1 = current.corner[(c + 1) % 3];
+				ClosestOnSegments(x, xb, e0, e1, s, u);
+				const float distanceSq = ((x + (xb - x) * s) - (e0 + (e1 - e0) * u)).squaredNorm();
+				if (!(distanceSq <= nearSq))
+					continue;
+				if (!closed[c]) {
+					// Out through the frozen outline, at an edge where the edge
+					// may be handed over: the face beyond holds what is left
+					// of it from a point this close to that side on.
+					const VIndex va = current.name[c], vb = current.name[(c + 1) % 3];
+					if (!Frozen(va) || !Frozen(vb))
+						continue;
+					const uint64_t side = EdgeKey(part.vertexId[va], part.vertexId[vb]);
+					if (notes)
+						notes->exit = side;
+					else if (!HandsOverAt(handover, side, std::sqrt(distanceSq)))
+						continue;
+					return HoldsRest(std::sqrt(distanceSq), toleranceSq);
+				}
+				// where the edge runs over the side and not past an end of it
+				const int rank = u > 0 && u < 1 && s > 0 ? 1 : 0;
+				if (rank > score || (rank == score && distanceSq < gapSq)) {
+					score = rank;
+					chosen = c;
+					gapSq = distanceSq;
+					where = s;
+					along = u;
+					next = beside[c];
+				}
+			}
 		if (chosen < 0)
 			return false;
 		// a face entered by one side and left by another holds the piece
@@ -272,7 +295,7 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 		// vertex there, that one holds the rest.
 		if (targetVertex != math::NO_ID) {
 			const float restSq = (xb - x).squaredNorm();
-			if (restSq <= toleranceSq) {
+			if (restSq <= nearSq) {
 				// a face at the vertex stands for what is left
 				Cover at;
 				for (const FIndex iF : halfMesh.VAdjacentFaces(targetVertex))
@@ -284,7 +307,7 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 			}
 		} else if (!leaves && current.slot != targetSlot) {
 			const float distanceSq = DistanceSq(target, x);
-			if (distanceSq <= toleranceSq) {
+			if (distanceSq <= nearSq) {
 				RecordIn(target, std::sqrt(distanceSq), toleranceSq);
 				return true;
 			}
@@ -296,29 +319,33 @@ bool DistanceBound::EdgeWalk(uint32_t ra, uint32_t rb, Cut& cut, const Cover& st
 // whether an edge at a side of the outline, this close to it, is handed over
 bool DistanceBound::HandsOverAt(const Handover& handover, uint64_t side, float gap) const
 {
+	if (handover.exit != kNoExit)
+		return handover.exit == side;
 	if (part.around) {
 		if (handover.edge == math::NO_ID)
 			return false;
 		const DecimatorPart::OutlineEdge& edge = part.outlineEdges[handover.edge];
 		return gap <= handover.most && side == EdgeKey(edge.a, edge.b);
 	}
-	return part.record != DecimatorPart::Record::Vertices || handover.exit == side;
+	return part.record != DecimatorPart::Record::Vertices;
 }
 
 DistanceBound::Handover DistanceBound::HandoverOf(uint32_t ra, uint32_t rb) const
 {
 	Handover at;
-	if (!part.around) {
-		if (const auto found = exits.find(EdgeKey(ra, rb)); found != exits.end())
+	const uint64_t key = EdgeKey(part.RefName(ra), part.RefName(rb));
+	const uint32_t beyond = part.around ? part.around->holder[part.RefName(rb)] : uint32_t(math::NO_ID);
+	if (beyond == math::NO_ID) {
+		const OutlineExits& known = part.around ? part.around->exits : exits;
+		if (const auto found = known.find(key); found != known.end())
 			at.exit = found->second;
 		return at;
 	}
 	const Surroundings& around = *part.around;
-	const uint32_t inside = around.holder[part.RefName(ra)], beyond = around.holder[part.RefName(rb)];
-	if (inside == math::NO_ID || beyond == math::NO_ID || ((inside | beyond) & kOnVertex))
+	const uint32_t inside = around.holder[part.RefName(ra)];
+	if (inside == math::NO_ID || ((inside | beyond) & kOnVertex))
 		return at;
 	const std::vector<Face>& faces = around.faces;
-	const uint64_t key = EdgeKey(part.RefName(ra), part.RefName(rb));
 	const auto OnRecord = [&](uint32_t face) {
 		if (face == inside || face == beyond)
 			return true;

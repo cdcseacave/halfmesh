@@ -11,16 +11,14 @@
 // kernel on the whole mesh (Decimator.h) or one per part of a large one
 // (SimplifyParts.h), and the output in the caller's terms.
 
+#include "CallerReference.h"
 #include "DecimatePart.h"
-#include "IndexUtils.h"
-#include "ParallelFor.h"
 #include "SimplifyInput.h"
 #include "SimplifyParts.h"
 #ifdef HALFMESH_TEST_HOOKS
 	#include "EdgeRecordsCheck.h"
 #endif
 
-#include <halfmesh/TriangleBVH.h>
 #include <halfmesh/Util/Log.h>
 #include <halfmesh/Util/Maths.h>
 
@@ -54,180 +52,6 @@ double SecondsSince(std::chrono::steady_clock::time_point start)
 	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-// The caller's reference on its way into a part.
-struct Reference
-{
-	// per vertex of it: the squared tolerance, and the face of the mesh nearest
-	// to it with its distance, NO_ID when that is beyond the tolerance
-	std::vector<float> tolerance;
-	std::vector<FIndex> holder;
-	std::vector<float> gap;
-	// per vertex of the mesh: the face of the reference nearest to it with the
-	// squared tolerance there, NO_ID and 0 when it is beyond that
-	std::vector<uint32_t> under;
-	std::vector<float> toleranceAt;
-};
-
-// a face without area, or with a vertex nowhere, is no surface
-bool IsSurface(std::span<const Vertex> vertices, const Face& face)
-{
-	return face[0] != face[1] && face[1] != face[2] && face[2] != face[0] && vertices[face[0]].allFinite() && vertices[face[1]].allFinite() && vertices[face[2]].allFinite();
-}
-
-// The reference under each vertex of the mesh, which lies in `box`.
-void FindUnder(const SimplifyInput& input, Eigen::AlignedBox<Type, 3> box, BS::light_thread_pool& pool, Reference& held)
-{
-	const std::span<const Vertex> refVertices = input.params.reference.vertices;
-	const size_t numVertices = input.vertices.size();
-	held.under.assign(numVertices, NO_ID);
-	held.toleranceAt.assign(numVertices, 0.f);
-	const float reach = std::sqrt(*std::max_element(held.tolerance.begin(), held.tolerance.end())) * 1.001f + std::numeric_limits<float>::min();
-	box.min().array() -= reach;
-	box.max().array() += reach;
-	Mesh probe;
-	std::vector<uint32_t> faceId;
-	for (size_t f = 0; f < input.params.reference.faces.size(); ++f) {
-		const Face& face = input.params.reference.faces[f];
-		if (!IsSurface(refVertices, face))
-			continue;
-		Eigen::AlignedBox<Type, 3> around(refVertices[face[0]]);
-		around.extend(refVertices[face[1]]).extend(refVertices[face[2]]);
-		if (!box.intersects(around))
-			continue;
-		probe.faces.push_back(face);
-		faceId.push_back(static_cast<uint32_t>(f));
-	}
-	if (probe.faces.empty())
-		return;
-	probe.vertices.assign(refVertices.begin(), refVertices.end());
-	const TriangleBVH bvh(probe, 4u, TriangleBVH::Split::Morton);
-	ParallelForPool(pool, numVertices, [&](size_t v) {
-		const TriangleBVH::NearestNeighbor nearest = bvh.NearestPoint(input.vertices[v], reach);
-		if (!nearest.IsValid())
-			return;
-		const Face& face = probe.faces[nearest.idxFace];
-		const float tolerance = std::min({held.tolerance[face[0]], held.tolerance[face[1]], held.tolerance[face[2]]});
-		if (!(nearest.dist * nearest.dist <= tolerance))
-			return;
-		held.under[v] = faceId[nearest.idxFace];
-		held.toleranceAt[v] = tolerance;
-	});
-}
-
-Reference HoldReference(const SimplifyInput& input)
-{
-	const std::span<const Vertex> refVertices = input.params.reference.vertices;
-	const size_t numRef = refVertices.size();
-	Reference held{std::vector<float>(numRef), std::vector<FIndex>(numRef, NO_ID), std::vector<float>(numRef, 0.f), {}, {}};
-	std::vector<float>& tolerance = held.tolerance;
-	for (size_t r = 0; r < numRef; ++r)
-		tolerance[r] = input.params.reference.maxError[r] > 0 ? input.params.reference.maxError[r] : -1.f;
-	SpreadTolerance(tolerance, input.params.reference.faces);
-	Mesh probe;
-	probe.vertices.assign(input.vertices.begin(), input.vertices.end());
-	probe.faces.assign(input.faces.begin(), input.faces.end());
-	const TriangleBVH bvh(probe);
-	const Eigen::AlignedBox<Type, 3> box = bvh.GetAABBox();
-	BS::light_thread_pool pool(input.params.threads);
-	ParallelForPool(pool, numRef, [&](size_t r) {
-		if (!(box.squaredExteriorDistance(refVertices[r]) <= tolerance[r]))
-			return;
-		const TriangleBVH::NearestNeighbor nearest = bvh.NearestPoint(refVertices[r], std::sqrt(tolerance[r]) * 1.001f + std::numeric_limits<float>::min());
-		if (!nearest.IsValid() || !(nearest.dist * nearest.dist <= tolerance[r]))
-			return;
-		held.holder[r] = nearest.idxFace;
-		held.gap[r] = nearest.dist;
-	});
-	FindUnder(input, box, pool, held);
-	return held;
-}
-
-// Cut the reference down to its faces at a vertex the mesh holds or under a
-// vertex of the mesh, and three rings more. Returns the index in the part of each vertex, NO_ID when cut.
-std::vector<uint32_t> CutReference(const SimplifyInput& input, const Reference& held, DecimatorPart& part)
-{
-	const std::span<const Vertex> refVertices = input.params.reference.vertices;
-	const std::span<const Face> refFaces = input.params.reference.faces;
-	const size_t numRef = refVertices.size();
-	std::vector<uint8_t> near(numRef), taken(refFaces.size(), 0);
-	for (size_t r = 0; r < numRef; ++r)
-		near[r] = held.holder[r] != NO_ID;
-	for (const uint32_t f : held.under)
-		if (f != NO_ID)
-			near[refFaces[f][0]] = near[refFaces[f][1]] = near[refFaces[f][2]] = 1;
-	for (int ring = 0; ring < 4; ++ring) {
-		std::vector<uint8_t> next(near);
-		for (size_t f = 0; f < refFaces.size(); ++f) {
-			const Face& face = refFaces[f];
-			if (taken[f] || !(near[face[0]] || near[face[1]] || near[face[2]]))
-				continue;
-			if (!IsSurface(refVertices, face))
-				continue;
-			taken[f] = 1;
-			next[face[0]] = next[face[1]] = next[face[2]] = 1;
-		}
-		near.swap(next);
-	}
-	std::vector<uint32_t> local(numRef, NO_ID);
-	for (size_t f = 0; f < refFaces.size(); ++f) {
-		if (!taken[f])
-			continue;
-		Face face = refFaces[f];
-		for (int c = 0; c < 3; ++c) {
-			uint32_t& index = local[face[c]];
-			if (index == NO_ID) {
-				index = static_cast<uint32_t>(part.refId.size());
-				part.refId.push_back(face[c]);
-			}
-			face[c] = index;
-		}
-		part.refFaces.push_back(face);
-	}
-	part.refVertices = Gather(part.refId, refVertices);
-	part.refTolerance = Gather(part.refId, held.tolerance);
-	return local;
-}
-
-// Give the part, which is the whole mesh, the caller's reference: each vertex of
-// it goes to the vertex of the mesh that sits on it, or to the nearest face when
-// that is within its tolerance; any other is held by nothing here, like one
-// beyond the outline of a piece.
-void SetReference(const SimplifyInput& input, DecimatorPart& part)
-{
-	Reference held = HoldReference(input);
-	const std::vector<uint32_t> local = CutReference(input, held, part);
-	part.tolerance = std::move(held.toleranceAt);
-	const size_t numVertices = input.vertices.size(), numFaces = input.faces.size();
-	part.refIndex.assign(numVertices, NO_ID);
-	part.ownedHead.assign(numFaces, NO_ID);
-	part.ownedNext.assign(part.refVertices.size(), NO_ID);
-	part.faceError.assign(numFaces, 0.f);
-	part.record = DecimatorPart::Record::Vertices;
-	for (size_t r = 0; r < local.size(); ++r) {
-		const FIndex f = held.holder[r];
-		if (f == NO_ID || local[r] == NO_ID)
-			continue;
-		const Face& face = input.faces[f];
-		int on = 0;
-		while (on < 3 && !(input.vertices[face[on]] == input.params.reference.vertices[r] && part.refIndex[face[on]] == NO_ID))
-			++on;
-		if (on < 3) {
-			part.refIndex[face[on]] = local[r];
-			continue;
-		}
-		part.ownedNext[local[r]] = part.ownedHead[f];
-		part.ownedHead[f] = local[r];
-		part.faceError[f] = std::max(part.faceError[f], held.gap[r]);
-	}
-	// A locked vertex on an open edge is the outline of a piece cut from a larger
-	// mesh: the reference goes on beyond it.
-	if (!input.locked.empty()) {
-		part.frozen = input.OpenVertices();
-		for (size_t v = 0; v < numVertices; ++v)
-			part.frozen[v] = part.frozen[v] && input.locked[v];
-	}
-}
-
 // One kernel on the whole mesh.
 SimplifiedMesh SimplifyWhole(const SimplifyInput& input, size_t targetFaces, SimplifyArraysResult& result)
 {
@@ -239,8 +63,10 @@ SimplifiedMesh SimplifyWhole(const SimplifyInput& input, size_t targetFaces, Sim
 	std::iota(part.vertexId.begin(), part.vertexId.end(), 0u);
 	part.options.targetFaces = targetFaces;
 	input.SetVertices(part);
-	if (input.external)
-		SetReference(input, part);
+	if (input.external) {
+		BS::light_thread_pool pool(input.params.threads);
+		CallerReference(input, pool).SetPart(part);
+	}
 #ifdef HALFMESH_TEST_HOOKS
 	const bool checks = input.distance && input.params.checkEdgeRecordsForTest;
 	// (the kernel takes the reference of the part)
@@ -355,7 +181,7 @@ void WriteResult(const SimplifyInput& input, SimplifiedMesh mesh, SimplifyArrays
 bool SimplifyReference::Valid() const
 {
 	const size_t numVertices = vertices.size();
-	return numVertices > 0 && !faces.empty() && maxError.size() == numVertices && std::all_of(faces.begin(), faces.end(), [numVertices](const Face& face) { return face[0] < numVertices && face[1] < numVertices && face[2] < numVertices; });
+	return numVertices > 0 && !faces.empty() && maxError.size() == numVertices && std::all_of(maxError.begin(), maxError.end(), [](float bound) { return std::isfinite(bound); }) && std::any_of(maxError.begin(), maxError.end(), [](float bound) { return bound > 0; }) && std::all_of(faces.begin(), faces.end(), [numVertices](const Face& face) { return face[0] < numVertices && face[1] < numVertices && face[2] < numVertices; });
 }
 
 SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<const Face> faces, const SimplifyParams& params)
@@ -391,7 +217,8 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<
 	const size_t targetFaces = params.target == 1.f  ? size_t(1)
 	                           : params.target > 1.f ? static_cast<size_t>(std::llround(params.target))
 	                                                 : RoundCast<size_t>(numFaces * params.target);
-	if (repaired.unchanged && numFaces <= targetFaces) {
+	const bool measures = params.reference.Given(); // also a mesh nothing is taken from
+	if (repaired.unchanged && numFaces <= targetFaces && !measures) {
 		result.unchanged = true;
 		return result;
 	}
@@ -401,9 +228,9 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<
 	                                                                                : kDefaultPartFaces;
 	PartsReport report;
 	SimplifiedMesh mesh;
-	if (numFaces <= targetFaces)
+	if (numFaces <= targetFaces && !measures)
 		mesh = TakeRepaired(input, repaired);
-	else if (!input.external && params.target == 1.f && numFaces >= size_t(partFaces) * kMinParts)
+	else if (params.target == 1.f && numFaces >= size_t(partFaces) * kMinParts)
 		mesh = SimplifyInParts(input, partFaces, start, result, report);
 	else
 		mesh = SimplifyWhole(input, targetFaces, result);
@@ -413,7 +240,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<
 		REPORT_STATUS("Mesh decimated: {} -> {} faces in {} parts ({:.2f}s: partition {:.2f}, parts {:.2f}, borders {:.2f} over {} faces)",
 		              faces.size(), result.faces.size(), report.numParts, SecondsSince(start), report.partition, report.parts, report.borders, report.numBorderFaces);
 	else
-		REPORT_STATUS("Mesh decimated: {} -> {} faces ({:.2f}s)", faces.size(), result.faces.size(), SecondsSince(start));
+		REPORT_STATUS("Mesh decimated: {} -> {} faces in one part, on one thread ({:.2f}s)", faces.size(), result.faces.size(), SecondsSince(start));
 	return result;
 }
 

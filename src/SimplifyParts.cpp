@@ -12,10 +12,13 @@
 
 #include "SimplifyParts.h"
 #include "BorderRound.h"
+#include "CallerReference.h"
 #include "DecimatePart.h"
 #include "DecimatorQuadrics.h"
 #include "IndexUtils.h"
+#include "Morton.h"
 #include "ParallelFor.h"
+#include "Stage.h"
 #ifdef HALFMESH_TEST_HOOKS
 	#include "EdgeRecordsCheck.h"
 #endif
@@ -23,6 +26,9 @@
 #include <halfmesh/Util/Log.h>
 
 #include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -56,15 +62,6 @@ struct Partition
 	bool OnBorder(VIndex v) const { return partOf[v] == kBorder; }
 };
 
-// Spread the low kCellBits bits of x so that two zero bits follow each.
-uint32_t SpreadBits(uint32_t x)
-{
-	uint32_t code = 0;
-	for (unsigned bit = 0; bit < kCellBits; ++bit)
-		code |= ((x >> bit) & 1u) << (3 * bit);
-	return code;
-}
-
 // per face, the cell of its centroid, numbered along a Z curve
 std::vector<uint32_t> CellsOfFaces(const SimplifyInput& input, BS::light_thread_pool& pool)
 {
@@ -79,13 +76,13 @@ std::vector<uint32_t> CellsOfFaces(const SimplifyInput& input, BS::light_thread_
 		const Face& face = input.faces[f];
 		const Vertex centroid = (input.vertices[face[0]] + input.vertices[face[1]] + input.vertices[face[2]]) / Type(3);
 		const Vertex at = (centroid - box.min()).cwiseProduct(scale);
-		uint32_t code = 0;
+		uint64_t code = 0;
 		for (int axis = 0; axis < 3; ++axis) {
 			// a comparison that is false for NaN, which then lands in cell 0
 			const uint32_t cell = at[axis] >= 1 ? static_cast<uint32_t>(std::min(at[axis], cells - 1)) : 0u;
 			code |= SpreadBits(cell) << axis;
 		}
-		cellOf[f] = code;
+		cellOf[f] = static_cast<uint32_t>(code);
 	});
 	return cellOf;
 }
@@ -328,44 +325,140 @@ void Stitch(const SimplifyInput& input, const Partition& cut, std::vector<Decima
 	}
 }
 
+// the seconds since the last call
+class Stopwatch
+{
+	public:
+	explicit Stopwatch(std::chrono::steady_clock::time_point start) :
+	    since(start) {}
+	double Lap()
+	{
+		const auto now = std::chrono::steady_clock::now();
+		return std::chrono::duration<double>(now - std::exchange(since, now)).count();
+	}
+
+	private:
+	std::chrono::steady_clock::time_point since;
+};
+
+// The first round of a mesh that is its own reference, or has none: each part is
+// built from the input, and the stage from what the parts leave. `facesAt`, which
+// the second round needs under the distance bound, is one more job beside them.
+void RunParts(const SimplifyInput& input, const Partition& cut, BS::light_thread_pool& pool, Stage& stage, FacesAtVertices& facesAt, SimplifyArraysResult& result)
+{
+	const size_t numParts = cut.NumParts();
+	std::vector<DecimatorPart> parts(numParts);
+	std::vector<PartRun> runs(numParts);
+	ParallelForEach(pool, numParts + (input.distance ? 1 : 0), [&](size_t p) {
+		if (p == numParts) {
+			facesAt = FacesAtVertices(input.vertices.size(), input.faces);
+			return;
+		}
+		BuildPart(input, cut, p, parts[p]);
+		runs[p] = DecimatePart(parts[p]);
+	});
+	for (size_t p = 0; p < numParts; ++p)
+		CountRun(parts[p], runs[p], result);
+	const auto numRefused = std::count_if(runs.begin(), runs.end(), [](const PartRun& run) { return !run.decimated; });
+	if (numRefused > 0)
+		REPORT_WARNING("Simplify: the half-edge structure refused {} of {} parts; they are not decimated", numRefused, numParts);
+	Stitch(input, cut, parts, runs, pool, stage);
+}
+
+// The input as the stage of a run against a reference of the caller's, whose rows
+// go into it.
+void SetStage(const SimplifyInput& input, CallerReference& held, Stage& stage)
+{
+	const size_t numVertices = input.vertices.size(), numFaces = input.faces.size();
+	stage.vertices.assign(input.vertices.begin(), input.vertices.end());
+	stage.origin.resize(numVertices);
+	std::iota(stage.origin.begin(), stage.origin.end(), VIndex(0));
+	stage.bound.resize(numVertices);
+	for (VIndex v = 0; v < numVertices; ++v)
+		stage.bound[v] = input.KernelBound(v);
+	stage.tolerance = std::move(held.toleranceAt);
+	stage.on = std::move(held.on);
+	stage.frozen = std::move(held.frozen);
+	stage.faces.assign(input.faces.begin(), input.faces.end());
+	stage.faceOrigin.resize(numFaces);
+	std::iota(stage.faceOrigin.begin(), stage.faceOrigin.end(), FIndex(0));
+	stage.faceGroup.assign(numFaces, 0);
+	stage.faceError = std::move(held.faceError);
+	stage.ownedHead = std::move(held.ownedHead);
+	stage.ownedNext = std::move(held.ownedNext);
+	stage.through.Reset(numFaces);
+}
+
+// The first round of a run against a reference of the caller's. An edge of that
+// passes over any border of two parts, so all go on record before any part changes,
+// and the parts are chunks of a stage from the start.
+void RunPartsOfStage(const Partition& cut, CallerReference& held, StageRunner& runner, Stage& stage)
+{
+	std::vector<std::vector<FIndex>> parts(cut.NumParts());
+	for (size_t p = 0; p < parts.size(); ++p)
+		parts[p].assign(cut.faces.begin() + cut.start[p], cut.faces.begin() + cut.start[p + 1]);
+	runner.RecordEdges(parts, *held.searched->tree);
+	held.searched.reset();
+	Pass pass;
+	pass.followed = true;
+	pass.inRegion.assign(stage.faces.size(), 1);
+	pass.joint.resize(stage.vertices.size());
+	pass.outline.resize(stage.vertices.size());
+	for (VIndex v = 0; v < stage.vertices.size(); ++v) {
+		pass.joint[v] = cut.OnBorder(v) && !stage.Frozen(v);
+		pass.outline[v] = cut.OnBorder(v) || stage.Frozen(v);
+	}
+	pass.chunks.resize(parts.size());
+	for (size_t p = 0; p < parts.size(); ++p)
+		pass.chunks[p].part.faceId = std::move(parts[p]);
+	runner.Run(pass);
+}
+
 } // namespace
 
 SimplifiedMesh SimplifyInParts(const SimplifyInput& input, unsigned partFaces, std::chrono::steady_clock::time_point start, SimplifyArraysResult& result, PartsReport& report)
 {
-	// the seconds since the last call
-	auto Lap = [since = start]() mutable {
-		const auto now = std::chrono::steady_clock::now();
-		return std::chrono::duration<double>(now - std::exchange(since, now)).count();
-	};
+	Stopwatch watch(start);
 	BS::light_thread_pool pool(input.params.threads);
+	std::optional<CallerReference> held;
+	if (input.external)
+		held.emplace(input, pool);
+	std::optional<Partition> cut = CutInParts(input, partFaces, pool);
+	report.numParts = cut->NumParts();
+	report.partition = watch.Lap();
+
 	Stage stage;
-	{
-		Partition cut = CutInParts(input, partFaces, pool);
-		const size_t numParts = report.numParts = cut.NumParts();
-		report.partition = Lap();
-
-		std::vector<DecimatorPart> parts(numParts);
-		std::vector<PartRun> runs(numParts);
-		ParallelForEach(pool, numParts, [&](size_t p) {
-			BuildPart(input, cut, p, parts[p]);
-			runs[p] = DecimatePart(parts[p]);
-		});
-		cut.faces = std::vector<FIndex>();
-		for (size_t p = 0; p < numParts; ++p)
-			CountRun(parts[p], runs[p], result);
-		const auto numRefused = std::count_if(runs.begin(), runs.end(), [](const PartRun& run) { return !run.decimated; });
-		if (numRefused > 0)
-			REPORT_WARNING("Simplify: the half-edge structure refused {} of {} parts; they are not decimated", numRefused, numParts);
-		report.parts = Lap();
-
-		Stitch(input, cut, parts, runs, pool, stage);
+	FacesAtVertices facesAt;
+	if (!input.external)
+		RunParts(input, *cut, pool, stage, facesAt, result);
+	std::optional<StageReference> reference;
+	if (input.external) {
+		facesAt = FacesAtVertices(held->vertices.size(), held->faces);
+		reference.emplace(StageReference{held->vertices, held->faces, held->tolerance, facesAt, &held->under});
+	} else if (input.distance) {
+		reference.emplace(StageReference{input.vertices, input.faces, input.tolerance, facesAt});
 	}
-	report.numBorderFaces = DecimateBorders(input, partFaces, pool, stage, result);
+	StageRunner runner(input, reference ? &*reference : nullptr, pool, stage, result);
+	if (input.external) {
+		result.maxError = std::sqrt(held->maxRatio);
+		SetStage(input, *held, stage);
+		RunPartsOfStage(*cut, *held, runner, stage);
+	}
+	cut.reset();
+	report.parts = watch.Lap();
+
+	report.numBorderFaces = DecimateBorders(input, partFaces, runner, stage, result);
 #ifdef HALFMESH_TEST_HOOKS
-	if (input.distance && input.params.checkEdgeRecordsForTest)
-		result.numEdgePointsAdrift = EdgePointsAdrift({.refVertices = input.vertices, .refFaces = input.faces, .refTolerance = input.tolerance, .vertices = stage.vertices, .faces = stage.faces, .on = stage.origin, .ownedHead = stage.ownedHead, .ownedNext = stage.ownedNext, .through = stage.through});
+	if (input.distance && input.params.checkEdgeRecordsForTest) {
+		EdgeRecords records{.refVertices = reference->vertices, .refFaces = reference->faces, .refTolerance = reference->tolerance, .vertices = stage.vertices, .faces = stage.faces, .on = stage.on.empty() ? stage.origin : stage.on, .ownedHead = stage.ownedHead, .ownedNext = stage.ownedNext, .through = stage.through};
+		if (input.external) {
+			records.givenVertices = input.vertices;
+			records.givenFaces = input.faces;
+		}
+		result.numEdgePointsAdrift = EdgePointsAdrift(records);
+	}
 #endif
-	report.borders = Lap();
+	report.borders = watch.Lap();
 	SimplifiedMesh& mesh = stage; // the rest goes with the stage
 	return std::move(mesh);
 }

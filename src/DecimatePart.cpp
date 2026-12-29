@@ -194,6 +194,13 @@ PartRun DecimatePart(DecimatorPart& part)
 	return *run;
 }
 
+bool RecordPart(DecimatorPart& part, const TriangleBVH& mesh, OutlineExits& exits)
+{
+	SplitPinchedVertices(part);
+	part.record = DecimatorPart::Record::Vertices;
+	return RecordEdges(part, mesh, exits);
+}
+
 void CountRun(const DecimatorPart& part, [[maybe_unused]] const PartRun& run, SimplifyArraysResult& result)
 {
 	result.maxError = std::max(result.maxError, std::sqrt(part.maxRatio));

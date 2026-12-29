@@ -244,6 +244,8 @@ add_library(halfmesh
 	src/DistanceBoundSetup.cpp
 	src/SimplifyInput.cpp
 	src/DecimatePart.cpp
+	src/CallerReference.cpp
+	src/Stage.cpp
 	src/BorderRound.cpp
 	src/SimplifyParts.cpp
 	src/MeshSimplifyDriver.cpp

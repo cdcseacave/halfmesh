@@ -19,6 +19,7 @@
 #include <halfmesh/Mesh.h>
 #include <halfmesh/Quadric.h>
 
+#include <unordered_map>
 #include <vector>
 
 namespace halfmesh {
@@ -27,6 +28,11 @@ namespace detail {
 // in a list of who holds each vertex of a reference: a vertex sits on it, by its
 // index; else a face holds it, or with NO_ID nobody
 inline constexpr uint32_t kOnVertex = 0x80000000u;
+
+// The outline of a piece whose reference goes on beyond it: by the EdgeKey() of a
+// reference edge that leaves by it, that of the edge of the outline where it did
+// before the first collapse; by the caller's ids.
+typedef std::unordered_map<uint64_t, uint64_t> OutlineExits;
 
 // The mesh a pass over pieces of it began with, by the caller's ids; nothing of
 // it changes during the pass.
@@ -38,6 +44,7 @@ struct Surroundings
 	const std::vector<float>& faceError; // DecimatorPart::faceError
 	const EdgeLists& through; // DecimatorPart::through, by the ids of the reference
 	const std::vector<uint32_t>& holder; // per vertex of the reference: who held it
+	const OutlineExits& exits; // of the outline of that mesh itself
 };
 
 // One manifold piece with part-local indices. Every per-vertex array follows
@@ -219,8 +226,8 @@ struct DecimatorPart
 	// out, quadric bound: per vertex, the root of the mean squared distance to
 	// the planes it merged, plus `spent`
 	std::vector<float> error;
-	// out, distance bound: the largest squared ratio of a measured distance to
-	// its tolerance among the collapses done
+	// distance bound: the largest squared ratio of a measured distance to its
+	// tolerance among the collapses done, added to what comes in
 	float maxRatio{0};
 #ifdef HALFMESH_TEST_HOOKS
 	DistanceCounters counters; // out, test builds only
@@ -235,6 +242,12 @@ struct DecimatorPart
 // Returns false when the faces do not form a manifold the half-edge structure can
 // hold, or with `offending` when the part is not within the tolerance.
 bool Decimate(DecimatorPart& part);
+
+// What Decimate() does with a part of Record::Vertices before its first collapse,
+// and no more: its edges go on record, with what they measure in `faceError` and
+// `maxRatio`, that to the nearest face of the whole `mesh`, and in `exits` where
+// they leave. False when the structure refuses it.
+bool RecordEdges(DecimatorPart& part, const TriangleBVH& mesh, OutlineExits& exits);
 
 #ifdef HALFMESH_TEST_HOOKS
 // test builds only: whether the distance bound finds every point of the

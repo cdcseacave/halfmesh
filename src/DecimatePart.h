@@ -30,6 +30,9 @@ struct PartRun
 // record begins under the quadric bound.
 PartRun DecimatePart(DecimatorPart& part);
 
+// RecordEdges() for a piece, the vertices it pinches at split first.
+bool RecordPart(DecimatorPart& part, const TriangleBVH& mesh, OutlineExits& exits);
+
 // The largest ratio and, in test builds, the counters of a part that was run.
 void CountRun(const DecimatorPart& part, const PartRun& run, SimplifyArraysResult& result);
 

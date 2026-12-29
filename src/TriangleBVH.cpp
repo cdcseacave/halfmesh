@@ -14,6 +14,7 @@
 #include <cmath>
 
 #include <halfmesh/Util/Geometry.h>
+#include "Morton.h"
 
 namespace halfmesh {
 
@@ -90,21 +91,8 @@ inline bool RayAABB(const TriangleBVH::Point& o, const TriangleBVH::Point& invDi
 	return tmax >= tmin;
 }
 
-// Bits of one axis in a Morton code, and the digit of the sort that orders them.
-constexpr unsigned MORTON_BITS = 21;
+// the digit of the sort that orders the Morton codes, in bits
 constexpr unsigned RADIX_BITS = 11;
-
-// The low MORTON_BITS bits of x, two zero bits after each.
-inline uint64_t SpreadBits(uint64_t x)
-{
-	x &= 0x1fffffull;
-	x = (x | x << 32) & 0x1f00000000ffffull;
-	x = (x | x << 16) & 0x1f0000ff0000ffull;
-	x = (x | x << 8) & 0x100f00f00f00f00full;
-	x = (x | x << 4) & 0x10c30c30c30c30c3ull;
-	x = (x | x << 2) & 0x1249249249249249ull;
-	return x;
-}
 
 } // namespace
 
@@ -364,7 +352,7 @@ void TriangleBVH::OrderByMorton()
 	for (const uint32_t p : prims)
 		range.extend(Point(faceBoxes[p].min() + faceBoxes[p].max()));
 	const Scalar extent = range.sizes().maxCoeff();
-	const Scalar most = Scalar((1u << MORTON_BITS) - 1);
+	const Scalar most = Scalar((1u << detail::kMortonBits) - 1);
 	const Scalar scale = extent > 0 ? most / extent : Scalar(0);
 	// one cell for all when the centers do not spread, or spread beyond what a
 	// float holds: the nodes then halve by count
@@ -376,11 +364,11 @@ void TriangleBVH::OrderByMorton()
 		const Point at = (box.min() + box.max() - lowest) * scale;
 		uint64_t code = 0;
 		for (int a = 0; a < 3; ++a)
-			code |= SpreadBits(static_cast<uint64_t>(std::clamp(at[a], Scalar(0), most))) << a;
+			code |= detail::SpreadBits(static_cast<uint64_t>(std::clamp(at[a], Scalar(0), most))) << a;
 		codes[i] = code;
 	}
 	// least significant digit first; a digit all codes share moves nothing
-	constexpr unsigned numDigits = (3 * MORTON_BITS + RADIX_BITS - 1) / RADIX_BITS;
+	constexpr unsigned numDigits = (3 * detail::kMortonBits + RADIX_BITS - 1) / RADIX_BITS;
 	constexpr size_t numValues = size_t(1) << RADIX_BITS;
 	std::vector<uint32_t> counts(numDigits * numValues, 0);
 	for (const uint64_t code : codes)

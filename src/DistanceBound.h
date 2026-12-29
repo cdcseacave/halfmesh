@@ -22,6 +22,7 @@
 #include "DistanceReference.h"
 
 #include <unordered_map>
+#include <utility>
 
 namespace halfmesh {
 namespace detail {
@@ -91,8 +92,11 @@ class DistanceBound
 	// reference vertices around each such place.
 	bool Adopt(std::vector<uint32_t>& offending);
 	// A part that comes with its lists alone, DecimatorPart::Record::Vertices: each
-	// reference edge is followed once and goes on record. Refuses nothing.
-	void RecordEdges();
+	// reference edge is followed once and goes on record. Refuses nothing. `mesh` is what
+	// the part is a piece of, where what is nearest to an edge may be a face beyond
+	// the part; null for a part that is the whole.
+	void RecordEdges(const TriangleBVH* mesh = nullptr);
+	OutlineExits TakeExits() { return std::move(exits); }
 
 	// the per-face rows of the part in the order of the faces that are left
 	void Finish();
@@ -237,10 +241,11 @@ class DistanceBound
 	// Where a reference edge from an end held in the piece to one held beyond it
 	// is handed over: at an edge of the outline, no further from it than the face
 	// beyond stood for already, or at a point of the reference edge itself, or
-	// nowhere; see DecimatorPart::outlineEdges. A part with nothing known beyond
-	// its outline (DecimatorPart::Record::Vertices) has the edge of the outline each
-	// reference edge left by before the first collapse, `exit`: the outline
-	// stays, so what lies beyond is asked for no more of the edge than then.
+	// nowhere; see DecimatorPart::outlineEdges. Where the reference goes on beyond
+	// the outline of the caller's mesh, and nobody holds the far end, it is the edge
+	// of the outline the reference edge left by before the first collapse, `exit`:
+	// the outline stays, so what lies beyond is asked for no more of the edge than
+	// then.
 	static constexpr uint64_t kNoExit = ~uint64_t(0);
 	struct Handover
 	{
@@ -273,9 +278,11 @@ class DistanceBound
 		float gap;
 	};
 	// What a walk before the first collapse is asked to tell: its steps, and the
-	// edge of the outline it left by. Such a walk may leave by any.
+	// edge of the outline it left by. Such a walk may leave by any. `share` is asked
+	// of it: the share of each squared tolerance the edge has to be within.
 	struct WalkNotes
 	{
+		float share{1};
 		std::vector<Crossed> steps;
 		uint64_t exit{kNoExit};
 	};
@@ -347,7 +354,8 @@ class DistanceBound
 	// DistanceBoundSetup.cpp
 	void ForgetCandidate();
 	bool FollowOnce(uint32_t ra, uint32_t rb, WalkNotes& notes);
-	bool HoldInPieces(PartSurface& surface, uint32_t ra, uint32_t rb, bool all);
+	bool Follow(uint32_t ra, uint32_t rb, WalkNotes& notes);
+	bool HoldInPieces(PartSurface& surface, uint32_t ra, uint32_t rb, bool all, const TriangleBVH* mesh = nullptr);
 	void AdoptVertices(Adoption& run);
 	void AdoptVertex(Adoption& run, uint32_t r, FIndex from);
 	void AdoptEdges(Adoption& run);
@@ -535,8 +543,8 @@ class DistanceBound
 	std::unordered_map<uint64_t, uint32_t> outlineAt;
 	std::vector<std::pair<uint64_t, uint32_t>> outlineThrough;
 	// With DecimatorPart::Record::Vertices: Handover::exit of each reference edge
-	// that has one.
-	std::unordered_map<uint64_t, uint64_t> exits;
+	// that has one. A part with `around` finds them there.
+	OutlineExits exits;
 };
 
 } // namespace detail

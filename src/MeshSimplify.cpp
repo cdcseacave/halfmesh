@@ -513,7 +513,7 @@ bool Mesh::Accepts(const SimplifyParams& params, const char* caller) const
 	if (!distance && params.wholeFaces)
 		return Refuse("wholeFaces belongs to the distance bound");
 	if (params.reference.Given() && !(distance && params.reference.Valid()))
-		return Refuse("a reference needs its vertices, its faces with every index inside them, one bound per reference vertex and the distance bound");
+		return Refuse("a reference needs its vertices, its faces with every index inside them, one finite bound per reference vertex with at least one of them positive, and the distance bound");
 	return true;
 }
 

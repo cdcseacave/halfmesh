@@ -102,13 +102,14 @@ struct SimplifyReference
 	std::span<const HalfMesh::Vertex> vertices;
 	std::span<const HalfMesh::Face> faces;
 	// the bound of each vertex, a SQUARED distance; one that is not positive
-	// takes the smallest next to it
+	// takes the smallest next to it. All finite, and at least one positive.
 	std::span<const float> maxError;
 
 	// whether any of it is given
 	bool Given() const { return !vertices.empty() || !faces.empty() || !maxError.empty(); }
-	// whether it is one to measure against: all three given, one bound for each
-	// vertex, and every face index inside the vertices
+	// whether it is one to measure against: all three given, one finite bound for
+	// each vertex and one of them positive, and every face index inside the
+	// vertices
 	bool Valid() const;
 };
 
@@ -138,12 +139,14 @@ struct SimplifyParams
 	// Distance bound only: what the distances are measured against, with its own
 	// bound. For a later pass over a mesh an earlier pass decimated: given the
 	// first input as the reference, both passes together stay within its bound.
-	// vertexMaxError then only locks, where it is not positive, and is returned;
-	// the vertexError returned is measured against the reference.
-	// A part of the mesh further from the reference than the bound stays as it
-	// is. A locked vertex on an open edge is taken for the outline of a piece
+	// A place is held to the smaller of the two bounds there, that of the
+	// reference and vertexMaxError, which still locks where it is not positive.
+	// A part of the mesh further from the reference than that stays as it is,
+	// and is left out of the errors returned, which are those of the whole
+	// output against the reference, whether a collapse touched it or not.
+	// A locked vertex on an open edge is taken for the outline of a piece
 	// cut from a larger mesh, where the reference goes on: no vertex merges onto
-	// it. Such a run is not cut into parts: it is single-threaded.
+	// it.
 	// Mesh::Simplify refuses one that is not Valid(); SimplifyArrays needs it to
 	// be.
 	SimplifyReference reference;
@@ -169,9 +172,10 @@ struct SimplifyParams
 	// replaces, both ways. A collapse inside the surface whose faces fold over
 	// each other cannot be compared and is rejected; one that moves a vertex
 	// on an open edge is left to the rule for open edges. It limits each
-	// collapse and not their sum: the largest errors get smaller, at the price
-	// of some faces, and are still not bounded. ErrorBound::Distance bounds
-	// them.
+	// collapse and not their sum: it trims the largest errors, at the price of
+	// some faces and time, and does not bound them. At about 1 tolerance
+	// ErrorBound::Distance keeps fewer faces and is a limit; this is for a mesh
+	// where that takes too long.
 	float maxStep{0};
 	// Distance bound only: every face a collapse changes is shown within the
 	// bound of the input all over. Without it a new face is measured along
@@ -256,18 +260,22 @@ struct SimplifyArraysResult
 	// the smaller of the two it replaced, also when a mask locked it)
 	std::vector<float> vertexMaxError;
 	// With a bound given: the error spent at each output vertex, a SQUARED
-	// distance. Distance bound: the largest deviation measured on the faces
-	// around the vertex. Quadric bound: the mean squared distance to the planes
-	// the vertex merged, SimplifyParams::vertexError included.
+	// distance. Distance bound: the largest distance on the faces around the
+	// vertex, measured or bounded from above. It may exceed vertexMaxError of
+	// the vertex, since those faces reach places with a larger bound, and it is
+	// no input to a later pass. Quadric bound: the mean squared distance to the
+	// planes the vertex merged, SimplifyParams::vertexError included, for a
+	// later pass to be given.
 	std::vector<float> vertexError;
 	// distance bound: the largest ratio of a distance, measured or bounded
-	// from above, to its tolerance among the collapses done; never above 1
+	// from above, to the tolerance at its place, never above 1. Of the
+	// collapses done, or with a reference of the whole output.
 	float maxError{0};
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only: the chunks the second round of a run in parts was cut
-	// into, those of its last pass, and the passes whose chunks shared the
-	// working input for a reference
-	unsigned numChunks{0}, numJointChunks{0}, numSharedPasses{0};
+	// into, the passes after its first and their chunks, and the passes whose
+	// chunks shared one reference
+	unsigned numChunks{0}, numJointPasses{0}, numJointChunks{0}, numSharedPasses{0};
 	// test builds only, distance bound: the parts that began with a phase
 	// under the quadric bound and were measured whole after it, and how often
 	// that phase was run for them in all
