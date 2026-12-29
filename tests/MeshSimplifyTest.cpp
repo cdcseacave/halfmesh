@@ -2624,7 +2624,7 @@ static void ExpectSameMesh(const Mesh& a, const Mesh& b)
 // The quadric bound holds a mean over the planes a vertex merged, and one
 // collapse may still move the surface past the tolerance: a limit on the step
 // takes the largest of those away, at the price of some faces. The distance
-// bound does not read it.
+// bound refuses it.
 TEST(SimplifyParams, AStepLimitShortensTheTailOfTheQuadricBound)
 {
 	const Mesh input = BumpySphere(33);
@@ -2650,10 +2650,9 @@ TEST(SimplifyParams, AStepLimitShortensTheTailOfTheQuadricBound)
 	EXPECT_LT(DeviationFrom(limited, input).edges, DeviationFrom(plain, input).edges);
 	EXPECT_TRUE(limited.BuildHalfEdges());
 	EXPECT_TRUE(limited.ValidateHalfMesh());
+	EXPECT_FALSE(params.Conflict());
 	params.bound = ErrorBound::Distance;
-	const Mesh measured = Run();
-	params.maxStep = 0;
-	ExpectSameMesh(measured, Run());
+	EXPECT_TRUE(params.Conflict());
 }
 
 // The step is compared over all the faces around it, however many: on a flat
