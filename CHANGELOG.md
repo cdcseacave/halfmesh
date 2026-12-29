@@ -26,13 +26,18 @@ faster. Bounded runs return different faces than 0.5.3 for the same input.
   bound again, and both passes together stay within it. The seam of pieces that
   share a cut is decimated this way as if the mesh had never been cut;
   `Mesh::DecimatePiece` adds the fill of a hole it closes to the reference.
-  Such a run is single-threaded. **Python:** `reference_vertices`,
-  `reference_faces` and `reference_max_error` in the same three functions.
+  Each place is held to the smaller of the two bounds there, that of the reference
+  and `vertexMaxError`. The errors returned are those of the whole output against
+  the reference, also where nothing was removed. A large mesh runs in parts on all
+  threads, with the same result for any number of them. A reference without a
+  positive bound, or with one that is not finite, is refused. **Python:**
+  `reference_vertices`, `reference_faces` and `reference_max_error` in the same
+  three functions; `docs/PYTHON.md` has a section on tiled meshes.
 - **A limit on how far one collapse of the quadric bound moves the surface.**
   `SimplifyParams::maxStep` (0, the default, is no limit) rejects a collapse
   whose faces are more than that many tolerances from the faces they replace.
-  The largest errors get smaller for some more faces; they are still not
-  bounded, which takes `ErrorBound::Distance`, and that refuses it.
+  It trims the largest errors for some more faces and does not bound them, which
+  takes `ErrorBound::Distance`; that refuses it.
   **Python:** `max_step` in the
   same three functions; it raises `ValueError` with `bound="distance"`.
 - **`TriangleBVH::Split::Morton`**: a tree cut along a Z-order curve, several
@@ -49,7 +54,7 @@ faster. Bounded runs return different faces than 0.5.3 for the same input.
   hundred more. A part is first decimated under the quadric bound at a share of
   each tolerance, measured whole, and then taken further collapse by collapse;
   vertices merge at an endpoint where they can; parts are smaller and share the
-  threads more evenly. **Python:** as above.
+  threads more evenly, as do the borders between them. **Python:** as above.
 - **A bounded run in parts is faster under the quadric bound too.** The outline
   of a part is made manifold before its first build, and the borders between
   parts take one pass fewer. Such a run returns slightly different faces, about
@@ -60,6 +65,8 @@ faster. Bounded runs return different faces than 0.5.3 for the same input.
   are the same. **Python:** no change.
 - `SimplifyResult::vertexError` and `maxError` may be bounds from above of the
   distance under `ErrorBound::Distance`, no longer always the measured value.
+  `vertexError` is then no input to a later pass, and may exceed the
+  `vertexMaxError` returned for its vertex.
   **Python:** the same for `vertex_error` and `max_error`.
 
 ### Removed
@@ -82,6 +89,8 @@ faster. Bounded runs return different faces than 0.5.3 for the same input.
 - The inside of an input face is not measured against the output, and the
   inside of most new faces only with `wholeFaces`.
 - `wholeFaces` takes long around a vertex that thousands of faces share.
+- A mesh of fewer than three parts (about 74,000 faces under the distance bound),
+  or a run with a face target, is decimated on one thread.
 
 ## [0.5.3]
 

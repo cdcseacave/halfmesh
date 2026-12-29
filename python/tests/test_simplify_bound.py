@@ -246,3 +246,78 @@ def test_simplify_rejects_vertices_of_another_shape(vertices):
     f = np.array([[0, 1, 2]], np.uint32)
     with pytest.raises(ValueError, match=r"vertices must have shape"):
         hm.simplify(vertices, f, vertex_max_error=np.full(4, 1e-5, np.float32), locked=np.zeros(4, bool))
+
+
+def _reference(v, f, bound):
+    return dict(bound="distance", reference_vertices=v, reference_faces=f, reference_max_error=bound)
+
+
+@pytest.mark.parametrize("call", [hm.simplify, hm.decimate_piece, hm.finish_seam])
+@pytest.mark.parametrize(
+    "entries, match",
+    [
+        (0.0, "reference_max_error has no positive entry: a reference needs at least one positive bound"),
+        (-1.0, "reference_max_error has no positive entry"),
+        (np.nan, "reference_max_error must be finite"),
+        ([1e-5, np.nan], "reference_max_error must be finite"),
+        ([1e-5, np.inf], "reference_max_error must be finite"),
+    ],
+)
+def test_a_reference_without_a_usable_bound_is_rejected(call, entries, match):
+    v, f = _wavy_grid(16)
+    bound = np.full(len(v), np.ravel(entries)[0], np.float32)
+    bound[7] = np.ravel(entries)[-1]
+    with pytest.raises(ValueError, match=match):
+        call(v, f, vertex_max_error=np.full(len(v), 1e-5, np.float32), **_reference(v, f, bound))
+
+
+def test_a_reference_may_leave_some_of_its_bounds_out():
+    v, f = _wavy_grid(33)
+    bound = np.full(len(v), 1e-5, np.float32)
+    some = bound.copy()
+    some[::50] = -1.0
+    of = hm.simplify(v, f, vertex_max_error=bound, **_reference(v, f, some))[1]
+    assert np.array_equal(of, hm.simplify(v, f, vertex_max_error=bound, **_reference(v, f, bound))[1])
+
+
+def test_the_smaller_of_the_two_bounds_holds():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    hv, hf = hm.simplify(v, f, vertex_max_error=bound / 4, bound="distance")[:2]
+    own = np.full(len(hv), 1e-5, np.float32)
+    agreeing = hm.simplify(hv, hf, vertex_max_error=own, **_reference(v, f, bound))
+    # four times the distance for the reference: the mesh is held to its own bound
+    ov, of, info = hm.simplify(hv, hf, vertex_max_error=own, return_info=True, **_reference(v, f, bound * 16))
+    limit = np.sqrt(1e-5) * 1.001
+    assert len(of) < len(hf) and info["max_error"] <= 1
+    assert _distance_to_surface(v, ov, of).max() <= limit
+    assert _distance_to_surface(ov, v, f).max() <= limit
+    # and the other way round
+    wide = hm.simplify(hv, hf, vertex_max_error=own * 16, **_reference(v, f, bound))
+    assert np.array_equal(wide[0], agreeing[0]) and np.array_equal(wide[1], agreeing[1])
+
+
+def test_the_error_against_a_reference_is_that_of_the_whole_output():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    hv, hf = hm.simplify(v, f, vertex_max_error=bound / 4, bound="distance")[:2]
+    ov, of, info = hm.simplify(hv, hf, vertex_max_error=np.full(len(hv), 1e-5, np.float32), locked=np.ones(len(hv), bool),
+                               return_info=True, **_reference(v, f, bound))
+    assert len(of) == len(hf)  # nothing was removed
+    ends = v[np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])]
+    points = np.concatenate([v, ends[:, 0] * 0.5 + ends[:, 1] * 0.5])
+    sampled = max(_distance_to_surface(points, ov, of).max(), _distance_to_surface(ov, v, f).max()) / np.sqrt(1e-5)
+    assert sampled > 0.3
+    assert info["max_error"] == pytest.approx(sampled, rel=0.05)
+    assert np.sqrt(info["vertex_error"].max() / 1e-5) == pytest.approx(sampled, rel=0.05)
+
+
+def test_a_reference_run_in_parts_is_the_same_for_any_thread_count():
+    v, f = _wavy_grid(290)
+    bound = np.full(len(v), 1e-8, np.float32)
+    hv, hf = hm.simplify(v, f, vertex_max_error=bound / 4, bound="distance")[:2]
+    assert len(hf) > 74000  # large enough to be cut
+    one, more = (hm.simplify(hv, hf, vertex_max_error=np.full(len(hv), 1e-8, np.float32), threads=threads, **_reference(v, f, bound))
+                 for threads in (1, 8))
+    assert len(one[1]) < len(hf)
+    assert np.array_equal(one[0], more[0]) and np.array_equal(one[1], more[1])

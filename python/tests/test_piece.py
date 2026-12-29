@@ -221,14 +221,6 @@ def test_finish_seam_against_the_pieces_input_has_the_whole_bound():
     assert _distance_to_vertices_of(halves[0], v, f).max() <= limit
 
 
-def test_the_bound_of_the_reference_is_what_counts():
-    v, f = _wavy_grid(33, seed=3)
-    reference = dict(reference_vertices=v, reference_faces=f, reference_max_error=np.full(len(v), 1e-5, np.float32))
-    faces = [len(hm.simplify(v, f, vertex_max_error=np.full(len(v), own, np.float32), bound="distance", **reference)[1])
-             for own in (1e-5, 1e-9)]
-    assert faces[0] == faces[1] < len(f) // 2
-
-
 def test_a_reference_out_of_reach_leaves_the_mesh_as_it_is():
     v, f = _wavy_grid(33, seed=3)
     bound = np.full(len(v), 1e-5, np.float32)

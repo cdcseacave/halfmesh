@@ -514,8 +514,10 @@ no vertex moved; `repair = false` refuses such input instead).
   the surface well past the tolerance; with a limit the faces after a collapse
   are compared with the faces it replaces, both ways. A collapse whose faces
   fold over each other cannot be compared and is rejected; one that moves a
-  vertex on an open edge is left to the rule for open edges. The largest errors
-  get smaller, for some more faces, and are still not bounded.
+  vertex on an open edge is left to the rule for open edges. It trims the largest
+  errors, for some more faces and time, and does not bound them. At about 1 the
+  distance bound keeps fewer faces and is a limit; `maxStep` is for a mesh where
+  that takes too long.
 - `partFaces`, `threads`: see below.
 
 A vertex on an open edge never moves. It leaves only by a collapse along the
@@ -534,7 +536,8 @@ A run without a face target on a mesh of at least three parts of `partFaces`
 faces (0 = the default) is cut into spatial parts. They are decimated in
 parallel with their borders frozen, and a second round, cut into pieces in turn,
 continues across the borders. The cuts depend on the input and `partFaces`
-alone, so `threads` (0 = all) changes the time, never the result.
+alone, so `threads` (0 = all) changes the time, never the result. A smaller mesh
+is decimated in one part, on one thread, and so is a run with a face target.
 
 #### The distance bound
 
@@ -555,24 +558,31 @@ where that does not show it, the face is cut in pieces that are measured. It
 takes longer and keeps a few more faces.
 
 Each vertex is held to the smallest bound among its own and its neighbours'.
-`SimplifyResult::vertexError` returns the largest squared distance around each
-vertex, and `maxError` the largest ratio of a distance to its tolerance, never
-above 1; both are measured or bounded from above.
+`SimplifyResult::maxError` returns the largest ratio of a distance to the
+tolerance at its place, never above 1, and `vertexError` the largest squared
+distance on the faces around each vertex; both are measured or bounded from
+above. `vertexError <= vertexMaxError` is not an invariant: `vertexMaxError` is
+the smallest bound of what merged onto the vertex, and the faces around it reach
+places with a larger one. Nor is `vertexError` an input to a later pass, as it is
+under the quadric bound.
 
 **A later pass.** A pass over a mesh that an earlier pass decimated is measured
 against that mesh, so the errors of the two add up. Give it the first input as
 its `reference` instead: `reference.vertices`, `reference.faces` and
-`reference.maxError` (one squared bound per reference vertex; one that is not
-positive takes the smallest next to it), all three or none. Both passes together
-then stay within the bound.
+`reference.maxError` (one squared bound per reference vertex, all finite and at
+least one positive; one that is not positive takes the smallest next to it), all
+three or none. Both passes together then stay within the bound.
 
 - The reference may be larger than the mesh and need not be manifold.
-- A part of the mesh further from the reference than the bound stays as it is.
+- A place is held to the smaller of the two bounds there, that of the reference
+  and `vertexMaxError`, which still locks where it is not positive.
+- A part of the mesh further from the reference than that stays as it is.
+- `maxError` and `vertexError` are those of the whole output against the
+  reference, also where no collapse touched it: every vertex of either, every
+  edge of the reference, and every edge a collapse made. What stays because it is
+  out of reach of the reference is not in them.
 - A locked vertex on an open edge is taken for the outline of a piece cut from a
   larger mesh, where the reference goes on: no vertex merges onto it.
-- `vertexMaxError` then only locks, where it is not positive, and is returned:
-  the bound of the reference is what counts.
-- Such a run is single-threaded.
 - `Mesh::Simplify` refuses one that is not `Valid()`; `SimplifyArrays` needs it
   to be.
 
@@ -596,7 +606,8 @@ not hang on and `simplify.locked` = the ones it does. What the pieces spent
 enters by the bound:
 
 - distance bound: `simplify.reference` = the pieces' input around the cut,
-  reaching a few input faces past the strip. The strip is then decimated as if the mesh had never
+  reaching past the vertices that may move by the largest tolerance and two input
+  faces, welded or not. The strip is then decimated as if the mesh had never
   been cut. The fill of a hole closed by the seam pass joins the reference.
 - quadric bound: `simplify.vertexError` = what the pieces' passes returned.
 
