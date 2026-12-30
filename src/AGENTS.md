@@ -11,7 +11,7 @@ quality/invariant bounds in `tests/` (see `tests/AGENTS.md`).
 
 ## TU map
 The `Mesh` class is split across several TUs by concern:
-- `HalfMesh.cpp` — half-edge build/connectivity (flat open-addressing edge pairing),
+- `HalfMesh.cpp` — half-edge build/connectivity (edges paired through the corners listed at their lower vertex),
   parity-agnostic `ConnectBorders`, `EnumerateHoles`, `ConnectedComponents`, edge
   collapse (`ERemove`) + validity predicates, and the in-place face ops `FAdd` /
   `FAddDisk` / `FRemoveBulk` (undo-log rollback, pinch splitting).
@@ -30,22 +30,50 @@ The `Mesh` class is split across several TUs by concern:
 - `Repair.cpp` — `RepairArrays` / `Mesh::Repair`: order-stable weld, degenerate and
   duplicate face drop, non-manifold vertex split and unreferenced vertex drop.
 - `FanSplit.h` — internal `FanSplitter`: groups the face corners at a vertex into fans
-  (used by `Repair.cpp`).
+  (used by `Repair.cpp` and `DecimatePart.cpp`).
 - `RepairShared.h` — internal `ComputeWeldRepresentatives`, shared by `Repair.cpp` and
   `MeshRepair.cpp`.
 - `MeshSimplify.cpp` — `Mesh::Simplify`: the unbounded QEM edge-collapse decimation on the
   half-edge structure (priority/exact mode and the fast threshold-sweep mode; setup is
   parallelized), and the dispatch of bounded / locked runs to `SimplifyArrays`; the file has
   explanatory comments on the QEM math.
-- `Decimator.h` / `.cpp` — internal bounded QEM kernel on one manifold part
-  (`detail::Decimate`): quadric and distance bounds, locks, open-boundary rule, shape
-  guards. The distance bound (`DistanceBound`) samples the input against the new fan,
-  certifies each new edge against the reference BVH, and tests a turned face at an open
-  edge whole. Single-threaded.
-- `MeshSimplifyDriver.cpp` — `SimplifyArrays`: repair, locks and tolerances, one kernel on
-  the whole mesh or spatial parts in parallel plus a second round across their borders
-  (`DecimateRegion`: chunks of the border strip in parallel, then the rings around the
-  vertices the chunks shared).
+- Bounded decimation (`SimplifyArrays`, everything `Mesh::Simplify` runs with bounds or
+  locks) is a driver over a single-threaded kernel. Each header explains its part.
+  - `MeshSimplifyDriver.cpp` — `SimplifyArrays` itself: repair, the run on the whole mesh
+    or in parts, and the result in the caller's terms.
+  - `SimplifyInput.h` / `.cpp` — the working input: locks, bounds, tolerances, error spent.
+  - `CallerReference.h` / `.cpp` — a reference given by the caller, and how the mesh lies
+    against it before anything is decimated: who holds what, and the smaller bound at each
+    place. `HeldOutline.h` / `.cpp` — that mesh as it came: where an edge of the reference
+    leaves it for good, over an outline that stays.
+  - `SimplifyParts.h` / `.cpp` — a large mesh: the partition, the first round over its
+    parts in parallel, and the stitch. Also any run against a caller's reference, a small
+    mesh as one part.
+  - `Stage.h` / `.cpp` — the mesh between the rounds with its rows (`Stage`), and a pass
+    over chunks of it in parallel (`StageRunner`): each chunk is built as a part with its
+    share of the reference, decimated and put back.
+  - `BorderRound.h` / `.cpp` — the second round, passes of the runner: over chunks that
+    follow the part borders, then around the vertices those chunks shared, where a large
+    island is itself cut.
+  - `DecimatePart.h` / `.cpp` — one part: pinched outline vertices split, and the two
+    phases of the distance bound (a run under the quadric bound at a share of each
+    tolerance, then measured whole and continued).
+  - `Decimator.h` / `.cpp` — the kernel, `detail::Decimate` on one manifold
+    `DecimatorPart`: the queue, placement, locks, the open-boundary rule and the shape
+    guards. `Collapse.h` is one candidate and the faces it changes, `DecimatorQuadrics`
+    the quadrics, `SurfaceGap` the closed-form gaps (`HeightGap` is what `maxStep` reads).
+  - `DistanceBound.h` — the class that decides under `ErrorBound::Distance`, and the
+    record it keeps; read its header comment first. `DistanceBound.cpp` tests and commits
+    one collapse, `DistanceBoundEdges.cpp` follows reference edges over the faces and hands
+    them over at an outline, `DistanceBoundFaces.cpp` shows a face within the tolerance all
+    over (`wholeFaces`, turned faces at an open edge), `DistanceBoundSetup.cpp` builds the
+    record of a part that comes without one.
+  - `DistanceReference.h` / `.cpp` — the surface the distance bound measures against, a
+    part's own or one that parts share.
+  - `EdgeLists.h` — the reference edges that pass over each face, a linked list per face.
+  - `IndexUtils.h` — row gathering, faces at vertices, edge keys and the index containers.
+    `Morton.h` — the Z-order of points, also of `TriangleBVH.cpp`.
+  - `EdgeRecordsCheck.h` / `.cpp` — test hooks only: checks the record from outside.
 - `MeshPiece.cpp` — `Mesh::DecimatePiece`: repair, hole closing, component removal and
   bounded `Simplify` as one call, carrying the per-vertex arguments through the stages.
 - `MeshRemesh.cpp` — `RemeshIsotropic` (flip/collapse/relocate/refine + fairing); parallel
@@ -71,7 +99,9 @@ The `Mesh` class is split across several TUs by concern:
   probe of `PackAtlas`'s fit-to-resolution search.
 - `TriangleKDTree.cpp` — median-split KD-tree (build + nearest-point/ray queries with
   branch-and-bound pruning); commented.
-- `TriangleBVH.cpp` — binned-SAH BVH build with a bounded traversal stack; nearest-point/ray
+- `TriangleBVH.cpp` — binned-SAH BVH build with a bounded traversal stack, or with
+  `Split::Morton` a quicker build along the Z-order of the faces under the same height
+  bound (what `DistanceReference.cpp` uses); nearest-point/ray
   queries take an optional `max_dist` bound and `NearestPoint` a `hint_face` warm start.
 - `ParallelFor.h` — internal shared parallel-for pool helper (`ParallelForPool`) used by the
   parallel phases above, and `ParallelForEach` for items of uneven cost (one index at a

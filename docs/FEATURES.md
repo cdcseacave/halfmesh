@@ -487,21 +487,15 @@ no vertex moved; `repair = false` refuses such input instead).
   bound. The planes that hold an open edge in place order and place the
   collapses and are not part of that mean. It is not a distance guarantee: a
   thin fold can vanish within it.
-  `ErrorBound::Distance` measures input and output against each other: every
-  input vertex and the quarter points of every input edge against the faces that
-  replace them, and every new edge, along its whole length, against the input.
-  A new face that touches an open edge and is turned more than 15 degrees
-  against the input under one of its corners is tested whole: there the input
-  may end below the face while other sheets still cover its edges. The inside
-  of any other new face, the inside of an input face, and the rest of an input
-  edge between its quarter points, is not measured. Each vertex is held to the
-  smallest bound among its own and its neighbours'. It keeps more faces and
-  takes several times longer.
-- `vertexError`: the error an earlier pass spent at each vertex (squared), so
-  that the passes together stay within the bound. `SimplifyResult::vertexError`
-  returns it and `maxError` the largest ratio of a measured distance to its
-  tolerance (distance bound only, never above 1). The distance bound and
-  `vertexError` need `vertexMaxError`.
+  `ErrorBound::Distance` holds the distance between the input and the output,
+  both ways, within the bound: see [below](#the-distance-bound). It keeps more
+  faces and takes several times longer.
+- `vertexError` (quadric bound only): the error an earlier pass spent at each
+  vertex (squared, as `SimplifyResult::vertexError` returned it). The pass then
+  works with what is left. Needs `vertexMaxError`.
+- `reference`, `wholeFaces`: distance bound only, see
+  [below](#the-distance-bound). `Mesh::Simplify` refuses an option of the other
+  bound: it warns and leaves the mesh as it is.
 - `locked`: nonzero locks. The vertex stays at its exact position and an edge
   between two locked vertices is never removed. An unlocked neighbour may
   collapse onto it unless that would join two locked vertices by a new edge.
@@ -514,6 +508,16 @@ no vertex moved; `repair = false` refuses such input instead).
   smallest new angle is below the limit and below the smallest angle of the
   faces it replaces. `regularize` (1e-3) places a merged vertex near its edge
   where the planes leave it free; the bound is tested without it.
+- `maxStep` (0 = no limit), quadric bound only: the furthest one collapse may
+  move the surface, in tolerances (the square root of the smaller bound of its
+  two vertices). The quadric bound holds a mean, so a single collapse can move
+  the surface well past the tolerance; with a limit the faces after a collapse
+  are compared with the faces it replaces, both ways. A collapse whose faces
+  fold over each other cannot be compared and is rejected; one that moves a
+  vertex on an open edge is left to the rule for open edges. It trims the largest
+  errors, for some more faces and time, and does not bound them. At about 1 the
+  distance bound keeps fewer faces and is a limit; `maxStep` is for a mesh where
+  that takes too long.
 - `partFaces`, `threads`: see below.
 
 A vertex on an open edge never moves. It leaves only by a collapse along the
@@ -530,11 +534,62 @@ bound.
 
 A run without a face target on a mesh of at least three parts of `partFaces`
 faces (0 = the default) is cut into spatial parts. They are decimated in
-parallel with their borders frozen, and a second round continues across the
-borders. That round is cut in turn: the pieces of the strip around the borders
-run in parallel with the vertices they share frozen, and a last pass goes around
-those vertices. The cuts depend on the input and `partFaces` alone, so `threads`
-(0 = all) changes the time, never the result.
+parallel with their borders frozen, and a second round, cut into pieces in turn,
+continues across the borders. The cuts depend on the input and `partFaces`
+alone, so `threads` (0 = all) changes the time, never the result. A smaller mesh
+is decimated in one part, on one thread, and so is a run with a face target.
+
+#### The distance bound
+
+What `ErrorBound::Distance` measures, for each collapse:
+
+- every input vertex and every input edge, along its whole length, against the
+  new faces that stand for it;
+- every new edge, along its whole length, against the input;
+- a new face at an open edge, whole, where it is turned against the input and
+  the input ends under it.
+
+What it does not measure: the inside of an input face, and the inside of any
+other new face. On a body a few tolerances thick a new face can therefore cut
+through the inside, further from the input than the bound while its edges are
+within it. `wholeFaces` (off by default) holds every new face within the bound
+all over: the input is followed under the face from triangle to triangle, and
+where that does not show it, the face is cut in pieces that are measured. It
+takes longer and keeps a few more faces.
+
+Each vertex is held to the smallest bound among its own and its neighbours'.
+`SimplifyResult::maxError` returns the largest ratio of a distance to the
+tolerance at its place, never above 1, and `vertexError` the largest squared
+distance on the faces around each vertex; both are measured or bounded from
+above. `vertexError <= vertexMaxError` is not an invariant: `vertexMaxError` is
+the smallest bound of what merged onto the vertex, and the faces around it reach
+places with a larger one. Nor is `vertexError` an input to a later pass, as it is
+under the quadric bound.
+
+**A later pass.** A pass over a mesh that an earlier pass decimated is measured
+against that mesh, so the errors of the two add up. Give it the first input as
+its `reference` instead: `reference.vertices`, `reference.faces` and
+`reference.maxError` (one squared bound per reference vertex, all finite and at
+least one positive; one that is not positive takes the smallest next to it), all
+three or none. Both passes together then stay within the bound.
+
+- The reference may be larger than the mesh and need not be manifold.
+- A place is held to the smaller of the two bounds there, that of the reference
+  and `vertexMaxError`, which still locks where it is not positive.
+- A part of the mesh further from the reference than that stays as it is.
+- `maxError` and `vertexError` are those of the whole output against the
+  reference, also where no collapse touched it: every vertex of either, every
+  edge of the reference, and every edge a collapse made. What stays because it is
+  out of reach of the reference is not in them. An edge a collapse made is bounded
+  only as closely as it takes to show it within the tolerance, so `maxError` can
+  come out near 1 where the surfaces lie on each other.
+- Weld the mesh first where its open edges coincide: along two that lie on each
+  other many more faces stay, since the nearest face does not say which of the two
+  a vertex of the reference belongs to.
+- A locked vertex on an open edge is taken for the outline of a piece cut from a
+  larger mesh, where the reference goes on: no vertex merges onto it.
+- `Mesh::Simplify` refuses one that is not `Valid()`; `SimplifyArrays` needs it
+  to be.
 
 ### Pieces of a larger mesh
 
@@ -546,26 +601,31 @@ middle stages. `PieceParams` holds `repair`, `closeHoles`, `holes`,
 by the mesh as passed in and follows the vertices through the stages; a vertex a
 hole fill adds takes the smallest positive bound of its hole's rim (locked when
 the rim has none) and no mask selects it. `PieceResult` adds `holesClosed` and
-`componentsRemoved` to `SimplifyResult`. A wrong-sized argument, or a distance bound or spent error
-without a bound, is refused with a warning and the mesh is left untouched.
+`componentsRemoved` to `SimplifyResult`. Arguments that do not fit are refused
+with a warning and the mesh is left untouched.
 
 To decimate pieces that share a cut, lock the cut in each piece's own pass
 (`lockBoundaryMask`), weld the pieces, and run `DecimatePiece` on the strip of
-faces around the cut with `holes.only` = the vertices the rest of the mesh does
-not hang on, `simplify.locked` = the ones it does, and `simplify.vertexError` =
-what the pieces' passes spent. The weld, the choice of the strip and the bound
-of each strip vertex are the caller's; the finish never needs more than the
-strip, and its origin maps (`TrackOrigins()`) say which elements survived. Under
-the distance bound the pieces usually leave little of the budget at the cut, so
-the seam pass removes few vertices there unless the pieces were given only part
-of the bound.
+faces around the cut, with `holes.only` = the vertices the rest of the mesh does
+not hang on and `simplify.locked` = the ones it does. What the pieces spent
+enters by the bound:
+
+- distance bound: `simplify.reference` = the pieces' input around the cut,
+  reaching past the vertices that may move by the largest tolerance and two input
+  faces, welded or not. The strip is then decimated as if the mesh had never
+  been cut. The fill of a hole closed by the seam pass joins the reference.
+- quadric bound: `simplify.vertexError` = what the pieces' passes returned.
+
+The weld, the choice of the strip and the bound of each strip vertex are the
+caller's; the finish never needs more than the strip, and its origin maps
+(`TrackOrigins()`) say which elements survived.
 
 Supporting machinery: `TQuadric` ([`Quadric.h`](../include/halfmesh/Quadric.h))
 and the indexed mutable heap `TPriorityQueue`
 ([`PriorityQueue.h`](../include/halfmesh/PriorityQueue.h)).
 Implementation: `src/MeshSimplify.cpp` (unbounded), `src/MeshSimplifyDriver.cpp`
-and `src/Decimator.cpp` (bounded and locked), `src/MeshPiece.cpp` · example:
-`examples/Decimate.cpp`.
+(bounded and locked; `src/AGENTS.md` maps the files behind it), `src/MeshPiece.cpp` ·
+example: `examples/Decimate.cpp`.
 
 ## Isotropic remeshing
 
@@ -739,7 +799,10 @@ ray intersection:
   binned-SAH, flattened node array, bounded traversal stack, and a `hintFace`
   warm start for coherent query streams. The default accelerator for texture
   baking ("markedly faster for the millions of queries a bake issues") and
-  remeshing's surface projection.
+  remeshing's surface projection. Built with `Split::Morton` it orders the
+  faces along a Z-order curve instead: a tree that is several times quicker to
+  build and somewhat slower to query, for a few queries per face. The answers
+  are the same, up to which of several equally near faces is named.
 - **`TriangleKdTree`** ([`TriangleKDTree.h`](../include/halfmesh/TriangleKDTree.h)) —
   median-split kd-tree; simpler, still ≥10× brute force (asserted by the perf
   harness).

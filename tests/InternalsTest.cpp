@@ -24,6 +24,7 @@
 #include "Decimator.h"
 #include "MeshRemeshShared.h"
 #include "ParallelFor.h"
+#include "SurfaceGap.h"
 
 #include <halfmesh/TriangleBVH.h>
 
@@ -365,6 +366,68 @@ TEST(InternalsTest, AVertexGivenAsMovedStaysMoved)
 	EXPECT_LT(part.faces.size(), size_t(72));
 	for (const uint8_t moved : part.moved)
 		EXPECT_EQ(moved, 1);
+}
+
+// The quadric bound is a mean over planes: it lets a lone raised vertex go.
+// With `leaveWithin` a vertex leaves its input place only while that place
+// stays within the tolerance of the new faces.
+TEST(InternalsTest, AVertexLeavesItsPlaceOnlyWithinTheTolerance)
+{
+	const int n = 8;
+	const uint32_t lifted = 4 * (n + 1) + 4;
+	const float height = 0.2f;
+	for (const bool limited : {false, true}) {
+		SCOPED_TRACE(limited);
+		halfmesh::detail::DecimatorPart part = GridPart(n, height * height);
+		part.vertices[lifted].z() = height;
+		part.options.leaveWithin = limited ? 0.25f : 0.f;
+		ASSERT_TRUE(halfmesh::detail::Decimate(part));
+		EXPECT_LT(part.faces.size(), size_t(2 * n * n) / 2);
+		bool inPlace = false;
+		for (size_t v = 0; v < part.vertices.size(); ++v)
+			inPlace = inPlace || (part.vertexId[v] == lifted && !part.moved[v] && part.vertices[v].z() == height);
+		EXPECT_EQ(inPlace, limited);
+	}
+}
+
+// A part that comes with a reference and no record of how it lies against it
+// is measured whole before any collapse: within the tolerance it goes on from
+// what it measured, and else names the reference vertices of the place.
+TEST(InternalsTest, AnUnmeasuredPartIsMeasuredAgainstItsReference)
+{
+	const int n = 8;
+	const uint32_t lifted = 4 * (n + 1) + 4;
+	const float tolerance = 0.05f;
+	for (const float height : {0.5f * tolerance, 2 * tolerance}) {
+		SCOPED_TRACE(height);
+		halfmesh::detail::DecimatorPart part = GridPart(n, tolerance * tolerance);
+		part.options.distance = true;
+		part.record = halfmesh::detail::DecimatorPart::Record::None;
+		part.reference = halfmesh::detail::DecimatorPart::Reference::Ancestor;
+		part.refVertices = part.vertices;
+		part.refVertices[lifted].z() = height;
+		part.refFaces = part.faces;
+		part.refId = part.vertexId;
+		part.refTolerance.assign(part.vertices.size(), tolerance * tolerance);
+		part.refIndex = part.vertexId;
+		part.refIndex[lifted] = math::NO_ID;
+		part.moved.assign(part.vertices.size(), 0);
+		part.moved[lifted] = 1;
+		const size_t numFaces = part.faces.size();
+		const bool within = height <= tolerance;
+		ASSERT_EQ(halfmesh::detail::Decimate(part), within);
+		if (within) {
+			EXPECT_TRUE(part.offending.empty());
+			EXPECT_LT(part.faces.size(), numFaces);
+			ASSERT_EQ(part.faceError.size(), part.faces.size());
+			// the lifted vertex is held by a face, which says how far it is
+			const float most = *std::max_element(part.faceError.begin(), part.faceError.end());
+			EXPECT_GE(most, height * 0.999f);
+			EXPECT_LE(most, tolerance * 1.001f);
+		} else {
+			EXPECT_NE(std::find(part.offending.begin(), part.offending.end(), lifted), part.offending.end());
+		}
+	}
 }
 
 TEST(InternalsTest, ParallelForEachRunsEveryIndexOnce)

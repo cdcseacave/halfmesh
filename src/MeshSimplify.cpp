@@ -21,6 +21,7 @@
 #include <halfmesh/Util/Maths.h>
 #include <halfmesh/Util/Log.h>
 
+#include <algorithm>
 #include <vector>
 #include <cmath>
 #include <cstddef>
@@ -491,30 +492,33 @@ void Mesh::Simplify(float decimateRatio, float minEdgeLength, float aggressivene
 	REPORT_STATUS_NOW("Mesh decimated: {} -> {} faces ({})", numFaces, halfMesh.FSize(), TIMER_STR());
 }
 
+bool Mesh::Accepts(const SimplifyParams& params, const char* caller) const
+{
+	const auto Refuse = [caller](const char* why) {
+		REPORT_WARNING("{}: {}; nothing done", caller, why);
+		return false;
+	};
+	const auto Fits = [this](size_t size) { return size == 0 || size == vertices.size(); };
+	if (!Fits(params.vertexMaxError.size()) || !Fits(params.vertexError.size()) || !Fits(params.locked.size()) || !Fits(params.lockBoundaryMask.size()))
+		return Refuse("a per-vertex argument does not have one entry for each vertex");
+	if (!(params.target > 0))
+		return Refuse("the target is not a face count or a fraction");
+	if (const char* conflict = params.Conflict())
+		return Refuse(conflict);
+	return true;
+}
+
 void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result)
 {
 	if (result)
 		*result = SimplifyResult();
 	if (vertices.empty() || (faces.empty() && halfMesh.Empty()))
 		return;
+	if (!Accepts(params, "Simplify"))
+		return;
 	const size_t numInput = vertices.size();
 	const bool hasBound = !params.vertexMaxError.empty();
 	const bool hasLocks = !params.locked.empty() || params.lockBoundary || !params.lockBoundaryMask.empty();
-	const auto wrongSize = [numInput](size_t size) { return size != 0 && size != numInput; };
-	if (wrongSize(params.vertexMaxError.size()) || wrongSize(params.locked.size()) || wrongSize(params.lockBoundaryMask.size()) || wrongSize(params.vertexError.size())) {
-		REPORT_WARNING("Simplify: a per-vertex argument does not have one entry for each of the {} vertices "
-		               "(vertexMaxError {}, locked {}, lockBoundaryMask {}, vertexError {}); nothing done",
-		               numInput, params.vertexMaxError.size(), params.locked.size(), params.lockBoundaryMask.size(), params.vertexError.size());
-		return;
-	}
-	if (!hasBound && (params.bound == ErrorBound::Distance || !params.vertexError.empty())) {
-		REPORT_WARNING("Simplify: the distance bound and vertexError need vertexMaxError; nothing done");
-		return;
-	}
-	if (!(params.target > 0)) {
-		REPORT_WARNING("Simplify: target {} is not a face count or a fraction; nothing done", params.target);
-		return;
-	}
 	if (!hasBound && !hasLocks) {
 		// the unbounded run repairs on its way in: with the repair off, refuse first
 		if (!params.repair && !faces.empty() && halfMesh.Empty() && !BuildHalfEdges()) {
@@ -522,8 +526,8 @@ void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result)
 			return;
 		}
 		const SimplifyParams defaults;
-		if (params.maxNormalChange != defaults.maxNormalChange || params.minAngle != defaults.minAngle || params.regularize != defaults.regularize || params.threads != defaults.threads)
-			REPORT_WARNING("Simplify: maxNormalChange, minAngle, regularize and threads apply only with a bound or a lock; ignored");
+		if (params.maxNormalChange != defaults.maxNormalChange || params.minAngle != defaults.minAngle || params.maxStep != defaults.maxStep || params.regularize != defaults.regularize || params.threads != defaults.threads)
+			REPORT_WARNING("Simplify: maxNormalChange, minAngle, maxStep, regularize and threads apply only with a bound or a lock; ignored");
 		Simplify(params.target);
 		return;
 	}

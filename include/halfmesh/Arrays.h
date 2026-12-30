@@ -84,21 +84,40 @@ enum class ErrorBound : uint8_t {
 	// replaced: fast, and not a bound on the distance between the surfaces
 	Quadric,
 	// the distance between the input and the output surface, both ways, as
-	// measured: every input vertex and the quarter points of every input edge
+	// measured: every input vertex and every input edge along its whole length
 	// against the faces that replace them, and every new edge along its whole
-	// length against the input. A new face at an open edge that is turned
-	// against the input under its corners is tested whole, since the input may
-	// end below it. The inside of any other new face, the inside of an input
-	// face and the rest of an input edge are not measured. Slower, and it
-	// keeps more faces.
+	// length against the input. A new face at an open edge is tested whole where
+	// it is turned against the input under its corners and the input ends under
+	// it. The inside of any other new face is measured only with
+	// SimplifyParams::wholeFaces, the inside of an input face never. Slower,
+	// and it keeps more faces.
 	Distance
+};
+
+// A surface that ErrorBound::Distance measures against in place of the input,
+// SimplifyParams::reference: all three arrays, or none. It may be larger than
+// the mesh and need not be manifold.
+struct SimplifyReference
+{
+	std::span<const HalfMesh::Vertex> vertices;
+	std::span<const HalfMesh::Face> faces;
+	// the bound of each vertex, a SQUARED distance; one that is not positive
+	// takes the smallest next to it. All finite, and at least one positive.
+	std::span<const float> maxError;
+
+	// whether any of it is given
+	bool Given() const { return !vertices.empty() || !faces.empty() || !maxError.empty(); }
+	// whether it is one to measure against: all three given, one finite bound for
+	// each vertex and one of them positive, and every face index inside the
+	// vertices
+	bool Valid() const;
 };
 
 // What Simplify may collapse and when it stops. The per-vertex arrays have one
 // entry per input vertex; on input that needs the implicit repair a copy of a
 // split vertex takes its source's entries. Through Mesh::Simplify,
-// maxNormalChange, minAngle, regularize and threads apply only with a bound or
-// a lock.
+// maxNormalChange, minAngle, maxStep, regularize and threads apply only with a
+// bound or a lock.
 struct SimplifyParams
 {
 	// faces to keep: in (0,1) a fraction of the input, > 1 a count, 1 no face
@@ -111,11 +130,24 @@ struct SimplifyParams
 	std::span<const float> vertexMaxError;
 	// what vertexMaxError bounds; Distance needs a bound
 	ErrorBound bound{ErrorBound::Quadric};
-	// Error a previous pass already spent at each vertex, as that pass returned
-	// it (a SQUARED distance, like the bound). This pass then works with what is
-	// left, so that two passes together stay within the bound of the first
-	// input. A negative or NaN entry counts as the whole bound spent. Empty: none.
+	// Quadric bound only: error a previous pass already spent at each vertex,
+	// as that pass returned it (a SQUARED distance, like the bound). This pass
+	// then works with what is left. A negative or NaN entry counts as the whole
+	// bound spent. Empty: none. A later pass under the distance bound is given
+	// the first input as its reference instead.
 	std::span<const float> vertexError;
+	// Distance bound only: what the distances are measured against, with its own
+	// bound. For a later pass over a mesh an earlier pass decimated: given the
+	// first input as the reference, both passes together stay within its bound.
+	// A place is held to the smaller of the two bounds there, that of the
+	// reference and vertexMaxError, which still locks where it is not positive.
+	// A part of the mesh further from the reference than that stays as it is,
+	// and is left out of the errors returned, which are those of the whole
+	// output against the reference, whether a collapse touched it or not.
+	// A locked vertex on an open edge is taken for the outline of a piece
+	// cut from a larger mesh, where the reference goes on: no vertex merges onto
+	// it.
+	SimplifyReference reference;
 	// vertices that must stay: a locked vertex that a face uses is in the output
 	// at its exact position (one that no face uses goes with the repair, like any
 	// other), and an edge between two locked vertices is never removed. An
@@ -132,6 +164,25 @@ struct SimplifyParams
 	// replaces: bad input never blocks, good regions never fall under minAngle.
 	float maxNormalChange{75};
 	float minAngle{5};
+	// Quadric bound only: the furthest one collapse may move the surface, in
+	// tolerances (the square root of the smaller bound of its two vertices);
+	// 0 = no limit. The faces after a collapse are compared with the faces it
+	// replaces, both ways. A collapse inside the surface whose faces fold over
+	// each other cannot be compared and is rejected; one that moves a vertex
+	// on an open edge is left to the rule for open edges. It limits each
+	// collapse and not their sum: it trims the largest errors, at the price of
+	// some faces and time, and does not bound them. At about 1 tolerance
+	// ErrorBound::Distance keeps fewer faces and is a limit; this is for a mesh
+	// where that takes too long.
+	float maxStep{0};
+	// Distance bound only: every face a collapse changes is shown within the
+	// bound of the input all over. Without it a new face is measured along
+	// its edges, and whole only at an open edge where the input ends under
+	// it: on a body a few tolerances thick a face can then cut through the
+	// inside, further from the input than the bound while its edges and the
+	// input around it are within it. It takes longer and keeps a few more
+	// faces.
+	bool wholeFaces{false};
 	// Weight of the regularizer against one face plane; 0 disables. It adds to
 	// each vertex the squared distance to the line through it along its normal,
 	// so that where the surface is flat and the planes say nothing, short edges
@@ -141,14 +192,61 @@ struct SimplifyParams
 	// false refuses input that is not manifold as indexed instead of repairing it
 	bool repair{true};
 	// A run without a face target on a mesh of at least three parts is cut into
-	// spatial parts of about this many faces (0 = the default), decimated in
-	// parallel with their borders locked, and finished across the borders by a
-	// second round that continues from the first, itself in pieces that run in
-	// parallel. The cut depends on the input alone.
+	// spatial parts of about this many faces (0 = the default, which is smaller
+	// under the distance bound), decimated in parallel with their borders
+	// locked, and finished across the borders by a second round that continues
+	// from the first, itself in pieces that run in parallel. The cut depends on
+	// the input alone.
 	unsigned partFaces{0};
 	// worker threads, 0 = all; the result does not depend on it
 	unsigned threads{0};
+
+	// Why these options cannot be run together, null when they can: an option of
+	// the other bound, or one whose bound is missing. Mesh::Simplify refuses
+	// them; SimplifyArrays needs options without a conflict.
+	const char* Conflict() const;
+#ifdef HALFMESH_TEST_HOOKS
+	// test builds only, distance bound: the result counts the points of input
+	// edges that nothing on record holds, SimplifyArraysResult::numEdgePointsAdrift
+	bool checkEdgeRecordsForTest{false};
+#endif
 };
+
+#ifdef HALFMESH_TEST_HOOKS
+// test builds only: what the distance bound did, added up over all it ran on
+struct DistanceCounters
+{
+	// the parts that began with a phase under the quadric bound and were
+	// measured whole after it, and how often that phase was run for them in all
+	size_t numPhasedParts{0}, numPhaseRuns{0};
+	// the times an input edge was put on record at a face it passes over
+	// between the faces that hold its ends
+	size_t numThroughEdges{0};
+	// with a reference given: the reference edges that left the mesh through
+	// its held outline before the first collapse, each of which leaves by the
+	// same edge of the outline after
+	size_t numOutlineExits{0};
+	// the times a face at an open edge was found turned against the input, and
+	// how many of those the input ended under, which were tested whole
+	size_t numTurnedFaces{0}, numWholeFaces{0};
+	// with SimplifyParams::wholeFaces: the faces the input was followed under,
+	// and those cut in pieces instead
+	size_t numFollowedFaces{0}, numCutFaces{0};
+
+	DistanceCounters& operator+=(const DistanceCounters& other)
+	{
+		numPhasedParts += other.numPhasedParts;
+		numPhaseRuns += other.numPhaseRuns;
+		numThroughEdges += other.numThroughEdges;
+		numOutlineExits += other.numOutlineExits;
+		numTurnedFaces += other.numTurnedFaces;
+		numWholeFaces += other.numWholeFaces;
+		numFollowedFaces += other.numFollowedFaces;
+		numCutFaces += other.numCutFaces;
+		return *this;
+	}
+};
+#endif
 
 struct SimplifyArraysResult
 {
@@ -170,17 +268,33 @@ struct SimplifyArraysResult
 	// the smaller of the two it replaced, also when a mask locked it)
 	std::vector<float> vertexMaxError;
 	// With a bound given: the error spent at each output vertex, a SQUARED
-	// distance that includes SimplifyParams::vertexError. Distance bound: the
-	// largest deviation measured on the faces around the vertex. Quadric bound:
-	// the mean squared distance to the planes the vertex merged.
+	// distance. Distance bound: the largest distance on the faces around the
+	// vertex, measured or bounded from above. It may exceed vertexMaxError of
+	// the vertex, since those faces reach places with a larger bound, and it is
+	// no input to a later pass. Quadric bound: the mean squared distance to the
+	// planes the vertex merged, SimplifyParams::vertexError included, for a
+	// later pass to be given.
 	std::vector<float> vertexError;
-	// distance bound: the largest ratio of a measured distance to its tolerance
-	// among the collapses done; never above 1
+	// distance bound: the largest ratio of a distance, measured or bounded
+	// from above, to the tolerance at its place, never above 1. Of the
+	// collapses done, or with a reference of the whole output. Bounded only as
+	// closely as the tolerance asks: it may be near 1 for surfaces that touch.
 	float maxError{0};
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only: the chunks the second round of a run in parts was cut
-	// into, and those of its last pass
-	unsigned numChunks{0}, numJointChunks{0};
+	// into, the passes after its first and their chunks, and the passes whose
+	// chunks shared one reference
+	unsigned numChunks{0}, numJointPasses{0}, numJointChunks{0}, numSharedPasses{0};
+	DistanceCounters counters;
+	// test builds only, distance bound: how many such records the chunks of
+	// the second round were handed with their faces
+	size_t numThroughCarried{0};
+	// test builds only, distance bound, with SimplifyParams::checkEdgeRecordsForTest:
+	// the points sampled on input edges further than the tolerance from every
+	// face that holds an end of the edge or has it on record; with a reference
+	// given, of those the mesh as it came was within the tolerance of, unless
+	// that of a place that stays
+	size_t numEdgePointsAdrift{0};
 #endif
 };
 

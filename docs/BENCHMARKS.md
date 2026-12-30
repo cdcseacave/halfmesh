@@ -17,7 +17,7 @@ Build & run:
 cmake -S . -B make -DHALFMESH_BUILD_BENCH=ON \
       -DHALFMESH_BENCH_WITH_LIBIGL=ON -DHALFMESH_BENCH_WITH_PMP=ON \
       -DCMAKE_BUILD_TYPE=Release
-cmake --build make --target atlasbench atlasbench_sanity_test -j
+cmake --build make --target atlasbench atlasbench_sanity_test -j8
 
 # end-to-end comparison (charting + flatten + pack)
 ./make/tests/bench/atlasbench --mesh tests/data/mesh.ply

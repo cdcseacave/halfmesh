@@ -59,7 +59,7 @@ to 14.
 ```sh
 git clone https://github.com/cdcseacave/halfmesh && cd halfmesh
 cmake -S . -B make
-cmake --build make --config Release -j
+cmake --build make --config Release -j8
 ```
 
 The build uses the newest C++ standard the compiler supports (C++23, else
@@ -85,7 +85,7 @@ standard the library was built with.
 
 ```sh
 cmake -S . -B make -DHALFMESH_BUILD_TESTS=ON -DHALFMESH_BUILD_TOOLS=ON
-cmake --build make --config Release -j
+cmake --build make --config Release -j8
 ctest --test-dir make -C Release --output-on-failure
 ```
 
@@ -192,7 +192,7 @@ simplify, close holes, remove-vertices-and-fill, remesh) plus a `Mesh` facade,
 UV-atlas `unwrap` and the mesh-independent rectangle packer, all numpy in/out:
 
 ```sh
-pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.5.3/halfmesh-0.5.3-cp312-cp312-manylinux_2_28_x86_64.whl
+pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.6.0/halfmesh-0.6.0-cp312-cp312-manylinux_2_28_x86_64.whl
 ```
 
 (replace `cp312-cp312` with your interpreter's tag — wheels are published for

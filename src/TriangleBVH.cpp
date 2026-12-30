@@ -10,9 +10,11 @@
 #include <halfmesh/TriangleBVH.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 #include <halfmesh/Util/Geometry.h>
+#include "Morton.h"
 
 namespace halfmesh {
 
@@ -89,9 +91,12 @@ inline bool RayAABB(const TriangleBVH::Point& o, const TriangleBVH::Point& invDi
 	return tmax >= tmin;
 }
 
+// the digit of the sort that orders the Morton codes, in bits
+constexpr unsigned RADIX_BITS = 11;
+
 } // namespace
 
-void TriangleBVH::Build(unsigned leafSize)
+void TriangleBVH::Build(unsigned leafSize, Split split)
 {
 	mesh.SyncFacesConst();
 	nodes.clear();
@@ -105,7 +110,8 @@ void TriangleBVH::Build(unsigned leafSize)
 		return;
 
 	prims.reserve(n);
-	centroids.resize(n);
+	if (split == Split::SAH)
+		centroids.resize(n);
 	// Per-face AABBs, computed once here (like centroids) so Subdivide extends node
 	// boxes with one gather + 6 scalars per face instead of chasing faces[] -> 3
 	// scattered vertices (9 scalars) at every tree level. AABB-of-AABBs is bit-
@@ -122,7 +128,8 @@ void TriangleBVH::Build(unsigned leafSize)
 		if (!a.allFinite() || !b.allFinite() || !c.allFinite())
 			continue;
 		prims.push_back(i);
-		centroids[i] = (a + b + c) / Scalar(3);
+		if (split == Split::SAH)
+			centroids[i] = (a + b + c) / Scalar(3);
 		AABBox& box = faceBoxes[i];
 		box.setEmpty();
 		box.extend(a);
@@ -135,7 +142,14 @@ void TriangleBVH::Build(unsigned leafSize)
 		return;
 	nodes.reserve(2 * count);
 	nodes.emplace_back(); // root at index 0
-	Subdivide(0, 0, count, std::max(1u, leafSize), 0);
+	if (split == Split::SAH) {
+		Subdivide(0, 0, count, std::max(1u, leafSize), 0);
+	} else {
+		OrderByMorton();
+		SubdivideMorton(0, 0, count, std::max(1u, leafSize), 0);
+		codes.clear();
+		codes.shrink_to_fit();
+	}
 
 	bbox.min() = Point(nodes[0].bmin[0], nodes[0].bmin[1], nodes[0].bmin[2]);
 	bbox.max() = Point(nodes[0].bmax[0], nodes[0].bmax[1], nodes[0].bmax[2]);
@@ -324,6 +338,107 @@ void TriangleBVH::Subdivide(uint32_t nodeIdx, uint32_t first, uint32_t count,
 
 	Subdivide(leftChild, first, leftCount, leafSize, depth + 1);
 	Subdivide(leftChild + 1, first + leftCount, count - leftCount, leafSize, depth + 1);
+}
+
+// Sorts `prims` along the Z-order curve of the face boxes' centers, the faces
+// of one cell in the order of their indices, and leaves each one's code in `codes`.
+void TriangleBVH::OrderByMorton()
+{
+	const size_t count = prims.size();
+	codes.assign(count, 0);
+	// twice the centers: the scale takes the factor
+	AABBox range;
+	range.setEmpty();
+	for (const uint32_t p : prims)
+		range.extend(Point(faceBoxes[p].min() + faceBoxes[p].max()));
+	const Scalar extent = range.sizes().maxCoeff();
+	const Scalar most = Scalar((1u << detail::kMortonBits) - 1);
+	const Scalar scale = extent > 0 ? most / extent : Scalar(0);
+	// one cell for all when the centers do not spread, or spread beyond what a
+	// float holds: the nodes then halve by count
+	if (!(scale > 0) || !std::isfinite(scale))
+		return;
+	const Point lowest = range.min();
+	for (size_t i = 0; i < count; ++i) {
+		const AABBox& box = faceBoxes[prims[i]];
+		const Point at = (box.min() + box.max() - lowest) * scale;
+		uint64_t code = 0;
+		for (int a = 0; a < 3; ++a)
+			code |= detail::SpreadBits(static_cast<uint64_t>(std::clamp(at[a], Scalar(0), most))) << a;
+		codes[i] = code;
+	}
+	// least significant digit first; a digit all codes share moves nothing
+	constexpr unsigned numDigits = (3 * detail::kMortonBits + RADIX_BITS - 1) / RADIX_BITS;
+	constexpr size_t numValues = size_t(1) << RADIX_BITS;
+	std::vector<uint32_t> counts(numDigits * numValues, 0);
+	for (const uint64_t code : codes)
+		for (unsigned d = 0; d < numDigits; ++d)
+			++counts[d * numValues + ((code >> (d * RADIX_BITS)) & (numValues - 1))];
+	std::vector<uint64_t> codesTo(count);
+	std::vector<uint32_t> primsTo(count);
+	for (unsigned d = 0; d < numDigits; ++d) {
+		uint32_t* const starts = counts.data() + d * numValues;
+		if (starts[(codes[0] >> (d * RADIX_BITS)) & (numValues - 1)] == count)
+			continue;
+		uint32_t sum = 0;
+		for (size_t v = 0; v < numValues; ++v) {
+			const uint32_t held = starts[v];
+			starts[v] = sum;
+			sum += held;
+		}
+		for (size_t i = 0; i < count; ++i) {
+			const uint32_t to = starts[(codes[i] >> (d * RADIX_BITS)) & (numValues - 1)]++;
+			codesTo[to] = codes[i];
+			primsTo[to] = prims[i];
+		}
+		codes.swap(codesTo);
+		prims.swap(primsTo);
+	}
+}
+
+// The faces of a node share the high bits of their codes: the node is cut at the
+// highest bit they differ in, which halves its cell along one axis. Past the
+// depth the other build stops trusting its splits at, or with nothing left to
+// tell the faces apart, it is cut in two halves by count, so the height stays
+// under the same bound.
+void TriangleBVH::SubdivideMorton(uint32_t nodeIdx, uint32_t first, uint32_t count,
+                                  unsigned leafSize, unsigned depth)
+{
+	if (count <= leafSize) {
+		AABBox box;
+		box.setEmpty();
+		for (uint32_t k = first; k < first + count; ++k)
+			box.extend(faceBoxes[prims[k]]);
+		Node& nd = nodes[nodeIdx];
+		for (int a = 0; a < 3; ++a) {
+			nd.bmin[a] = box.min()[a];
+			nd.bmax[a] = box.max()[a];
+		}
+		nd.leftFirst = first;
+		nd.count = count;
+		return;
+	}
+	uint32_t leftCount = count / 2;
+	const uint64_t differ = codes[first] ^ codes[first + count - 1];
+	if (depth < FORCE_MEDIAN_DEPTH && differ != 0) {
+		const uint64_t bit = std::bit_floor(differ);
+		const auto begin = codes.begin() + first, end = begin + count;
+		leftCount = static_cast<uint32_t>(std::partition_point(begin, end, [bit](uint64_t code) { return !(code & bit); }) - begin);
+	}
+	const uint32_t leftChild = static_cast<uint32_t>(nodes.size());
+	nodes.emplace_back();
+	nodes.emplace_back();
+	SubdivideMorton(leftChild, first, leftCount, leafSize, depth + 1);
+	SubdivideMorton(leftChild + 1, first + leftCount, count - leftCount, leafSize, depth + 1);
+	Node& nd = nodes[nodeIdx];
+	const Node& left = nodes[leftChild];
+	const Node& right = nodes[leftChild + 1];
+	for (int a = 0; a < 3; ++a) {
+		nd.bmin[a] = std::min(left.bmin[a], right.bmin[a]);
+		nd.bmax[a] = std::max(left.bmax[a], right.bmax[a]);
+	}
+	nd.leftFirst = leftChild;
+	nd.count = 0;
 }
 
 TriangleBVH::NearestNeighbor TriangleBVH::NearestPoint(const Point& p, Scalar maxDist,

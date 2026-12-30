@@ -48,8 +48,8 @@ segmentation → SLIM/ARAP flattening → uniform-density + skyline-packed textu
   release the GIL around native work; copy per-vertex / per-face argument arrays
   rather than alias them (the exceptions are read-only views held for the duration
   of the call: the vertex / face arrays in `repair` and in a bounded or locked
-  `simplify`, and the float per-vertex arrays of `simplify`, `decimate_piece` and
-  `finish_seam`); raise
+  `simplify`, the float per-vertex arrays of `simplify`, `decimate_piece` and
+  `finish_seam`, and the reference arrays of those three); raise
   `ValueError` where the C++ only warns and carries on or silently drops input; refuse
   input requiring topology repair when an argument is indexed by input vertex or
   face and cannot be carried through the repair (`RequireIndexStableBuild`:
@@ -91,7 +91,7 @@ opencv4 (no default features — only core/imgproc/imgcodecs are used), tinyply,
 tinygltf, fast-float (header-only, OBJ parsing).
 ```sh
 cmake -S . -B make -DHALFMESH_BUILD_TESTS=ON -DHALFMESH_BUILD_TOOLS=ON
-cmake --build make -j
+cmake --build make -j8
 ctest --test-dir make --output-on-failure
 ```
 Options: `HALFMESH_BUILD_TESTS`, `HALFMESH_BUILD_TOOLS`, `HALFMESH_BUILD_PERF`

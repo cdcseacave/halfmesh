@@ -5,6 +5,93 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0]
+
+The distance bound of the bounded decimation is stricter and several times
+faster. Bounded runs return different faces than 0.5.3 for the same input.
+
+### Added
+
+- **The inside of every new face within the distance bound.**
+  `ErrorBound::Distance` measures a new face along its edges; on a body a few
+  tolerances thick a face can then cut through the inside, further from the
+  input than the bound. `SimplifyParams::wholeFaces` (off by default) holds
+  every new face within the bound all over, for some more time and a few more
+  faces; it is refused with another bound. **Python:** `whole_faces` in `simplify()`, `decimate_piece()` and
+  `finish_seam()`; it raises `ValueError` with another bound.
+- **A later pass measured against the first input.**
+  `SimplifyParams::reference` gives the surface that `ErrorBound::Distance`
+  measures against in place of the input, with the bound of each of its
+  vertices. A pass over a mesh that an earlier pass decimated then has the whole
+  bound again, and both passes together stay within it. The seam of pieces that
+  share a cut is decimated this way as if the mesh had never been cut;
+  `Mesh::DecimatePiece` adds the fill of a hole it closes to the reference.
+  Each place is held to the smaller of the two bounds there, that of the reference
+  and `vertexMaxError`. The errors returned are those of the whole output against
+  the reference, also where nothing was removed. A large mesh runs in parts on all
+  threads, with the same result for any number of them. A reference without a
+  positive bound, or with one that is not finite, is refused. **Python:**
+  `reference_vertices`, `reference_faces` and `reference_max_error` in the same
+  three functions; `docs/PYTHON.md` has a section on tiled meshes.
+- **A limit on how far one collapse of the quadric bound moves the surface.**
+  `SimplifyParams::maxStep` (0, the default, is no limit) rejects a collapse
+  whose faces are more than that many tolerances from the faces they replace.
+  It trims the largest errors for some more faces and does not bound them, which
+  takes `ErrorBound::Distance`; that refuses it.
+  **Python:** `max_step` in the
+  same three functions; it raises `ValueError` with `bound="distance"`.
+- **`TriangleBVH::Split::Morton`**: a tree cut along a Z-order curve, several
+  times faster to build than the default and somewhat slower to query, for a
+  few queries per face. **Python:** not bound, as the spatial indices are not.
+
+### Changed
+
+- **The distance bound holds input edges along their whole length.** It held
+  their quarter points. An edge is tested again by every collapse that changes a
+  face it passes over, also where the pieces of a run in parts meet.
+  **Python:** `bound="distance"` returns different faces.
+- **The distance bound is several times faster**, for about one face in a
+  hundred more. A part is first decimated under the quadric bound at a share of
+  each tolerance, measured whole, and then taken further collapse by collapse;
+  vertices merge at an endpoint where they can; parts are smaller and share the
+  threads more evenly, as do the borders between them. **Python:** as above.
+- **A bounded run in parts is faster under the quadric bound too.** The outline
+  of a part is made manifold before its first build, and the borders between
+  parts take one pass fewer. Such a run returns slightly different faces, about
+  as many. **Python:** as above, for either bound.
+- **A half-edge build is faster**, and with it every operation that builds one.
+  The structure is the same, index for index. **Python:** no change.
+- **Hole closing refines and schedules its patches with less work**; the fills
+  are the same. **Python:** no change.
+- `SimplifyResult::vertexError` and `maxError` may be bounds from above of the
+  distance under `ErrorBound::Distance`, no longer always the measured value.
+  `vertexError` is then no input to a later pass, and may exceed the
+  `vertexMaxError` returned for its vertex.
+  **Python:** the same for `vertex_error` and `max_error`.
+
+### Removed
+
+- **`SimplifyParams::vertexError` under the distance bound.** An earlier pass
+  spends most of that bound, and subtracting it left a later pass next to
+  nothing. The two together are refused with a warning: give the later pass the
+  first input as its reference. The quadric bound still takes it. **Python:**
+  `vertex_error` with `bound="distance"` raises `ValueError`.
+
+### Fixed
+
+- **A bounded run in parts no longer leaves an edge with four faces.** A
+  collapse beside a vertex that the outline of a part touches twice could join
+  the survivor to it twice. Under `ErrorBound::Distance` the run could also run
+  out of memory. **Python:** no change to the interface.
+
+### Known limits
+
+- The inside of an input face is not measured against the output, and the
+  inside of most new faces only with `wholeFaces`.
+- `wholeFaces` takes long around a vertex that thousands of faces share.
+- A mesh of fewer than three parts (about 74,000 faces under the distance bound),
+  or a run with a face target, is decimated on one thread.
+
 ## [0.5.3]
 
 ### Added
@@ -1214,6 +1301,7 @@ Initial release.
   UV-atlas and remeshing benchmarks (`HALFMESH_BUILD_BENCH`), ASan+UBSan
   (`HALFMESH_SANITIZE`), and verbose atlas diagnostics (`HALFMESH_ATLAS_DEBUG`).
 
+[0.6.0]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.6.0
 [0.5.3]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.3
 [0.5.2]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.2
 [0.5.1]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.1

@@ -49,10 +49,17 @@ class TriangleBVH
 		bool IsValid() const { return dist < std::numeric_limits<Scalar>::max(); }
 	};
 
-	explicit TriangleBVH(const Mesh& mesh, unsigned leafSize = 4) :
+	// How the faces are divided into nodes. Either tree answers every query the
+	// same, up to which of several equally near faces is named.
+	enum class Split : uint8_t {
+		SAH, // binned surface-area heuristic: the tighter tree
+		Morton // along the Z-order curve of the faces: several times quicker to build
+	};
+
+	explicit TriangleBVH(const Mesh& mesh, unsigned leafSize = 4, Split split = Split::SAH) :
 	    mesh(mesh)
 	{
-		Build(leafSize);
+		Build(leafSize, split);
 	}
 
 	// Nearest point on the surface to `p`.
@@ -91,7 +98,7 @@ class TriangleBVH
 
 	private:
 	// Build the BVH over `mesh` (leafSize = max triangles per leaf); construction only.
-	void Build(unsigned leafSize);
+	void Build(unsigned leafSize, Split split);
 
 	// Flattened node: internal nodes (count == 0) store the index of their left
 	// child; the right child is the next slot (leftFirst + 1). Leaves store the
@@ -106,6 +113,9 @@ class TriangleBVH
 
 	void Subdivide(uint32_t nodeIdx, uint32_t first, uint32_t count, unsigned leafSize,
 	               unsigned depth);
+	void OrderByMorton();
+	void SubdivideMorton(uint32_t nodeIdx, uint32_t first, uint32_t count, unsigned leafSize,
+	                     unsigned depth);
 #ifdef HALFMESH_TEST_HOOKS
 	unsigned HeightRecurse(uint32_t nodeIdx) const;
 #endif
@@ -115,6 +125,7 @@ class TriangleBVH
 	std::vector<uint32_t> prims; // reordered face indices (leaves index ranges)
 	std::vector<Point> centroids; // per-face centroid (build scratch; cleared after Build)
 	std::vector<AABBox> faceBoxes; // per-face AABB (build scratch; cleared after Build)
+	std::vector<uint64_t> codes; // Morton code of prims[i] (build scratch; cleared after Build)
 	AABBox bbox;
 };
 

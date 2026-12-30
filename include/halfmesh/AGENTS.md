@@ -32,7 +32,8 @@ no origin references).
   both queries take an optional `max_dist` search bound (default unbounded).
 - `TriangleBVH.h` — `TriangleBVH`: binned-SAH BVH spatial index; `NearestPoint` /
   `IntersectedPoint` take an optional `max_dist` bound and `NearestPoint` a `hint_face` warm
-  start (both default to off: unbounded, no hint).
+  start (both default to off: unbounded, no hint). `Split::Morton` builds several times
+  quicker and answers the same; the tree is less tight.
 - `OrientedBoundingBox.h` — `OBB` (used by `Mesh::RemoveFacesOutside`).
 - `AtlasCharting.h` / `AtlasPacking.h` / `Parametrize.h` — the UV pipeline API (chart
   segmentation, flattening, density + atlas packing).

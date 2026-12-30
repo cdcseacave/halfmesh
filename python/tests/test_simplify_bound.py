@@ -60,24 +60,11 @@ def test_simplify_distance_bound_holds_both_ways():
     assert _distance_to_surface(v, qv, qf).max() > np.sqrt(1e-5)
 
 
-def test_simplify_vertex_error_carries_what_a_pass_spent():
+def test_simplify_vertex_error_leaves_less_of_the_quadric_bound():
     v, f = _wavy_grid(48, seed=1)
-    full = 1e-5
-    v1, f1, info1 = hm.simplify(v, f, vertex_max_error=np.full(len(v), full / 4, np.float32), bound="distance", return_info=True)
-    bound1 = np.full(len(v1), full, np.float32)
-    v2, f2, info2 = hm.simplify(v1, f1, vertex_max_error=bound1, vertex_error=info1["vertex_error"], bound="distance", return_info=True)
-    assert len(f2) < len(f1)
-    limit = np.sqrt(full) * 1.001
-    assert _distance_to_surface(v, v2, f2).max() <= limit  # against the FIRST input
-    assert _distance_to_surface(v2, v, f).max() <= limit
-    assert (info2["vertex_error"] <= full * 1.001).all()
-    # forgetting what was spent, the second pass takes the whole bound again
-    f3 = hm.simplify(v1, f1, vertex_max_error=bound1, bound="distance")[1]
-    assert len(f3) < len(f2)
-    # the quadric bound carries its own measure the same way
-    spent = np.full(len(v), 0.75 * full, np.float32)
-    fresh = hm.simplify(v, f, vertex_max_error=np.full(len(v), full, np.float32))[1]
-    carried = hm.simplify(v, f, vertex_max_error=np.full(len(v), full, np.float32), vertex_error=spent)[1]
+    bound = np.full(len(v), 1e-5, np.float32)
+    fresh = hm.simplify(v, f, vertex_max_error=bound)[1]
+    carried = hm.simplify(v, f, vertex_max_error=bound, vertex_error=0.75 * bound)[1]
     assert len(carried) > len(fresh)
 
 
@@ -105,11 +92,16 @@ def test_simplify_info_reports_spent_error_only_with_a_bound():
         (dict(bound="distance", bare=True), "need vertex_max_error"),
         (dict(vertex_error=np.zeros(5, np.float32), bare=True), "need vertex_max_error"),
         (dict(vertex_error=np.zeros(5, np.float32)), "vertex_error must have shape"),
+        (dict(vertex_error=np.zeros(5, np.float32), bound="distance"), "vertex_error belongs to bound='quadric'"),
         (dict(min_angle=60.0), "min_angle"),
         (dict(min_angle=-1.0), "min_angle"),
         (dict(max_normal_change=181.0), "max_normal_change"),
         (dict(regularize=-1.0), "regularize"),
         (dict(regularize=float("nan")), "regularize"),
+        (dict(max_step=-1.0), "max_step"),
+        (dict(max_step=float("inf")), "max_step"),
+        (dict(max_step=1.0, bound="distance"), "max_step limits a collapse under bound='quadric'"),
+        (dict(whole_faces=True), "whole_faces holds the inside of each new face"),
     ],
 )
 def test_simplify_rejects_bad_bound_arguments(kwargs, match):
@@ -123,14 +115,14 @@ def test_simplify_rejects_bad_bound_arguments(kwargs, match):
 
 @pytest.mark.parametrize(
     "kwargs",
-    [dict(min_angle=10.0), dict(max_normal_change=30.0), dict(regularize=0.0), dict(threads=2)],
+    [dict(min_angle=10.0), dict(max_normal_change=30.0), dict(max_step=1.0), dict(regularize=0.0), dict(threads=2)],
 )
 def test_simplify_rejects_guard_arguments_without_a_bound_or_lock(kwargs):
     v, f = _wavy_grid(16)
     with pytest.raises(ValueError, match="apply only to a call with vertex_max_error or a lock"):
         hm.simplify(v, f, 0.5, **kwargs)
     # spelled out at their defaults they say nothing
-    assert len(hm.simplify(v, f, 0.5, min_angle=5.0, max_normal_change=75.0, regularize=1e-3, threads=0)[1]) < len(f)
+    assert len(hm.simplify(v, f, 0.5, min_angle=5.0, max_normal_change=75.0, max_step=0.0, regularize=1e-3, threads=0)[1]) < len(f)
 
 
 def test_simplify_locked_vertex_returns_the_tightest_bound_merged_onto_it():
@@ -173,6 +165,28 @@ def test_simplify_min_angle_guard_holds_its_angle():
     assert _smallest_angle(*guarded) >= 20.0 - 1e-3  # the grid's own angles are 45 and 90
     assert _smallest_angle(*free) < _smallest_angle(*guarded)
     assert len(free[1]) < len(guarded[1])  # the guard costs faces
+
+
+def test_simplify_max_step_shortens_the_tail_of_the_quadric_bound():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    plain = hm.simplify(v, f, vertex_max_error=bound)[:2]
+    limited = hm.simplify(v, f, vertex_max_error=bound, max_step=1.0)[:2]
+    # no collapse moves the surface further than the tolerance: the largest errors go, for some faces
+    assert len(plain[1]) < len(limited[1]) < len(f) // 2
+    assert _distance_to_surface(v, *limited).max() < _distance_to_surface(v, *plain).max()
+    assert np.array_equal(hm.simplify(v, f, vertex_max_error=bound, max_step=0.0)[1], plain[1])
+
+
+def test_simplify_whole_faces_measures_the_inside_of_each_face():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    pv, pf, plain = hm.simplify(v, f, vertex_max_error=bound, bound="distance", return_info=True)
+    ov, of, info = hm.simplify(v, f, vertex_max_error=bound, bound="distance", whole_faces=True, return_info=True)
+    assert len(pf) <= len(of) < len(f) // 2
+    # it shows in the faces kept or in the error the vertices carry
+    assert len(of) > len(pf) or (info["vertex_error"] > plain["vertex_error"]).any()
+    assert 0 < info["max_error"] <= 1
 
 
 def test_simplify_regularizer_decides_where_flat_ground_has_no_optimum():
@@ -232,3 +246,78 @@ def test_simplify_rejects_vertices_of_another_shape(vertices):
     f = np.array([[0, 1, 2]], np.uint32)
     with pytest.raises(ValueError, match=r"vertices must have shape"):
         hm.simplify(vertices, f, vertex_max_error=np.full(4, 1e-5, np.float32), locked=np.zeros(4, bool))
+
+
+def _reference(v, f, bound):
+    return dict(bound="distance", reference_vertices=v, reference_faces=f, reference_max_error=bound)
+
+
+@pytest.mark.parametrize("call", [hm.simplify, hm.decimate_piece, hm.finish_seam])
+@pytest.mark.parametrize(
+    "entries, match",
+    [
+        (0.0, "reference_max_error has no positive entry: a reference needs at least one positive bound"),
+        (-1.0, "reference_max_error has no positive entry"),
+        (np.nan, "reference_max_error must be finite"),
+        ([1e-5, np.nan], "reference_max_error must be finite"),
+        ([1e-5, np.inf], "reference_max_error must be finite"),
+    ],
+)
+def test_a_reference_without_a_usable_bound_is_rejected(call, entries, match):
+    v, f = _wavy_grid(16)
+    bound = np.full(len(v), np.ravel(entries)[0], np.float32)
+    bound[7] = np.ravel(entries)[-1]
+    with pytest.raises(ValueError, match=match):
+        call(v, f, vertex_max_error=np.full(len(v), 1e-5, np.float32), **_reference(v, f, bound))
+
+
+def test_a_reference_may_leave_some_of_its_bounds_out():
+    v, f = _wavy_grid(33)
+    bound = np.full(len(v), 1e-5, np.float32)
+    some = bound.copy()
+    some[::50] = -1.0
+    of = hm.simplify(v, f, vertex_max_error=bound, **_reference(v, f, some))[1]
+    assert np.array_equal(of, hm.simplify(v, f, vertex_max_error=bound, **_reference(v, f, bound))[1])
+
+
+def test_the_smaller_of_the_two_bounds_holds():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    hv, hf = hm.simplify(v, f, vertex_max_error=bound / 4, bound="distance")[:2]
+    own = np.full(len(hv), 1e-5, np.float32)
+    agreeing = hm.simplify(hv, hf, vertex_max_error=own, **_reference(v, f, bound))
+    # four times the distance for the reference: the mesh is held to its own bound
+    ov, of, info = hm.simplify(hv, hf, vertex_max_error=own, return_info=True, **_reference(v, f, bound * 16))
+    limit = np.sqrt(1e-5) * 1.001
+    assert len(of) < len(hf) and info["max_error"] <= 1
+    assert _distance_to_surface(v, ov, of).max() <= limit
+    assert _distance_to_surface(ov, v, f).max() <= limit
+    # and the other way round
+    wide = hm.simplify(hv, hf, vertex_max_error=own * 16, **_reference(v, f, bound))
+    assert np.array_equal(wide[0], agreeing[0]) and np.array_equal(wide[1], agreeing[1])
+
+
+def test_the_error_against_a_reference_is_that_of_the_whole_output():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    hv, hf = hm.simplify(v, f, vertex_max_error=bound / 4, bound="distance")[:2]
+    ov, of, info = hm.simplify(hv, hf, vertex_max_error=np.full(len(hv), 1e-5, np.float32), locked=np.ones(len(hv), bool),
+                               return_info=True, **_reference(v, f, bound))
+    assert len(of) == len(hf)  # nothing was removed
+    ends = v[np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])]
+    points = np.concatenate([v, ends[:, 0] * 0.5 + ends[:, 1] * 0.5])
+    sampled = max(_distance_to_surface(points, ov, of).max(), _distance_to_surface(ov, v, f).max()) / np.sqrt(1e-5)
+    assert sampled > 0.3
+    assert info["max_error"] == pytest.approx(sampled, rel=0.05)
+    assert np.sqrt(info["vertex_error"].max() / 1e-5) == pytest.approx(sampled, rel=0.05)
+
+
+def test_a_reference_run_in_parts_is_the_same_for_any_thread_count():
+    v, f = _wavy_grid(290)
+    bound = np.full(len(v), 1e-8, np.float32)
+    hv, hf = hm.simplify(v, f, vertex_max_error=bound / 4, bound="distance")[:2]
+    assert len(hf) > 74000  # large enough to be cut
+    one, more = (hm.simplify(hv, hf, vertex_max_error=np.full(len(hv), 1e-8, np.float32), threads=threads, **_reference(v, f, bound))
+                 for threads in (1, 8))
+    assert len(one[1]) < len(hf)
+    assert np.array_equal(one[0], more[0]) and np.array_equal(one[1], more[1])

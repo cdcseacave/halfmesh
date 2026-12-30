@@ -2,7 +2,7 @@
 #
 # Each example is a small self-contained program that exercises one area of the
 # public halfmesh API.  Build with:
-#   cmake .. -DHALFMESH_BUILD_TOOLS=ON && cmake --build . -j
+#   cmake .. -DHALFMESH_BUILD_TOOLS=ON && cmake --build . -j8
 
 cmake_minimum_required(VERSION 3.21)
 

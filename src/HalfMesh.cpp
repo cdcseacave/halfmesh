@@ -97,88 +97,115 @@ bool HalfMesh::BuildImpl(VIndex numVertices, const std::vector<Face>& faces)
 	Clear();
 	if (numVertices == 0 || faces.empty())
 		return true;
-	heNexts.reserve(numVertices * 6);
-	heVertices.reserve(heNexts.capacity());
-	heFaces.reserve(heNexts.capacity());
 	vHalfedges.resize(numVertices, NO_ID);
 	fHalfedges.resize(faces.size(), NO_ID);
-	// Walk the faces, creating half-edges if non-existing. Edges are keyed by a
-	// packed 64-bit undirected key (min(tail,head)<<32)|max in a flat linear-probing
-	// table. Key 0 is the empty sentinel: the only edge that could produce it is the
-	// self-edge 0->0, which is rejected before lookup. The table is never iterated,
-	// so pairs are still created in first-encounter face order and slot assignment is
-	// byte-identical to the node-based map this replaces.
-	const auto edgeKey = [](VIndex a, VIndex b) -> uint64_t {
-		if (a > b)
-			std::swap(a, b);
-		return (static_cast<uint64_t>(a) << 32) | b;
-	};
-#if HALFMESH_TRIS
-	const size_t maxEdges = faces.size() * 3;
-#else
-	size_t maxEdges = 0;
-	for (const Face& face : faces)
-		maxEdges += static_cast<size_t>(face.rows());
-#endif
-	// strictly greater than maxEdges, so the table always keeps a free slot and
-	// the probe loop below terminates
-	size_t edgeTableCapacity = 1;
-	while (edgeTableCapacity <= maxEdges)
-		edgeTableCapacity <<= 1;
-	const size_t edgeTableMask = edgeTableCapacity - 1;
-	std::vector<uint64_t> edgeKeys(edgeTableCapacity, 0);
-	std::vector<HIndex> edgeHalfedges(edgeTableCapacity);
-	const auto findEdgeSlot = [&](uint64_t key) {
-		// MurmurHash3 finalizer: mixes both packed vertex indices before masking.
-		uint64_t hash = key;
-		hash ^= hash >> 33;
-		hash *= 0xff51afd7ed558ccdULL;
-		hash ^= hash >> 33;
-		hash *= 0xc4ceb9fe1a85ec53ULL;
-		hash ^= hash >> 33;
-		size_t slot = static_cast<size_t>(hash) & edgeTableMask;
-		while (edgeKeys[slot] != 0 && edgeKeys[slot] != key)
-			slot = (slot + 1) & edgeTableMask;
-		return slot;
-	};
-	FOREACHIDX (FIndex, idxFace, faces) {
-		const Face& face = faces[idxFace];
-		// walk around this face
-		HIndex prevIHe = NO_ID, firstIHe = NO_ID;
-		for (Eigen::Index v = 0; v < face.rows(); ++v) {
+	// Walk the faces, creating half-edges if non-existing. A corner finds the
+	// pair of its edge through the first corner of that edge: the corners are
+	// listed at the lower vertex of their edge, in the order of the walk, and
+	// each is given the first of the list on its edge. The lists are read end
+	// to end, where a table keyed by edge would be probed at random; pairs are
+	// still created in first-encounter face order.
+	std::vector<uint32_t> listEnds(size_t(numVertices) + 1, 0);
+	size_t numCorners = 0;
+	for (const Face& face : faces) {
+		const Eigen::Index numSides = face.rows();
+		for (Eigen::Index v = 0; v < numSides; ++v) {
 			const VIndex idxTail = face[v];
-			const VIndex idxHead = face[(v + 1) % face.rows()];
+			const VIndex idxHead = face[(v + 1) % numSides];
 			ASSERT(idxTail < vHalfedges.size()); // the loaders reject out-of-range indices
 			// Non-manifold guard (active in Release, not just _DEBUG): a self-edge
-			// (face[i]==face[i+1]) cannot be represented as a half-edge.  One cheap
-			// integer compare on values already in hand; bail on the first one so a
-			// known-manifold mesh pays essentially nothing.
+			// (face[i]==face[i+1]) cannot be represented as a half-edge.
 			if (idxTail == idxHead) {
 				Clear();
 				return false; // self-edge => non-manifold/degenerate input
 			}
-			// One probe per corner locates or creates this edge's half-edge pair.
-			const uint64_t key = edgeKey(idxTail, idxHead);
-			const size_t edgeSlot = findEdgeSlot(key);
+			++listEnds[std::min(idxTail, idxHead)];
+		}
+		numCorners += static_cast<size_t>(numSides);
+	}
+	for (size_t v = 0, sum = 0; v <= numVertices; ++v) {
+		const uint32_t count = listEnds[v];
+		listEnds[v] = static_cast<uint32_t>(sum);
+		sum += count;
+	}
+	struct Listed
+	{
+		VIndex upper; // the higher vertex of the corner's edge
+		uint32_t corner;
+	};
+	std::vector<Listed> listed(numCorners);
+	{
+		uint32_t corner = 0;
+		for (const Face& face : faces) {
+			const Eigen::Index numSides = face.rows();
+			for (Eigen::Index v = 0; v < numSides; ++v, ++corner) {
+				const VIndex idxTail = face[v];
+				const VIndex idxHead = face[(v + 1) % numSides];
+				listed[listEnds[std::min(idxTail, idxHead)]++] = Listed{std::max(idxTail, idxHead), corner};
+			}
+		}
+	}
+	// (an entry of `listEnds` is now where its list ends and the next starts)
+	// Per corner the first corner of its edge; a first corner then keeps the
+	// half-edge it creates here.
+	std::vector<uint32_t> firstOrHalfedge(numCorners);
+	size_t numEdges = 0;
+	{
+		constexpr size_t kLongList = 32;
+		std::vector<Listed> sorted;
+		for (size_t v = 0, begin = 0; v < numVertices; begin = listEnds[v++]) {
+			const size_t end = listEnds[v];
+			if (end - begin <= kLongList) {
+				for (size_t i = begin; i < end; ++i) {
+					size_t first = i;
+					for (size_t j = begin; j < i; ++j)
+						if (listed[j].upper == listed[i].upper) {
+							first = j;
+							break;
+						}
+					firstOrHalfedge[listed[i].corner] = listed[first].corner;
+					numEdges += first == i;
+				}
+				continue;
+			}
+			sorted.assign(listed.begin() + begin, listed.begin() + end);
+			std::sort(sorted.begin(), sorted.end(), [](const Listed& a, const Listed& b) { return a.upper != b.upper ? a.upper < b.upper : a.corner < b.corner; });
+			for (size_t i = 0, first = 0; i < sorted.size(); ++i) {
+				if (sorted[i].upper != sorted[first].upper)
+					first = i;
+				firstOrHalfedge[sorted[i].corner] = sorted[first].corner;
+				numEdges += first == i;
+			}
+		}
+	}
+	std::vector<Listed>().swap(listed);
+	std::vector<uint32_t>().swap(listEnds);
+	heNexts.assign(numEdges * 2, NO_ID);
+	heVertices.resize(numEdges * 2);
+	heFaces.assign(numEdges * 2, NO_ID);
+	HIndex numCreated = 0;
+	uint32_t corner = 0;
+	FOREACHIDX (FIndex, idxFace, faces) {
+		const Face& face = faces[idxFace];
+		// walk around this face
+		HIndex prevIHe = NO_ID, firstIHe = NO_ID;
+		for (Eigen::Index v = 0; v < face.rows(); ++v, ++corner) {
+			const VIndex idxTail = face[v];
+			const VIndex idxHead = face[(v + 1) % face.rows()];
 			HIndex iHe;
-			if (edgeKeys[edgeSlot] == 0) {
+			if (firstOrHalfedge[corner] == corner) {
 				// first time this edge is seen: create and initialize a new pair,
 				// oriented from this corner (even half-edge has idxTail as tail)
-				ASSERT(heNexts.size() == heVertices.size() && heNexts.size() == heFaces.size());
-				iHe = static_cast<HIndex>(heNexts.size());
-				edgeKeys[edgeSlot] = key;
-				edgeHalfedges[edgeSlot] = iHe;
+				iHe = numCreated;
+				numCreated += 2;
+				firstOrHalfedge[corner] = iHe;
 				vHalfedges[idxTail] = iHe;
-				heNexts.emplace_back(NO_ID);
-				heNexts.emplace_back(NO_ID);
-				heVertices.emplace_back(idxTail);
-				heVertices.emplace_back(idxHead);
-				heFaces.emplace_back(NO_ID);
-				heFaces.emplace_back(NO_ID);
+				heVertices[iHe] = idxTail;
+				heVertices[iHe + 1] = idxHead;
 			} else {
 				// edge already exists: pick the half-edge for this corner's direction
 				// (the stored even half-edge if it leaves idxTail, else its twin)
-				const HIndex iHeEven = edgeHalfedges[edgeSlot];
+				const HIndex iHeEven = firstOrHalfedge[firstOrHalfedge[corner]];
 				iHe = (heVertices[iHeEven] == idxTail) ? iHeEven : HeTwin(iHeEven);
 				// A directed edge seen twice means an edge shared by >2 faces (or a
 				// duplicate face): the half-edge for this direction already carries a
@@ -201,6 +228,7 @@ bool HalfMesh::BuildImpl(VIndex numVertices, const std::vector<Face>& faces)
 		// initialize first half-edge next index, skipped above
 		heNexts[prevIHe] = firstIHe;
 	}
+	ASSERT(numCreated == heNexts.size());
 	// restore border connectivity
 	if (!ConnectBorders()) {
 		// adjacency walk did not terminate => the input was non-manifold in a way

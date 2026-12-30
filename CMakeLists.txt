@@ -101,7 +101,7 @@ endif()
 # so an absolute path works on all CMake versions >= 3.21.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Utils.cmake")
 
-project(halfmesh VERSION 0.5.3 LANGUAGES CXX)
+project(halfmesh VERSION 0.6.0 LANGUAGES CXX)
 
 # Sources and headers contain UTF-8 text (directory-scoped, not exported to consumers).
 add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
@@ -235,6 +235,20 @@ add_library(halfmesh
 	src/MeshRepair.cpp
 	src/Repair.cpp
 	src/Decimator.cpp
+	src/DecimatorQuadrics.cpp
+	src/SurfaceGap.cpp
+	src/DistanceReference.cpp
+	src/DistanceBound.cpp
+	src/DistanceBoundEdges.cpp
+	src/DistanceBoundFaces.cpp
+	src/DistanceBoundSetup.cpp
+	src/SimplifyInput.cpp
+	src/DecimatePart.cpp
+	src/CallerReference.cpp
+	src/HeldOutline.cpp
+	src/Stage.cpp
+	src/BorderRound.cpp
+	src/SimplifyParts.cpp
 	src/MeshSimplifyDriver.cpp
 	src/MeshSimplify.cpp
 	src/MeshPiece.cpp
@@ -320,6 +334,7 @@ target_include_directories(halfmesh PRIVATE ${BS_THREAD_POOL_INCLUDE_DIR} ${FAST
 # and every target linking it must see alike.
 if(HALFMESH_TEST_HOOKS)
 	target_compile_definitions(halfmesh PUBLIC HALFMESH_TEST_HOOKS)
+	target_sources(halfmesh PRIVATE src/EdgeRecordsCheck.cpp)
 	message(STATUS "halfmesh: test hooks compiled in (HALFMESH_TEST_HOOKS)")
 endif()
 

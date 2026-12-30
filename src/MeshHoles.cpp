@@ -129,6 +129,10 @@ class HoleFilling
 			return false;
 		if (doRefine)
 			Refine(doFair);
+		// the patches of all holes are held until the last is filled
+		table = {};
+		tableTris = {};
+		tableCorners = {};
 		return true;
 	}
 
@@ -406,40 +410,36 @@ class HoleFilling
 		int count;
 	};
 
-	// Build the undirected-edge table as a flat vector sorted by EdgeKey — same
-	// iteration order as the old std::map (so refine output is byte-identical) but
-	// without per-edge red-black-tree node / std::vector<int> heap allocations. A
-	// stable sort preserves the triangle-scan order of the two incident triangles,
-	// which the flip/cap winding (t0 then t1) depends on.
-	void BuildEdgeTable(std::vector<EdgeEntry>& tbl) const
+	// The undirected edges of the patch as it stands, sorted by EdgeKey; the
+	// triangles of an edge in the order of `tris`, which the flip/cap winding
+	// (t0 then t1) depends on. A sweep that changed nothing leaves the next one
+	// its table. The reference holds until the next call.
+	const std::vector<EdgeEntry>& EdgeTable()
 	{
-		std::vector<std::pair<EdgeKey, int>> flat;
-		flat.reserve(tris.size() * 3);
+		if (tableTris == tris)
+			return table;
+		tableTris = tris;
+		std::vector<std::pair<EdgeKey, int>>& corners = tableCorners;
+		corners.clear();
+		corners.reserve(tris.size() * 3);
 		for (int t = 0; t < static_cast<int>(tris.size()); ++t) {
 			const auto& f = tris[t];
 			for (int e = 0; e < 3; ++e)
-				flat.emplace_back(EdgeKey(f[e], f[(e + 1) % 3]), t);
+				corners.emplace_back(EdgeKey(f[e], f[(e + 1) % 3]), t);
 		}
-		std::stable_sort(flat.begin(), flat.end(),
-		                 [](const std::pair<EdgeKey, int>& x, const std::pair<EdgeKey, int>& y) {
-			                 return x.first < y.first;
-		                 });
-		tbl.clear();
-		tbl.reserve(flat.size());
-		for (std::size_t i = 0; i < flat.size();) {
+		std::sort(corners.begin(), corners.end());
+		table.clear();
+		table.reserve(corners.size());
+		for (std::size_t i = 0; i < corners.size();) {
 			std::size_t j = i;
-			EdgeEntry e{flat[i].first, flat[i].second, -1, 0};
-			while (j < flat.size() && !(flat[i].first < flat[j].first) && !(flat[j].first < flat[i].first)) {
-				if (e.count == 0)
-					e.t0 = flat[j].second;
-				else if (e.count == 1)
-					e.t1 = flat[j].second;
-				++e.count;
-				++j;
-			}
-			tbl.push_back(e);
+			EdgeEntry e{corners[i].first, corners[i].second, -1, 0};
+			for (; j < corners.size() && !(corners[i].first < corners[j].first); ++j, ++e.count)
+				if (e.count == 1)
+					e.t1 = corners[j].second;
+			table.push_back(e);
 			i = j;
 		}
+		return table;
 	}
 
 	// Does the (sorted) edge table contain edge (x,y)?  Binary search by EdgeKey.
@@ -539,9 +539,8 @@ class HoleFilling
 	void SplitLongEdges(double lmax)
 	{
 		const double lmaxSq = lmax * lmax;
-		std::vector<EdgeEntry> tbl;
 		for (int pass = 0; pass < 10; ++pass) {
-			BuildEdgeTable(tbl);
+			const std::vector<EdgeEntry>& tbl = EdgeTable();
 			std::vector<char> triDirty(tris.size(), 0);
 			bool ok = true;
 
@@ -622,22 +621,16 @@ class HoleFilling
 	void CollapseShortEdges(double lmin)
 	{
 		const double lminSq = lmin * lmin;
-		std::vector<EdgeEntry> tbl;
 		for (int pass = 0; pass < 10; ++pass) {
-			BuildEdgeTable(tbl);
+			const std::vector<EdgeEntry>& tbl = EdgeTable();
 			// Per-wave vertex->incident-triangle adjacency (indices into tris).
 			// Valid for the whole harvest loop below: collapses are only *collected*
 			// here; tris/points are mutated exclusively by ApplyCollapses, AFTER the
 			// loop. Rebuilt each pass so CollapseOk never reads it stale. Patch
 			// triangles are non-degenerate, so each triangle contributes its index
 			// once to each of its three (distinct) corners; v2t[v] is thus ascending.
-			std::vector<std::vector<int>> v2t(points.size());
-			for (int t = 0; t < static_cast<int>(tris.size()); ++t) {
-				const auto& f = tris[t];
-				v2t[f[0]].push_back(t);
-				v2t[f[1]].push_back(t);
-				v2t[f[2]].push_back(t);
-			}
+			// Built for the first edge that may collapse: most passes have none.
+			std::vector<std::vector<int>> v2t;
 			std::vector<char> vDirty(points.size(), 0);
 			std::vector<std::pair<int, int>> collapses; // (remove, keep), disjoint
 
@@ -660,6 +653,15 @@ class HoleFilling
 					continue;
 				if (vDirty[a] || vDirty[b])
 					continue;
+				if (v2t.empty()) {
+					v2t.resize(points.size());
+					for (int t = 0; t < static_cast<int>(tris.size()); ++t) {
+						const auto& f = tris[t];
+						v2t[f[0]].push_back(t);
+						v2t[f[1]].push_back(t);
+						v2t[f[2]].push_back(t);
+					}
+				}
 				if (!CollapseOk(remove, keep, v2t))
 					continue;
 				// mark the one-ring of `remove` dirty so no conflicting collapse
@@ -857,10 +859,9 @@ class HoleFilling
 			bseed[i] = static_cast<int>(hm->VDegree(parentVidx[i])) - 2;
 		for (const auto& [i, copy] : aliases)
 			bseed[i] += static_cast<int>(hm->VDegree(copy));
-		std::vector<EdgeEntry> tbl;
 		EdgeSet added;
 		for (int pass = 0; pass < 10; ++pass) {
-			BuildEdgeTable(tbl);
+			const std::vector<EdgeEntry>& tbl = EdgeTable();
 			added.clear();
 			std::vector<int> valence(points.size(), 0);
 			for (int i = 0; i < nb; ++i)
@@ -1003,8 +1004,7 @@ class HoleFilling
 	void RemoveCaps()
 	{
 		const double aa = std::cos(170.0 * std::numbers::pi / 180.0);
-		std::vector<EdgeEntry> tbl;
-		BuildEdgeTable(tbl);
+		const std::vector<EdgeEntry>& tbl = EdgeTable();
 		EdgeSet added;
 		std::vector<char> triDirty(tris.size(), 0);
 		for (const auto& e : tbl) {
@@ -1143,6 +1143,10 @@ class HoleFilling
 	std::vector<Point> oppNorms;
 	std::vector<std::pair<int, VIndex>> aliases;
 	std::vector<Eigen::Matrix<int, 3, 1>> tris;
+	// EdgeTable(): the table, the triangles it was built from, and its scratch
+	std::vector<EdgeEntry> table;
+	std::vector<Eigen::Matrix<int, 3, 1>> tableTris;
+	std::vector<std::pair<EdgeKey, int>> tableCorners;
 
 	// interior-edge (forbidden-diagonal) table, precomputed in the constructor
 	std::vector<std::vector<char>> interiorEdge;
@@ -1464,8 +1468,13 @@ static unsigned FillBoundaryLoops(Mesh& mesh,
 	}
 	firstLobe.emplace_back(hfs.size());
 	std::vector<char> ok(hfs.size(), 0);
+	// (a fill costs by the size of its loop, and the loops are far from equal)
+	std::vector<std::size_t> largestFirst(hfs.size());
+	std::iota(largestFirst.begin(), largestFirst.end(), std::size_t(0));
+	std::stable_sort(largestFirst.begin(), largestFirst.end(), [&hfs](std::size_t a, std::size_t b) { return hfs[a].NumBoundary() > hfs[b].NumBoundary(); });
 	BS::light_thread_pool pool(threads);
-	detail::ParallelForPool(pool, hfs.size(), [&](std::size_t j) {
+	detail::ParallelForEach(pool, hfs.size(), [&](std::size_t i) {
+		const std::size_t j = largestFirst[i];
 		ok[j] = hfs[j].Fill(refine, refine && fair);
 	});
 

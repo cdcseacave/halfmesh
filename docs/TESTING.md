@@ -117,7 +117,7 @@ any thread count) — those are product guarantees, not fixture locks.
 
 ```sh
 cmake -S . -B make -DHALFMESH_BUILD_TESTS=ON
-cmake --build make -j --target golden_diff_test
+cmake --build make -j8 --target golden_diff_test
 # regenerate the matching fixture(s), REVIEW the printed [golden-regen] delta,
 # then commit the .ply+.json with the delta table in the message:
 GOLDEN_REGEN=RemeshIsotropic ./make/tests/golden_diff_test --gtest_filter='*Regenerate*'

@@ -27,18 +27,12 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 	const size_t numInput = vertices.size();
 	const SimplifyParams& simplify = params.simplify;
 	const auto Fits = [numInput](size_t size) { return size == 0 || size == numInput; };
-	if (!Fits(params.holes.exclude.size()) || !Fits(params.holes.only.size()) || !Fits(params.components.keep.size()) || !Fits(simplify.vertexMaxError.size()) || !Fits(simplify.vertexError.size()) || !Fits(simplify.locked.size()) || !Fits(simplify.lockBoundaryMask.size())) {
-		REPORT_WARNING("DecimatePiece: a per-vertex argument does not have one entry for each of the {} vertices; nothing done", numInput);
+	if (!Fits(params.holes.exclude.size()) || !Fits(params.holes.only.size()) || !Fits(params.components.keep.size())) {
+		REPORT_WARNING("DecimatePiece: a per-vertex argument does not have one entry for each vertex; nothing done");
 		return;
 	}
-	if (!(simplify.target > 0)) {
-		REPORT_WARNING("DecimatePiece: target {} is not a face count or a fraction; nothing done", simplify.target);
+	if (!Accepts(simplify, "DecimatePiece"))
 		return;
-	}
-	if ((simplify.bound == ErrorBound::Distance || !simplify.vertexError.empty()) && simplify.vertexMaxError.empty()) {
-		REPORT_WARNING("DecimatePiece: the distance bound and vertexError need vertexMaxError; nothing done");
-		return;
-	}
 	// The origin maps, restarted here, say which input vertex each vertex is at
 	// every stage; the caller's own maps are put back, composed, at the end.
 	const bool tracked = TracksOrigins();
@@ -117,6 +111,33 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 	for (VIndex& origin : vertexOrigins)
 		if (origin != NO_ID && origin >= numInput)
 			origin = NO_ID; // a fill vertex stands for no input vertex
+	// The reference has the holes that were closed here: their fills join it,
+	// each vertex with the bound it has, which in a reference is finite.
+	std::vector<Vertex> refVertices;
+	std::vector<Face> refFaces;
+	std::vector<float> refBounds;
+	if (simplify.reference.Given() && holesClosed > 0) {
+		refVertices.assign(simplify.reference.vertices.begin(), simplify.reference.vertices.end());
+		refFaces.assign(simplify.reference.faces.begin(), simplify.reference.faces.end());
+		refBounds.assign(simplify.reference.maxError.begin(), simplify.reference.maxError.end());
+		std::vector<VIndex> index(vertices.size(), NO_ID);
+		for (size_t f = 0; f < faces.size(); ++f) {
+			if (faceOrigins[f] != NO_ID)
+				continue;
+			Face face = faces[f];
+			for (int c = 0; c < 3; ++c) {
+				VIndex& slot = index[face[c]];
+				if (slot == NO_ID) {
+					slot = static_cast<VIndex>(refVertices.size());
+					refVertices.push_back(vertices[face[c]]);
+					refBounds.push_back(bounds[face[c]] > 0 ? std::min(bounds[face[c]], std::numeric_limits<float>::max()) : 0.f);
+				}
+				face[c] = slot;
+			}
+			refFaces.push_back(face);
+		}
+		staged.reference = {refVertices, refFaces, refBounds};
+	}
 	SimplifyResult simplified;
 	Simplify(staged, &simplified);
 	if (result) {
