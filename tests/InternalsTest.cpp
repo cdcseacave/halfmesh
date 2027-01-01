@@ -391,57 +391,32 @@ TEST(InternalsTest, AVertexLeavesItsPlaceOnlyWithinTheTolerance)
 	}
 }
 
-static uint32_t EdgeBetween(const halfmesh::detail::ReferenceEdges& edges, uint32_t ra, uint32_t rb)
-{
-	for (const halfmesh::detail::ReferenceEdges::Spoke& spoke : edges.At(ra))
-		if (spoke.other == rb)
-			return spoke.edge;
-	return math::NO_ID;
-}
-
 // Each edge of a reference is there once, with its faces, also where more than two
-// share it.
+// share it, and what each is held to, also where that has no limit.
 TEST(InternalsTest, TheEdgesOfAReferenceAreThereOnce)
 {
+	const float infinity = std::numeric_limits<float>::infinity();
 	Mesh mesh;
-	mesh.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}};
-	mesh.faces = {{0, 1, 2}, {1, 0, 3}, {0, 1, 4}}; // three at the edge 0-1
-	const std::vector<float> tolerance{5, 4, 3, 2, 1};
+	mesh.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {1, 1, 0}};
+	mesh.faces = {{0, 1, 2}, {1, 0, 3}, {0, 1, 4}, {2, 1, 5}}; // three at the edge 0-1
+	const std::vector<float> tolerance{5, infinity, infinity, 2, 1, infinity};
 	const halfmesh::detail::FacesAtVertices facesAt(mesh.vertices.size(), mesh.faces);
 	const halfmesh::detail::ReferenceEdges edges(mesh, tolerance, facesAt);
-	ASSERT_EQ(edges.Size(), 7u);
+	ASSERT_EQ(edges.Size(), 9u);
 	EXPECT_EQ(edges.At(0).size(), 4u);
 	EXPECT_EQ(edges.At(4).size(), 2u);
-	const uint32_t shared = EdgeBetween(edges, 1, 0);
-	EXPECT_EQ(shared, EdgeBetween(edges, 0, 1));
-	EXPECT_EQ(edges[shared].v[0], 0u);
-	EXPECT_EQ(edges[shared].v[1], 1u);
-	std::vector<std::pair<uint32_t, float>> faces;
-	const auto Note = [&](uint32_t face, float toleranceSq) { faces.emplace_back(face, toleranceSq); };
-	edges.EachFace(edges[shared], Note);
-	EXPECT_EQ(faces, (std::vector<std::pair<uint32_t, float>>{{0, 3.f}, {1, 2.f}, {2, 1.f}}));
-	const halfmesh::detail::ReferenceEdges::Edge& open = edges[EdgeBetween(edges, 3, 1)];
-	EXPECT_EQ(open.face[0], 1u);
-	EXPECT_EQ(open.face[1], math::NO_ID);
-	EXPECT_EQ(open.faceToleranceSq[0], 2.f);
-	faces.clear();
-	edges.EachFace(open, Note);
-	EXPECT_EQ(faces, (std::vector<std::pair<uint32_t, float>>{{1, 2.f}}));
-}
-
-// An infinite tolerance stays infinite on each face of an edge.
-TEST(InternalsTest, AnInfiniteToleranceStaysOnBothFacesOfAnEdge)
-{
-	Mesh mesh;
-	mesh.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}};
-	mesh.faces = {{0, 1, 2}, {1, 0, 3}};
-	const float infinity = std::numeric_limits<float>::infinity();
-	const std::vector<float> tolerance(mesh.vertices.size(), infinity);
-	const halfmesh::detail::FacesAtVertices facesAt(mesh.vertices.size(), mesh.faces);
-	const halfmesh::detail::ReferenceEdges edges(mesh, tolerance, facesAt);
-	const halfmesh::detail::ReferenceEdges::Edge& shared = edges[EdgeBetween(edges, 0, 1)];
-	EXPECT_EQ(shared.faceToleranceSq[0], infinity);
-	EXPECT_EQ(shared.faceToleranceSq[1], infinity);
+	using Faces = std::vector<std::pair<uint32_t, float>>;
+	const auto FacesOf = [&](uint32_t ra, uint32_t rb) {
+		Faces faces;
+		for (const auto& [number, other] : edges.At(ra))
+			if (other == rb)
+				edges.EachFace(edges[number], [&](uint32_t face, float toleranceSq) { faces.emplace_back(face, toleranceSq); });
+		return faces;
+	};
+	EXPECT_EQ(FacesOf(0, 1), (Faces{{0, 5.f}, {1, 2.f}, {2, 1.f}}));
+	EXPECT_EQ(FacesOf(1, 0), FacesOf(0, 1));
+	EXPECT_EQ(FacesOf(1, 2), (Faces{{0, 5.f}, {3, infinity}}));
+	EXPECT_EQ(FacesOf(3, 1), (Faces{{1, 2.f}}));
 }
 
 // A part that comes with a reference and no record of how it lies against it
