@@ -35,5 +35,12 @@ struct Surface
 	bool Load(Scratch& scratch, const DecimateInput& input);
 };
 
+// Pairs the half-edges of each edge that two faces have and run along in opposite
+// directions. Returns whether all faces have three vertices and no two the same three.
+bool Pair(Scratch& scratch, size_t numVertices, size_t numFaces, const Connectivity& mesh);
+
+// SpreadTolerance(); below zero: none of its own.
+void Spread(Array<float>& tolerance, const Connectivity& mesh, size_t numVertices, size_t numFaces);
+
 } // namespace gpu
 } // namespace halfmesh

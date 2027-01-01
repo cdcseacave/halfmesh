@@ -13,6 +13,7 @@
 #pragma once
 
 #include "GpuMesh.cuh"
+#include "GpuTree.cuh"
 
 namespace halfmesh {
 namespace gpu {
@@ -21,26 +22,53 @@ constexpr float kNever = FLT_MAX; // the cost of an edge that stays
 // what the distances are held to, as a share of the tolerance, so that rounding
 // cannot carry one over it
 constexpr float kShare = .9998f;
+// the same against a reference of the caller's, which an earlier run may have left the
+// mesh all of the tolerance away from: what rounding puts beyond it is within it still
+constexpr float kShareOfGiven = 1.0002f;
 constexpr float kSlack = 1e-6f; // in shares of the way along a segment
 constexpr int kMostSteps = 2048;
 
-__device__ float3 Xyz(const float4& v) { return {v.x, v.y, v.z}; }
+__device__ inline float3 Xyz(const float4& v) { return {v.x, v.y, v.z}; }
 
-// the input: the surface everything is measured against
+// the surface everything is measured against: the input, or what the caller gives
 struct Reference
 {
+	// (of the caller's only `vertex` and `twin`, and its fans are not split)
 	Connectivity mesh;
 	float4* at; // w: the distance around it is held to
-	// the corners of each face once more, at hand without the way over its vertices;
-	// w: the distance the face is held to
-	float4* corners;
-	__device__ float Corners(uint32_t face, float3 corner[3]) const
+	// returns what the face is held to
+	__device__ float Corners(uint32_t face, float3 corner[3]) const { return Triangles{mesh.vertex, at}.Corners(face, corner); }
+	__device__ float ToleranceOf(uint32_t face) const
 	{
-		const float4 a = corners[3 * face], b = corners[3 * face + 1], c = corners[3 * face + 2];
-		corner[0] = Xyz(a);
-		corner[1] = Xyz(b);
-		corner[2] = Xyz(c);
-		return a.w;
+		float3 corner[3];
+		return Corners(face, corner);
+	}
+	TreeView tree; // over the caller's
+	float reach; // the largest distance a face of that is held to
+	bool given; // by the caller
+	// From this half-edge on, behind the faces of the caller's: the open edges of the mesh
+	// as it came, each the first side of a face of its own that is no part of the surface.
+	uint32_t outline;
+
+	// Takes the distance of something that is held: no more than the whole tolerance, of
+	// which `tolerance` is the share. `ratio`: the largest squared ratio of the two.
+	__device__ void Count(float distanceSq, float tolerance, float& most, float& ratio) const
+	{
+		const float whole = tolerance / (given ? kShareOfGiven : kShare), distance = fminf(sqrtf(distanceSq), whole);
+		most = fmaxf(most, distance);
+		if (whole > 0)
+			ratio = fmaxf(ratio, fminf(distance * distance / (whole * whole), 1.f));
+	}
+
+	// An open edge of the input is held by an open edge. Those of the caller's reference
+	// need not be those of the mesh: each is held like any other.
+	__device__ bool Outline(uint32_t edge) const { return given ? edge >= outline : mesh.twin[edge] == kNone; }
+	// what a stretch of an edge is held to
+	__device__ float ToleranceOf(uint32_t edge, float from, float to) const
+	{
+		const float a = at[mesh.vertex[edge]].w, b = at[mesh.Head(edge)].w;
+		return to <= 0 ? a : from >= 1 ? b
+		                               : fminf(a, b);
 	}
 };
 
@@ -51,8 +79,9 @@ struct Current
 	float4* at; // w: the bound, as DecimatorPart::bound
 	Form *planes, *lines; // about the vertex
 	uint8_t* open;
+	uint8_t* merged; // whether a collapse ended there
 	uint8_t* dirty;
-	uint32_t* home; // a face of the reference within its tolerance of the vertex
+	uint32_t* home; // a face of the reference within its tolerance of the vertex; kNone: out of reach
 	uint32_t* origin;
 	uint32_t* faceOrigin;
 	float* cost; // per half-edge, at the one that stands for the edge
@@ -65,10 +94,13 @@ struct Current
 		                                                                   : 0; }
 };
 
-// The input edges in pieces, each along one face within its tolerance of both
-// ends and so of all of it. Those of one edge are linked in their order. An open edge
-// is one piece, along one open edge: no vertex of an outline moves, so what one open
-// edge holds begins and ends where it does, and the two are as near both ways.
+// The edges of the reference in pieces, each along one face within its tolerance of
+// both ends and so of all of it. Those of one edge are linked in their order. An open
+// edge of the input is one piece, along one open edge: no vertex of an outline moves, so
+// what one open edge holds begins and ends where it does, and the two are as near both
+// ways. Of an edge of the caller's reference only the stretches the mesh was within the
+// tolerance of at the start have pieces, each stretch a chain of its own, and a vertex
+// that only its own tolerance reaches has a piece without length.
 struct Pieces
 {
 	uint32_t* edge;
@@ -98,18 +130,23 @@ struct Candidates
 {
 	uint32_t* edge;
 	uint8_t* state;
-	uint8_t* plan; // the number of the one that is tried
-	uint32_t *numTriangles, *firstTriangle;
-	uint32_t *numSpokes, *firstSpoke;
+	float4* to; // where the one that is tried ends; w: Plan::keep
+	uint32_t *firstTriangle, *firstSpoke; // of each, and where the last ends
 	Triangle* triangles;
 	uint32_t *spokeFrom, *spokeOf, *spokeHome;
+
+	__device__ int NumTriangles(uint32_t i) const { return static_cast<int>(firstTriangle[i + 1] - firstTriangle[i]); }
+	__device__ Plan PlanAt(const Connectivity& mesh, uint32_t i) const
+	{
+		return {mesh.vertex[edge[i]], mesh.Head(edge[i]), static_cast<int>(to[i].w), {to[i].x, to[i].y, to[i].z}};
+	}
 };
 enum State : uint8_t { kWaits,
 	                   kTried,
 	                   kFails,
 	                   kGoes };
 
-__device__ uint32_t Mix(uint32_t x)
+__device__ inline uint32_t Mix(uint32_t x)
 {
 	x ^= x >> 16;
 	x *= 0x7feb352du;
@@ -120,12 +157,12 @@ __device__ uint32_t Mix(uint32_t x)
 
 // What is next: the lowest cost, and by chance among equal ones, for in the order
 // of their numbers only one of a row would go at a time.
-__device__ unsigned long long KeyOf(float cost, uint32_t h)
+__device__ inline unsigned long long KeyOf(float cost, uint32_t h)
 {
 	return (static_cast<unsigned long long>(__float_as_uint(cost)) << 32) | Mix(h);
 }
 
-__device__ void Shape(const Current& now, uint32_t v)
+__device__ inline void Shape(const Current& now, uint32_t v)
 {
 	Fan fan;
 	now.mesh.Gather(v, fan);
@@ -160,7 +197,7 @@ __device__ void Shape(const Current& now, uint32_t v)
 	now.lines[v] = lines;
 }
 
-__device__ void Regularize(const Current& now, uint32_t v, float weight)
+__device__ inline void Regularize(const Current& now, uint32_t v, float weight)
 {
 	Fan fan;
 	now.mesh.Gather(v, fan);
@@ -177,7 +214,7 @@ __device__ void Regularize(const Current& now, uint32_t v, float weight)
 	now.lines[v].AddPlane(sum, -weight * fan.size / lengthSq);
 }
 
-__device__ float CostOf(const Current& now, uint32_t h)
+__device__ inline float CostOf(const Current& now, uint32_t h)
 {
 	const uint32_t v0 = now.mesh.vertex[h], v1 = now.mesh.Head(h);
 	const int rank0 = now.Rank(v0), rank1 = now.Rank(v1);
@@ -206,7 +243,7 @@ __device__ float CostOf(const Current& now, uint32_t h)
 }
 
 // the `number`-th way to try an edge; false when there is none
-__device__ bool PlanOf(const Current& now, uint32_t h, int number, Plan& plan)
+__device__ inline bool PlanOf(const Current& now, uint32_t h, int number, Plan& plan)
 {
 	const uint32_t v0 = now.mesh.vertex[h], v1 = now.mesh.Head(h);
 	plan.v0 = v0;
@@ -237,7 +274,7 @@ __device__ bool PlanOf(const Current& now, uint32_t h, int number, Plan& plan)
 
 // Whether the edge may go as far as the connectivity is concerned: the surface
 // stays one, and no edge comes twice.
-__device__ bool Connects(const Current& now, uint32_t h, const Fan& fan0, const Fan& fan1)
+__device__ inline bool Connects(const Current& now, uint32_t h, const Fan& fan0, const Fan& fan1)
 {
 	const Connectivity& mesh = now.mesh;
 	const uint32_t v0 = mesh.vertex[h], v1 = mesh.Head(h), back = mesh.twin[h];
@@ -283,7 +320,7 @@ __device__ bool Connects(const Current& now, uint32_t h, const Fan& fan0, const 
 	return true;
 }
 
-__device__ float WorstCos(const float3 p[3])
+__device__ inline float WorstCos(const float3 p[3])
 {
 	float worst = -1;
 	for (int c = 0; c < 3; ++c) {
@@ -297,7 +334,7 @@ __device__ float WorstCos(const float3 p[3])
 }
 
 // Decimation::GuardsPass()
-__device__ bool ShapeFits(const Current& now, const Plan& plan, const Fan& fan0, const Fan& fan1, float cosTurn, float cosAngle)
+__device__ inline bool ShapeFits(const Current& now, const Plan& plan, const Fan& fan0, const Fan& fan1, float cosTurn, float cosAngle)
 {
 	float worstOld = -1, worstNew = -1;
 	for (int end = 0; end < 2; ++end) {
@@ -323,7 +360,7 @@ __device__ bool ShapeFits(const Current& now, const Plan& plan, const Fan& fan0,
 	return !(worstNew > cosAngle) || !(worstNew > worstOld);
 }
 
-__device__ bool Removes(uint32_t h, uint32_t back, uint32_t face) { return face == h / 3 || (back != kNone && face == back / 3); }
+__device__ inline bool Removes(uint32_t h, uint32_t back, uint32_t face) { return face == h / 3 || (back != kNone && face == back / 3); }
 
 // The faces around the survivor of a plan, and the far ends of its new edges.
 template <typename Face, typename Spoke>
@@ -349,20 +386,20 @@ __device__ void EachNew(const Current& now, uint32_t h, const Plan& plan, const 
 }
 
 // Follows a segment from a point near `home` over the reference, each time to the
-// face that holds it furthest. The face it ends at, or kNone. `most` takes the
-// largest distance and `ratio` the largest squared ratio to a tolerance.
-__device__ uint32_t Walk(const Reference& input, float3 p, float3 to, uint32_t home, float* most = nullptr, float* ratio = nullptr)
+// face that holds it furthest. The face it ends at, or kNone. `most` and `ratio` as in
+// Reference::Count().
+__device__ inline uint32_t Walk(const Reference& input, float3 p, float3 to, uint32_t home, float* most = nullptr, float* ratio = nullptr)
 {
 	const float3 d = to - p;
 	float3 corner[3];
 	uint32_t face = home;
+	if (face == kNone)
+		return kNone;
 	float tolerance = input.Corners(face, corner);
 	const auto Measure = [&](float3 q, const float3* of, float limit) {
 		const float distanceSq = TriangleDistanceSq(q, of), limitSq = limit * limit;
 		if (most) {
-			*most = fmaxf(*most, sqrtf(distanceSq));
-			if (limitSq > 0)
-				*ratio = fmaxf(*ratio, distanceSq / limitSq);
+			input.Count(distanceSq, limit, *most, *ratio);
 		}
 		return distanceSq <= limitSq * 1.0001f;
 	};
@@ -386,27 +423,46 @@ __device__ uint32_t Walk(const Reference& input, float3 p, float3 to, uint32_t h
 				bestSpan = span;
 			}
 		};
-		for (int c = 0; c < 3; ++c)
-			if (input.mesh.twin[3 * face + c] != kNone)
-				Try(input.mesh.twin[3 * face + c] / 3);
+		// through the side it leaves the face by, or else through any
+		const float3 normal = Cross(corner[1] - corner[0], corner[2] - corner[0]), q = p + d * held.to;
+		int side = 0;
+		float least = FLT_MAX;
+		for (int c = 0; c < 3; ++c) {
+			const float3 along = corner[(c + 1) % 3] - corner[c];
+			const float inside = Dot(q - corner[c], Cross(normal, along)), lengthSq = LengthSq(along);
+			const float share = lengthSq > 0 ? inside / sqrtf(lengthSq) : FLT_MAX;
+			if (share < least) {
+				least = share;
+				side = c;
+			}
+		}
+		for (int i = 0; i < 3 && (i == 0 || best == kNone); ++i) {
+			const uint32_t across = input.mesh.twin[3 * face + (side + i) % 3];
+			if (across != kNone)
+				Try(across / 3);
+		}
 		if (best == kNone)
 			for (int c = 0; c < 3; ++c) {
 				Fan fan;
-				input.mesh.Gather(input.mesh.vertex[3 * face + c], fan);
+				input.mesh.GatherFrom(3 * face + c, fan);
 				for (int i = 0; i < fan.size; ++i)
 					if (fan.out[i] / 3 != face)
 						Try(fan.out[i] / 3);
 			}
+		if (best == kNone && input.given) {
+			// (faces that only lie next to each other, or an edge of more than two)
+			input.tree.Each([&](const Box& box) { return box.DistanceSq(q) <= input.reach * input.reach * 1.01f; }, Try);
+		}
 		if (best == kNone)
 			return kNone;
 		// over to the next where both hold it
 		const float over = .5f * (fmaxf(bestSpan.from, done) + held.to);
-		const float3 q = p + d * over;
-		if (!Measure(q, corner, tolerance))
+		const float3 at = p + d * over;
+		if (!Measure(at, corner, tolerance))
 			return kNone;
 		face = best;
 		tolerance = input.Corners(face, corner);
-		if (!Measure(q, corner, tolerance))
+		if (!Measure(at, corner, tolerance))
 			return kNone;
 		done = over;
 		held = bestSpan;
@@ -414,17 +470,17 @@ __device__ uint32_t Walk(const Reference& input, float3 p, float3 to, uint32_t h
 	return kNone;
 }
 
-__device__ bool Same(float3 a, float3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+__device__ inline bool Same(float3 a, float3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
 
-// Whether the input has the edge from a vertex of a face to a point, and so nothing
+// Whether the reference has the edge from a vertex of a face to a point, and so nothing
 // to measure there. (Not looked for at a vertex of very many faces.)
-__device__ bool IsInputEdge(const Reference& input, uint32_t face, float3 from, float3 to)
+__device__ inline bool IsInputEdge(const Reference& input, uint32_t face, float3 from, float3 to)
 {
-	for (uint32_t h = 3 * face; h < 3 * face + 3; ++h) {
+	for (uint32_t h = 3 * face; face != kNone && h < 3 * face + 3; ++h) {
 		if (!Same(Xyz(input.at[input.mesh.vertex[h]]), from))
 			continue;
 		Fan fan;
-		input.mesh.Gather(input.mesh.vertex[h], fan);
+		input.mesh.GatherFrom(h, fan);
 		for (int i = 0; fan.whole && i < input.mesh.RingSize(fan); ++i)
 			if (Same(Xyz(input.at[input.mesh.Ring(fan, i)]), to))
 				return true;
@@ -433,7 +489,7 @@ __device__ bool IsInputEdge(const Reference& input, uint32_t face, float3 from, 
 }
 
 // The open edge that holds what the open edge `side` held, when a plan is done.
-__device__ uint32_t OutlineAfter(const Connectivity& mesh, uint32_t h, const Plan& plan, uint32_t side)
+__device__ inline uint32_t OutlineAfter(const Connectivity& mesh, uint32_t h, const Plan& plan, uint32_t side)
 {
 	const uint32_t back = mesh.twin[h];
 	if (side == h) {
@@ -449,7 +505,7 @@ __device__ uint32_t OutlineAfter(const Connectivity& mesh, uint32_t h, const Pla
 }
 
 // Whether an open edge of the input is within its tolerance of a side, by its ends.
-__device__ bool HoldsOutline(const Reference& input, uint32_t edge, const Current& now, const Plan& plan, uint32_t side)
+__device__ inline bool HoldsOutline(const Reference& input, uint32_t edge, const Current& now, const Plan& plan, uint32_t side)
 {
 	const auto At = [&](uint32_t v) { return v == plan.v0 || v == plan.v1 ? plan.to : Xyz(now.at[v]); };
 	const float3 from = At(now.mesh.vertex[side]), to = At(now.mesh.Head(side));
@@ -458,14 +514,14 @@ __device__ bool HoldsOutline(const Reference& input, uint32_t edge, const Curren
 	return EdgeDistanceSq(Xyz(a), from, to) <= limitSq && EdgeDistanceSq(Xyz(b), from, to) <= limitSq;
 }
 
-// Covers a stretch of an input edge that is not open with the faces of a fan. The
+// Covers a stretch of an edge that is no Outline() with the faces of a fan. The
 // number of pieces, 0 when it cannot be; onPiece(number, face, from) for each.
 template <typename Fn>
 __device__ int Cover(const Reference& input, uint32_t edge, float from, float to, const Triangle* triangles, int numTriangles, const Fn& onPiece)
 {
 	const float4 a = input.at[input.mesh.vertex[edge]], b = input.at[input.mesh.Head(edge)];
 	const float3 p = Xyz(a), d = Xyz(b) - p;
-	const float tolerance = fminf(a.w, b.w), limitSq = tolerance * tolerance * 1.0001f;
+	const float tolerance = input.ToleranceOf(edge, from, to), limitSq = tolerance * tolerance * 1.0001f;
 	struct Holder
 	{
 		Span span;

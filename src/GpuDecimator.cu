@@ -9,8 +9,10 @@
 
 #include "GpuDecimator.h"
 #include "GpuCollapse.cuh"
+#include "GpuReference.cuh"
 #include "GpuSurface.cuh"
 
+#include <algorithm>
 #include <bit>
 
 namespace halfmesh {
@@ -19,6 +21,10 @@ namespace gpu {
 namespace {
 
 constexpr int kPicks = 3; // times a round looks for edges beside those it has
+// The rounds end at one with fewer candidates than a share of the faces and also than a
+// share of the largest round: where the costs rise all the way across a mesh, or most of
+// it is locked, every round has few.
+constexpr size_t kFewest = 1024, kFewestOfMost = 64;
 
 class Decimation
 {
@@ -47,35 +53,39 @@ class Decimation
 #endif
 
 	private:
-	Reference InputView() const { return {surface.View(), inputAt.Data(), inputCorners.Data()}; }
-	Current View() const { return {{vertex.Data(), twin.Data(), leaving.Data()}, at.Data(), planes.Data(), lines.Data(), open.Data(), dirty.Data(), home.Data(), origin.Data(), faceOrigin.Data(), cost.Data(), owner.Data(), lowest.Data(), lowestAround.Data(), taken.Data(), next.Data()}; }
-	Candidates CandidateView() const { return {edge.Data(), state.Data(), plan.Data(), numTriangles.Data(), firstTriangle.Data(), numSpokes.Data(), firstSpoke.Data(), triangles.Data(), spokeFrom.Data(), spokeOf.Data(), spokeHome.Data()}; }
+	Reference InputView() const { return options.numRefFaces ? given.View() : Reference{surface.View(), inputAt.Data(), {}, 0, false, 0}; }
+	Current View() const { return {{vertex.Data(), twin.Data(), leaving.Data()}, at.Data(), planes.Data(), lines.Data(), open.Data(), merged.Data(), dirty.Data(), home.Data(), origin.Data(), faceOrigin.Data(), cost.Data(), owner.Data(), lowest.Data(), lowestAround.Data(), taken.Data(), next.Data()}; }
+	Candidates CandidateView() const { return {edge.Data(), state.Data(), target.Data(), firstTriangle.Data(), firstSpoke.Data(), triangles.Data(), spokeFrom.Data(), spokeOf.Data(), spokeHome.Data()}; }
 	Pieces PieceView() const { return {pieceEdge.Data(), pieceHolder.Data(), pieceFrom.Data(), pieceTo.Data(), pieceBefore.Data(), pieceAfter.Data()}; }
 
 	const DecimateInput& options;
 	Scratch scratch;
-	size_t numVertices{0}, numFaces{0}, numPieces{0}, numLive{0};
+	size_t numVertices{0}, numFaces{0}, numPieces{0}, numLive{0}, mostTried{0};
 #ifdef HALFMESH_TEST_HOOKS
 	unsigned numRounds{0};
 	size_t numFaults{0};
 #endif
 
 	Surface surface; // the input
-	Array<float4> inputAt, inputCorners;
+	Array<float4> inputAt;
+	GivenReference given;
 
 	Array<uint32_t> vertex, twin, leaving, home, origin, faceOrigin, owner;
 	Array<float4> at;
 	Array<Form> planes, lines;
-	Array<uint8_t> open, dirty, taken, next;
+	Array<uint8_t> open, merged, dirty, taken, next;
 	Array<float> cost;
 	Array<unsigned long long> lowest, lowestAround;
 
 	Array<uint32_t> pieceEdge, pieceHolder, pieceBefore, pieceAfter;
 	Array<float> pieceFrom, pieceTo;
 
-	Array<uint32_t> edge, numTriangles, firstTriangle, numSpokes, firstSpoke, spokeFrom, spokeOf, spokeHome, runs, runCount, runLength, moreCount, moreOffset, dirtyList;
-	Array<uint8_t> state, plan;
+	// of one round
+	Array<uint32_t> edge, firstTriangle, firstSpoke, spokeFrom, spokeOf, spokeHome, runs, runCount, runLength, runFirst, runSecond, moreFirst, dirtyList;
+	Array<uint8_t> state;
+	Array<float4> target;
 	Array<Triangle> triangles;
+	Array<float> runOver;
 };
 
 bool Decimation::Load()
@@ -85,24 +95,31 @@ bool Decimation::Load()
 	numVertices = surface.numVertices;
 	numFaces = numLive = surface.numFaces;
 
+	home.Resize(numVertices);
+	if (options.numRefFaces) {
+		given.Load(scratch, options, surface);
+		given.Place(scratch, surface, home.Data());
+		numPieces = given.Hold(scratch, surface, home.Data(), {pieceEdge, pieceHolder, pieceFrom, pieceTo, pieceBefore, pieceAfter});
+	}
 	at.Swap(surface.at);
 	origin.Swap(surface.source);
-	inputAt.Resize(numVertices);
-	{
+	if (!options.numRefFaces) {
+		inputAt.Resize(numVertices);
 		const float* limit = surface.tolerance.Data();
 		const float4* from = at.Data();
 		float4* to = inputAt.Data();
 		ForEach(numVertices, [=] __device__(uint32_t v) { to[v] = {from[v].x, from[v].y, from[v].z, kShare * sqrtf(limit[v])}; });
 	}
+	surface.tolerance.Free();
 	const size_t numHalfEdges = 3 * numFaces;
 	vertex.Resize(numHalfEdges);
 	twin.Resize(numHalfEdges);
 	cost.Resize(numHalfEdges);
-	leaving.Resize(numVertices);
-	home.Resize(numVertices);
+	leaving.Swap(surface.leaving);
 	planes.Resize(numVertices);
 	lines.Resize(numVertices);
 	open.Resize(numVertices);
+	merged.Resize(numVertices);
 	dirty.Resize(numVertices);
 	lowest.Resize(numVertices);
 	lowestAround.Resize(numVertices);
@@ -110,33 +127,32 @@ bool Decimation::Load()
 	next.Resize(numVertices);
 	faceOrigin.Resize(numFaces);
 	owner.Resize(numFaces);
-	inputCorners.Resize(numHalfEdges);
-	const Reference input = InputView();
+	const Connectivity from = surface.View();
 	const Current now = View();
-	ForEach(numFaces, [=] __device__(uint32_t f) {
-		float tolerance = FLT_MAX;
-		for (int c = 0; c < 3; ++c) {
-			input.corners[3 * f + c] = input.at[input.mesh.vertex[3 * f + c]];
-			tolerance = fminf(tolerance, input.corners[3 * f + c].w);
-		}
-		for (int c = 0; c < 3; ++c)
-			input.corners[3 * f + c].w = tolerance;
-	});
 	ForEach(numHalfEdges, [=] __device__(uint32_t h) {
-		now.mesh.vertex[h] = input.mesh.vertex[h];
-		now.mesh.twin[h] = input.mesh.twin[h];
+		now.mesh.vertex[h] = from.vertex[h];
+		now.mesh.twin[h] = from.twin[h];
 		now.cost[h] = kNever;
 	});
+	const bool given = options.numRefFaces > 0;
 	ForEach(numVertices, [=] __device__(uint32_t v) {
-		now.mesh.leaving[v] = input.mesh.leaving[v];
-		now.home[v] = input.mesh.leaving[v] / 3;
 		now.dirty[v] = 1;
-		now.next[v] = 0;
+		now.next[v] = now.merged[v] = 0;
+		if (!given)
+			now.home[v] = now.mesh.leaving[v] / 3;
+		else if (now.home[v] == kNone)
+			now.at[v].w = 0; // what the reference does not reach stays
 	});
 	ForEach(numFaces, [=] __device__(uint32_t f) {
 		now.faceOrigin[f] = f;
 		now.owner[f] = kNone;
 	});
+	if (given) {
+		surface.vertex.Free();
+		surface.twin.Free();
+		return true;
+	}
+	const Reference input = InputView();
 	numPieces = Select(scratch, numHalfEdges, pieceEdge, [=] __device__(uint32_t h) { return input.mesh.twin[h] > h; });
 	const size_t numEdges = numPieces;
 	ResizePieces(numEdges + numEdges / 2); // about what the first rounds need
@@ -250,14 +266,13 @@ bool Decimation::Round()
 	const uint32_t count = Select(scratch, numHalfEdges, edge, [=] __device__(uint32_t h) {
 		return now.cost[h] != kNever && now.taken[now.mesh.vertex[h]] == 1 && now.taken[now.mesh.Head(h)] == 1 && now.lowest[now.mesh.vertex[h]] == KeyOf(now.cost[h], h);
 	});
-	if (count == 0)
+	mostTried = std::max<size_t>(mostTried, count);
+	if (count <= std::min(numLive / kFewest, mostTried / kFewestOfMost))
 		return false;
 
 	state.Resize(count);
-	plan.Resize(count);
-	numTriangles.Resize(count + 1);
+	target.Resize(count);
 	firstTriangle.Resize(count + 1);
-	numSpokes.Resize(count + 1);
 	firstSpoke.Resize(count + 1);
 	const Candidates all = CandidateView();
 	ForEach(count, [=] __device__(uint32_t i) {
@@ -282,6 +297,9 @@ bool Decimation::Round()
 	});
 	runCount.Resize(numRuns);
 	runLength.Resize(numRuns);
+	runFirst.Resize(numRuns);
+	runSecond.Resize(numRuns);
+	runOver.Resize(numRuns);
 	for (int number = 0; number < 3; ++number)
 		TryPlan(number, count, numRuns);
 	RewritePieces(count, numRuns);
@@ -300,22 +318,21 @@ uint32_t Decimation::BuildFans(uint32_t count, State which)
 	{
 		const Candidates all = CandidateView();
 		ForEach(count, [=] __device__(uint32_t i) {
-			all.numTriangles[i] = all.numSpokes[i] = 0;
+			all.firstTriangle[i] = all.firstSpoke[i] = 0;
 			if (all.state[i] != which)
 				return;
-			Plan plan;
-			PlanOf(now, all.edge[i], all.plan[i], plan);
+			const Plan plan = all.PlanAt(now.mesh, i);
 			Fan fan0, fan1;
 			now.mesh.Gather(plan.v0, fan0);
 			now.mesh.Gather(plan.v1, fan1);
 			uint32_t faces = 0, spokes = 0;
 			EachNew(now, all.edge[i], plan, fan0, fan1, [&](uint32_t) { ++faces; }, [&](uint32_t) { ++spokes; });
-			all.numTriangles[i] = faces;
-			all.numSpokes[i] = spokes;
+			all.firstTriangle[i] = faces;
+			all.firstSpoke[i] = spokes;
 		});
 	}
-	triangles.Resize(Offsets(scratch, numTriangles.Data(), firstTriangle.Data(), count));
-	const uint32_t totalSpokes = Offsets(scratch, numSpokes.Data(), firstSpoke.Data(), count);
+	triangles.Resize(Offsets(scratch, firstTriangle.Data(), count));
+	const uint32_t totalSpokes = Offsets(scratch, firstSpoke.Data(), count);
 	spokeFrom.Resize(totalSpokes);
 	spokeOf.Resize(totalSpokes);
 	spokeHome.Resize(totalSpokes);
@@ -324,8 +341,7 @@ uint32_t Decimation::BuildFans(uint32_t count, State which)
 		if (all.state[i] != which)
 			return;
 		const uint32_t h = all.edge[i];
-		Plan plan;
-		PlanOf(now, h, all.plan[i], plan);
+		const Plan plan = all.PlanAt(now.mesh, i);
 		Fan fan0, fan1;
 		now.mesh.Gather(plan.v0, fan0);
 		now.mesh.Gather(plan.v1, fan1);
@@ -364,21 +380,21 @@ void Decimation::TryPlan(int number, uint32_t count, uint32_t numRuns)
 			if (!ShapeFits(now, plan, fan0, fan1, cosTurn, cosAngle))
 				return;
 			all.state[i] = kTried;
-			all.plan[i] = static_cast<uint8_t>(number);
+			all.to[i] = {plan.to.x, plan.to.y, plan.to.z, static_cast<float>(plan.keep)};
 		});
 	}
 	const uint32_t numEdges = BuildFans(count, kTried);
 	const Candidates all = CandidateView();
 	// the input first: it rejects more, and for less
 	const uint32_t* list = runs.Data();
-	uint32_t *made = runCount.Data(), *length = runLength.Data();
+	uint32_t *made = runCount.Data(), *length = runLength.Data(), *firstFace = runFirst.Data(), *secondFace = runSecond.Data();
+	float* over = runOver.Data();
 	ForEach(numRuns, [=] __device__(uint32_t r) {
 		const uint32_t first = list[r], i = now.owner[pieces.Face(first)];
 		if (all.state[i] != kTried)
 			return;
-		Plan plan;
-		PlanOf(now, all.edge[i], number, plan);
-		if (input.mesh.twin[pieces.edge[first]] == kNone) {
+		const Plan plan = all.PlanAt(now.mesh, i);
+		if (input.Outline(pieces.edge[first])) {
 			made[r] = length[r] = 1;
 			if (!HoldsOutline(input, pieces.edge[first], now, plan, OutlineAfter(now.mesh, all.edge[i], plan, pieces.holder[first])))
 				all.state[i] = kWaits;
@@ -398,7 +414,13 @@ void Decimation::TryPlan(int number, uint32_t count, uint32_t numRuns)
 		length[r] = size;
 		if (!changes)
 			return;
-		made[r] = Cover(input, pieces.edge[first], pieces.from[first], pieces.to[last], all.triangles + all.firstTriangle[i], all.numTriangles[i], [](int, uint32_t, float) {});
+		made[r] = Cover(input, pieces.edge[first], pieces.from[first], pieces.to[last], all.triangles + all.firstTriangle[i], all.NumTriangles(i), [&](int number, uint32_t face, float at) {
+			if (number == 0) {
+				firstFace[r] = face;
+			} else if (number == 1) {
+				secondFace[r] = face;
+				over[r] = at;
+			} });
 		if (made[r] == 0)
 			all.state[i] = kWaits;
 	});
@@ -406,8 +428,7 @@ void Decimation::TryPlan(int number, uint32_t count, uint32_t numRuns)
 		const uint32_t i = all.spokeOf[s], v = all.spokeFrom[s];
 		if (all.state[i] != kTried)
 			return;
-		Plan plan;
-		PlanOf(now, all.edge[i], number, plan);
+		const Plan plan = all.PlanAt(now.mesh, i);
 		all.spokeHome[s] = Walk(input, Xyz(now.at[v]), plan.to, now.home[v]);
 		if (all.spokeHome[s] == kNone)
 			all.state[i] = kWaits;
@@ -416,14 +437,13 @@ void Decimation::TryPlan(int number, uint32_t count, uint32_t numRuns)
 		if (all.state[i] != kTried)
 			return;
 		all.state[i] = kGoes;
-		Plan plan;
-		PlanOf(now, all.edge[i], number, plan);
+		const Plan plan = all.PlanAt(now.mesh, i);
 		if (plan.keep != 2)
 			return;
 		// somewhere new: its new edges end there, at the nearest of these faces
 		uint32_t nearest = now.home[plan.v0];
 		float least = FLT_MAX;
-		for (uint32_t s = all.firstSpoke[i]; s < all.firstSpoke[i] + all.numSpokes[i]; ++s) {
+		for (uint32_t s = all.firstSpoke[i]; s < all.firstSpoke[i + 1]; ++s) {
 			float3 corner[3];
 			input.Corners(all.spokeHome[s], corner);
 			const float distanceSq = TriangleDistanceSq(plan.to, corner);
@@ -453,10 +473,10 @@ void Decimation::RewritePieces(uint32_t count, uint32_t numRuns)
 	const Current now = View();
 	const Reference input = InputView();
 	const Candidates all = CandidateView();
-	const uint32_t *list = runs.Data(), *made = runCount.Data(), *length = runLength.Data();
-	moreCount.Resize(numRuns + 1);
-	moreOffset.Resize(numRuns + 1);
-	uint32_t *more = moreCount.Data(), *offset = moreOffset.Data();
+	const uint32_t *list = runs.Data(), *made = runCount.Data(), *length = runLength.Data(), *firstFace = runFirst.Data(), *secondFace = runSecond.Data();
+	const float* over = runOver.Data();
+	moreFirst.Resize(numRuns + 1);
+	uint32_t* more = moreFirst.Data();
 	{
 		const Pieces pieces = PieceView();
 		ForEach(numRuns, [=] __device__(uint32_t r) {
@@ -465,15 +485,14 @@ void Decimation::RewritePieces(uint32_t count, uint32_t numRuns)
 		});
 	}
 	const uint32_t end = static_cast<uint32_t>(numPieces);
-	ResizePieces(numPieces + Offsets(scratch, more, offset, numRuns));
+	ResizePieces(numPieces + Offsets(scratch, more, numRuns));
 	const Pieces pieces = PieceView();
 	ForEach(numRuns, [=] __device__(uint32_t r) {
 		const uint32_t first = list[r], i = now.owner[pieces.Face(first)];
 		if (all.state[i] != kGoes || made[r] == 0)
 			return;
-		if (input.mesh.twin[pieces.edge[first]] == kNone) {
-			Plan plan;
-			PlanOf(now, all.edge[i], all.plan[i], plan);
+		if (input.Outline(pieces.edge[first])) {
+			const Plan plan = all.PlanAt(now.mesh, i);
 			pieces.holder[first] = OutlineAfter(now.mesh, all.edge[i], plan, pieces.holder[first]);
 			return;
 		}
@@ -483,11 +502,11 @@ void Decimation::RewritePieces(uint32_t count, uint32_t numRuns)
 		const uint32_t edge = pieces.edge[first], beyond = pieces.after[last];
 		const float to = pieces.to[last];
 		uint32_t at = first;
-		const uint32_t size = Cover(input, edge, pieces.from[first], to, all.triangles + all.firstTriangle[i], all.numTriangles[i], [&](int number, uint32_t face, float from) {
+		const auto Take = [&](int number, uint32_t face, float from) {
 			if (number > 0) {
 				pieces.to[at] = from;
 				if (static_cast<uint32_t>(number) >= length[r]) {
-					const uint32_t place = end + offset[r] + number - length[r];
+					const uint32_t place = end + more[r] + number - length[r];
 					pieces.after[at] = place;
 					pieces.before[place] = at;
 					pieces.edge[place] = edge;
@@ -496,7 +515,15 @@ void Decimation::RewritePieces(uint32_t count, uint32_t numRuns)
 				pieces.from[at] = from;
 			}
 			pieces.holder[at] = 3 * face;
-		});
+		};
+		const uint32_t size = made[r];
+		if (size <= 2) {
+			Take(0, firstFace[r], 0);
+			if (size == 2)
+				Take(1, secondFace[r], over[r]);
+		} else {
+			Cover(input, edge, pieces.from[first], to, all.triangles + all.firstTriangle[i], all.NumTriangles(i), Take);
+		}
 		for (uint32_t k = size, rest = at; k < length[r]; ++k) {
 			rest = pieces.after[rest];
 			pieces.holder[rest] = kNone;
@@ -534,14 +561,13 @@ void Decimation::Commit(uint32_t count)
 			now.cost[h] = kNever;
 			return;
 		}
-		Plan plan;
-		PlanOf(now, h, all.plan[i], plan);
+		const Plan plan = all.PlanAt(now.mesh, i);
 		const uint32_t survivor = plan.Survivor(), gone = plan.Removed();
 		for (const Fan* fan : {&fan0, &fan1})
 			for (int k = 0; k < now.mesh.RingSize(*fan); ++k)
 				now.dirty[now.mesh.Ring(*fan, k)] = 1;
 		now.dirty[gone] = 0;
-		now.dirty[survivor] = 1;
+		now.dirty[survivor] = now.merged[survivor] = 1;
 
 		// DecimatorPart::bound of the survivor
 		const float keeps = now.at[survivor].w, goes = now.at[gone].w;
@@ -619,12 +645,12 @@ void Decimation::CountFaults()
 	ForEach(numPieces, [=] __device__(uint32_t k) {
 		if (pieces.holder[k] == kNone)
 			return;
-		if (now.mesh.vertex[pieces.holder[k]] == kNone || (input.mesh.twin[pieces.edge[k]] == kNone && now.mesh.twin[pieces.holder[k]] != kNone))
+		if (now.mesh.vertex[pieces.holder[k]] == kNone || (input.Outline(pieces.edge[k]) && now.mesh.twin[pieces.holder[k]] != kNone))
 			atomicAdd(bad, 1u);
 		const uint32_t before = pieces.before[k], after = pieces.after[k];
-		if (before == kNone ? pieces.from[k] != 0 : pieces.after[before] != k || pieces.from[k] != pieces.to[before] || pieces.edge[before] != pieces.edge[k])
+		if (before == kNone ? !input.given && pieces.from[k] != 0 : pieces.after[before] != k || pieces.from[k] != pieces.to[before] || pieces.edge[before] != pieces.edge[k])
 			atomicAdd(bad, 1u);
-		if (after == kNone ? pieces.to[k] != 1 : pieces.before[after] != k)
+		if (after == kNone ? !input.given && pieces.to[k] != 1 : pieces.before[after] != k)
 			atomicAdd(bad, 1u);
 	});
 	numFaults += found.At(0);
@@ -634,95 +660,65 @@ void Decimation::CountFaults()
 // Closes the gaps between the pieces, and gives them the new numbers of the faces.
 void Decimation::CompactPieces(const uint32_t* toFace)
 {
-	const Pieces was = PieceView();
+	const uint32_t* holder = pieceHolder.Data();
 	Array<uint32_t> ids, places(numPieces);
-	const uint32_t size = Select(scratch, numPieces, ids, [=] __device__(uint32_t k) { return was.holder[k] != kNone; });
-	Array<uint32_t> newEdge(size), newHolder(size), newBefore(size), newAfter(size);
-	Array<float> newFrom(size), newTo(size);
-	const Pieces pieces{newEdge.Data(), newHolder.Data(), newFrom.Data(), newTo.Data(), newBefore.Data(), newAfter.Data()};
+	const uint32_t size = Select(scratch, numPieces, ids, [=] __device__(uint32_t k) { return holder[k] != kNone; });
 	const uint32_t* id = ids.Data();
 	uint32_t* place = places.Data();
 	ForEach(size, [=] __device__(uint32_t k) { place[id[k]] = k; });
-	ForEach(size, [=] __device__(uint32_t k) {
-		const uint32_t old = id[k];
-		pieces.edge[k] = was.edge[old];
-		pieces.holder[k] = 3 * toFace[was.Face(old)] + was.holder[old] % 3;
-		pieces.from[k] = was.from[old];
-		pieces.to[k] = was.to[old];
-		pieces.before[k] = was.before[old] == kNone ? kNone : place[was.before[old]];
-		pieces.after[k] = was.after[old] == kNone ? kNone : place[was.after[old]];
-	});
-	pieceEdge.Swap(newEdge);
-	pieceHolder.Swap(newHolder);
-	pieceFrom.Swap(newFrom);
-	pieceTo.Swap(newTo);
-	pieceBefore.Swap(newBefore);
-	pieceAfter.Swap(newAfter);
+	const auto Place = [=] __device__(uint32_t k) { return k == kNone ? kNone : place[k]; };
+	const size_t room = pieceEdge.Capacity(); // they grow again
+	Keep(pieceEdge, ids, room);
+	Keep(pieceHolder, ids, room, [=] __device__(uint32_t side) { return 3 * toFace[side / 3] + side % 3; });
+	Keep(pieceFrom, ids, room);
+	Keep(pieceTo, ids, room);
+	Keep(pieceBefore, ids, room, Place);
+	Keep(pieceAfter, ids, room, Place);
 	numPieces = size;
 }
 
 // Closes the gaps of what went.
 void Decimation::Compact()
 {
-	const Current was = View();
-	Array<uint32_t> faceIds, vertexIds, faceTo(numFaces), vertexTo(numVertices);
-	const uint32_t faces = Select(scratch, numFaces, faceIds, [=] __device__(uint32_t f) { return was.mesh.vertex[3 * f] != kNone; });
-	const uint32_t vertices = Select(scratch, numVertices, vertexIds, [=] __device__(uint32_t v) { return was.mesh.leaving[v] != kNone; });
-	const uint32_t *faceId = faceIds.Data(), *vertexId = vertexIds.Data();
+	for (Array<uint32_t>* row : {&edge, &firstTriangle, &firstSpoke, &spokeFrom, &spokeOf, &spokeHome, &runs, &runCount, &runLength, &runFirst, &runSecond, &moreFirst, &dirtyList})
+		row->Free();
+	triangles.Free();
+	target.Free();
+	runOver.Free();
+	Pool::Trim();
+	Array<uint32_t> faceIds, vertexIds, sideIds, faceTo(numFaces), vertexTo(numVertices);
 	uint32_t *toFace = faceTo.Data(), *toVertex = vertexTo.Data();
-	ForEach(faces, [=] __device__(uint32_t f) { toFace[faceId[f]] = f; });
-	ForEach(vertices, [=] __device__(uint32_t v) { toVertex[vertexId[v]] = v; });
-	CompactPieces(toFace);
-
-	Array<uint32_t> newVertex(3 * size_t(faces)), newTwin(3 * size_t(faces)), newFaceOrigin(faces), newLeaving(vertices), newHome(vertices), newOrigin(vertices);
-	Array<float> newCost(3 * size_t(faces));
-	Array<float4> newAt(vertices);
-	Array<Form> newPlanes(vertices), newLines(vertices);
-	Array<uint8_t> newOpen(vertices), newDirty(vertices);
 	{
-		uint32_t *vertex = newVertex.Data(), *twin = newTwin.Data(), *faceOrigin = newFaceOrigin.Data();
-		float* cost = newCost.Data();
-		const auto Side = [=] __device__(uint32_t h) { return h == kNone ? kNone : 3 * toFace[h / 3] + h % 3; };
+		const Connectivity was = View().mesh;
+		const uint32_t faces = Select(scratch, numFaces, faceIds, [=] __device__(uint32_t f) { return was.vertex[3 * f] != kNone; });
+		const uint32_t vertices = Select(scratch, numVertices, vertexIds, [=] __device__(uint32_t v) { return was.leaving[v] != kNone; });
+		sideIds.Resize(3 * size_t(faces));
+		const uint32_t *face = faceIds.Data(), *vertex = vertexIds.Data();
+		uint32_t* side = sideIds.Data();
 		ForEach(faces, [=] __device__(uint32_t f) {
-			const uint32_t old = faceId[f];
-			faceOrigin[f] = was.faceOrigin[old];
-			for (int c = 0; c < 3; ++c) {
-				vertex[3 * f + c] = toVertex[was.mesh.vertex[3 * old + c]];
-				twin[3 * f + c] = Side(was.mesh.twin[3 * old + c]);
-				cost[3 * f + c] = was.cost[3 * old + c];
-			}
+			toFace[face[f]] = f;
+			for (int c = 0; c < 3; ++c)
+				side[3 * f + c] = 3 * face[f] + c;
 		});
-		uint32_t *leaving = newLeaving.Data(), *home = newHome.Data(), *origin = newOrigin.Data();
-		float4* at = newAt.Data();
-		Form *planes = newPlanes.Data(), *lines = newLines.Data();
-		uint8_t *open = newOpen.Data(), *dirty = newDirty.Data();
-		ForEach(vertices, [=] __device__(uint32_t v) {
-			const uint32_t old = vertexId[v];
-			leaving[v] = Side(was.mesh.leaving[old]);
-			home[v] = was.home[old];
-			origin[v] = was.origin[old];
-			at[v] = was.at[old];
-			planes[v] = was.planes[old];
-			lines[v] = was.lines[old];
-			open[v] = was.open[old];
-			dirty[v] = was.dirty[old];
-		});
+		ForEach(vertices, [=] __device__(uint32_t v) { toVertex[vertex[v]] = v; });
+		numFaces = numLive = faces;
+		numVertices = vertices;
 	}
-	vertex.Swap(newVertex);
-	twin.Swap(newTwin);
-	cost.Swap(newCost);
-	faceOrigin.Swap(newFaceOrigin);
-	leaving.Swap(newLeaving);
-	home.Swap(newHome);
-	origin.Swap(newOrigin);
-	at.Swap(newAt);
-	planes.Swap(newPlanes);
-	lines.Swap(newLines);
-	open.Swap(newOpen);
-	dirty.Swap(newDirty);
-	numFaces = numLive = faces;
-	numVertices = vertices;
-	// (between rounds no face has an owner)
+	CompactPieces(toFace);
+	const auto Side = [=] __device__(uint32_t h) { return h == kNone ? kNone : 3 * toFace[h / 3] + h % 3; };
+	Keep(vertex, sideIds, 0, [=] __device__(uint32_t v) { return toVertex[v]; });
+	Keep(twin, sideIds, 0, Side);
+	Keep(cost, sideIds);
+	Keep(faceOrigin, faceIds);
+	Keep(leaving, vertexIds, 0, Side);
+	for (Array<uint32_t>* row : {&home, &origin})
+		Keep(*row, vertexIds);
+	Keep(at, vertexIds);
+	for (Array<Form>* row : {&planes, &lines})
+		Keep(*row, vertexIds);
+	for (Array<uint8_t>* row : {&open, &merged, &dirty})
+		Keep(*row, vertexIds);
+	// (between rounds no face has an owner, and the rest is made anew in each)
 }
 
 void Decimation::Run()
@@ -739,7 +735,8 @@ void Decimation::Run()
 }
 
 // How far the surfaces are from each other: every piece at its ends, and every
-// edge that is left followed over the reference once more.
+// edge that is left followed over the reference once more. What holds a place need not
+// be what is nearest to it, so this is no less than the distance, and may be more.
 void Decimation::Measure(DecimateOutput& output)
 {
 	const Current now = View();
@@ -753,27 +750,29 @@ void Decimation::Measure(DecimateOutput& output)
 	ForEach(numPieces, [=] __device__(uint32_t k) {
 		const uint32_t e = pieces.edge[k], f = pieces.Face(k);
 		const float4 a = input.at[input.mesh.vertex[e]], b = input.at[input.mesh.Head(e)];
-		const float tolerance = fminf(a.w, b.w);
-		const bool open = input.mesh.twin[e] == kNone;
+		const bool open = input.Outline(e);
+		const float tolerance = input.ToleranceOf(e, pieces.from[k], pieces.to[k]) * (open && input.given ? kShareOfGiven / kShare : 1.f);
 		const uint32_t side = pieces.holder[k];
 		float3 corner[3];
 		for (int c = 0; c < 3; ++c)
 			corner[c] = Xyz(now.at[now.mesh.vertex[3 * f + c]]);
 		if (Same(Xyz(a), corner[side % 3]) && Same(Xyz(b), corner[Next(side) % 3]))
 			return; // as it was
-		float most = 0;
+		float mostSq = 0, most = 0, ratio = 0;
 		for (const float t : {pieces.from[k], pieces.to[k]}) {
 			const float3 q = t < 1 ? Xyz(a) + (Xyz(b) - Xyz(a)) * t : Xyz(b);
-			most = fmaxf(most, open ? EdgeDistanceSq(q, corner[side % 3], corner[Next(side) % 3]) : TriangleDistanceSq(q, corner));
+			mostSq = fmaxf(mostSq, open ? EdgeDistanceSq(q, corner[side % 3], corner[Next(side) % 3]) : TriangleDistanceSq(q, corner));
 		}
-		atomicMax(&error[f], __float_as_uint(sqrtf(most)));
-		if (tolerance > 0)
-			atomicMax(total, __float_as_uint(most / (tolerance * tolerance)));
+		input.Count(mostSq, tolerance, most, ratio);
+		atomicMax(&error[f], __float_as_uint(most));
+		atomicMax(total, __float_as_uint(ratio));
 	});
 	ForEach(3 * numFaces, [=] __device__(uint32_t h) {
 		if (now.mesh.EdgeOf(h) != h)
 			return;
 		const uint32_t v0 = now.mesh.vertex[h], v1 = now.mesh.Head(h);
+		if (now.home[v0] == kNone || now.home[v1] == kNone)
+			return; // out of reach
 		if (IsInputEdge(input, now.home[v0], Xyz(now.at[v0]), Xyz(now.at[v1])) || IsInputEdge(input, now.home[v1], Xyz(now.at[v1]), Xyz(now.at[v0])))
 			return;
 		float most = 0, ratio = 0;
@@ -782,24 +781,36 @@ void Decimation::Measure(DecimateOutput& output)
 			most = ratio = 0;
 			end = Walk(input, Xyz(now.at[v1]), Xyz(now.at[v0]), now.home[v1], &most, &ratio);
 		}
-		if (end == kNone) {
+		if (end == kNone && input.given && !now.merged[v0] && !now.merged[v1]) // (one no collapse made)
+			most = ratio = 0;
+		else if (end == kNone) {
 			// held when it was made, but not found again: at most the tolerance
-			most = fmaxf(input.corners[3 * now.home[v0]].w, input.corners[3 * now.home[v1]].w);
-			ratio = 1;
+			for (const uint32_t v : {v0, v1})
+				input.Count(FLT_MAX, input.ToleranceOf(now.home[v]), most, ratio);
 		}
 		atomicMax(&error[h / 3], __float_as_uint(most));
 		if (now.mesh.twin[h] != kNone)
 			atomicMax(&error[now.mesh.twin[h] / 3], __float_as_uint(most));
-		atomicMax(total, __float_as_uint(fminf(ratio, 1)));
+		atomicMax(total, __float_as_uint(ratio));
 	});
 	Array<uint32_t> around(numVertices);
-	uint32_t* most = around.Data();
-	ForEach(numVertices, [=] __device__(uint32_t v) { most[v] = 0; });
-	ForEach(3 * numFaces, [=] __device__(uint32_t h) { atomicMax(&most[now.mesh.vertex[h]], error[h / 3]); });
+	uint32_t* errorAt = around.Data();
+	ForEach(numVertices, [=] __device__(uint32_t v) {
+		errorAt[v] = 0;
+		if (!input.given || now.home[v] == kNone)
+			return;
+		float3 corner[3];
+		const float tolerance = input.Corners(now.home[v], corner);
+		float most = 0, ratio = 0;
+		input.Count(TriangleDistanceSq(Xyz(now.at[v]), corner), tolerance, most, ratio);
+		errorAt[v] = __float_as_uint(most);
+		atomicMax(total, __float_as_uint(ratio));
+	});
+	ForEach(3 * numFaces, [=] __device__(uint32_t h) { atomicMax(&errorAt[now.mesh.vertex[h]], error[h / 3]); });
 	static_assert(sizeof(float) == sizeof(uint32_t));
 	output.error.resize(numVertices);
-	Ensure(cudaMemcpy(output.error.data(), most, numVertices * sizeof(float), cudaMemcpyDeviceToHost), "download");
-	output.maxRatio = std::bit_cast<float>(totals.At(0)) * kShare * kShare;
+	Ensure(cudaMemcpy(output.error.data(), errorAt, numVertices * sizeof(float), cudaMemcpyDeviceToHost), "download");
+	output.maxRatio = std::bit_cast<float>(totals.At(0));
 }
 
 void Decimation::Write(DecimateOutput& output)
@@ -840,7 +851,8 @@ bool Available()
 {
 	// (fails on a device older than what this was built for, too)
 	cudaFuncAttributes attributes;
-	const bool found = cudaFuncGetAttributes(&attributes, Probe) == cudaSuccess;
+	int device = 0, pools = 0;
+	const bool found = cudaFuncGetAttributes(&attributes, Probe) == cudaSuccess && cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, device) == cudaSuccess && pools;
 	cudaGetLastError();
 	return found;
 }
@@ -848,6 +860,7 @@ bool Available()
 bool Decimate(const DecimateInput& input, DecimateOutput& output)
 {
 	cudaGetLastError(); // of a run that failed before
+	const Pool pool;
 	Decimation run(input);
 	if (!run.Load())
 		return false;

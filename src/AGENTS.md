@@ -58,10 +58,13 @@ The `Mesh` class is split across several TUs by concern:
   - `GpuDecimator.h` / `.cu` — the distance bound on a GPU (`SimplifyParams::device`, built
     with `HALFMESH_CUDA`): the rounds of collapses, in place of everything below. Plain
     arrays in and out. `GpuSurface.cuh` / `.cu` makes the input fit there (`RepairArrays`
-    and `SimplifyInput` over again), `GpuCollapse.cuh` is one collapse: cost, placement,
-    topology, guards, and both distance tests. `GpuGeometry.cuh` has the closed forms,
-    `GpuMesh.cuh` the connectivity, `GpuArray.cuh` memory and parallel primitives. A rule
-    changed in the CPU kernel has to be changed here too.
+    and `SimplifyInput` over again), `GpuReference.cuh` / `.cu` a reference given by the
+    caller (`CallerReference` over again: loaded, placed under the mesh, the stretches
+    of its edges that are held), `GpuTree.cuh` / `.cu` a tree of boxes over triangles
+    (the nearest face, all faces near a segment), `GpuCollapse.cuh` is one collapse:
+    cost, placement, topology, guards, and both distance tests. `GpuGeometry.cuh` has the
+    closed forms, `GpuMesh.cuh` the connectivity, `GpuArray.cuh` memory and parallel
+    primitives. A rule changed in the CPU kernel has to be changed here too.
   - `DecimatePart.h` / `.cpp` — one part: pinched outline vertices split, and the two
     phases of the distance bound (a run under the quadric bound at a share of each
     tolerance, then measured whole and continued).

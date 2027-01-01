@@ -187,5 +187,24 @@ __device__ inline float3 OptimalOffset(const Form& q0, const Form& q1, float3 ed
 	return edge * (a > 0 ? fminf(fmaxf(b / a, 0.f), 1.f) : .5f);
 }
 
+// faces over vertices that carry a number each in w
+struct Triangles
+{
+	const uint32_t* vertex; // three per face
+	const float4* at;
+
+	// returns the smallest number of the three
+	__device__ float Corners(uint32_t face, float3 corner[3]) const
+	{
+		float least = FLT_MAX;
+		for (int c = 0; c < 3; ++c) {
+			const float4 p = at[vertex[3 * face + c]];
+			corner[c] = {p.x, p.y, p.z};
+			least = fminf(least, p.w);
+		}
+		return least;
+	}
+};
+
 } // namespace gpu
 } // namespace halfmesh

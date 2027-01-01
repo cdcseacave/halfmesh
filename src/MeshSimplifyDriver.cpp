@@ -169,6 +169,13 @@ bool RunOnGpu(std::span<const Vertex> vertices, std::span<const Face> faces, std
 	task.lockBoundaryMask = lockBoundaryMask.empty() ? nullptr : lockBoundaryMask.data();
 	task.numVertices = vertices.size();
 	task.numFaces = faces.size();
+	if (params.reference.Given()) {
+		task.refPositions = params.reference.vertices.data()->data();
+		task.refFaces = params.reference.faces.data()->data();
+		task.refMaxError = params.reference.maxError.data();
+		task.numRefVertices = params.reference.vertices.size();
+		task.numRefFaces = params.reference.faces.size();
+	}
 	task.lockBoundary = params.lockBoundary;
 	task.maxNormalChange = params.maxNormalChange;
 	task.minAngle = params.minAngle;
@@ -254,8 +261,8 @@ const char* SimplifyParams::Conflict() const
 		return "wholeFaces belongs to the distance bound";
 	if (reference.Given() && !(distance && reference.Valid()))
 		return "a reference needs its vertices, its faces with every index inside them, one finite bound per reference vertex with at least one of them positive, and the distance bound";
-	if (device == SimplifyDevice::Gpu && (!distance || wholeFaces || reference.Given() || target != 1.f))
-		return "the GPU runs the distance bound without a reference, a face target or wholeFaces";
+	if (device == SimplifyDevice::Gpu && (!distance || wholeFaces || target != 1.f))
+		return "the GPU runs the distance bound without a face target or wholeFaces";
 	if (device == SimplifyDevice::Gpu && !GpuAvailable())
 		return "no GPU to run on: this build is without HALFMESH_CUDA, or there is no device";
 	return nullptr;

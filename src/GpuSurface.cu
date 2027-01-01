@@ -12,11 +12,7 @@
 namespace halfmesh {
 namespace gpu {
 
-namespace {
-
-// Pairs the half-edges of each edge that two faces have and run along in opposite
-// directions: they meet when all are sorted by their two vertices. Returns whether
-// all faces have three vertices and no two the same three.
+// (they meet when all are sorted by their two vertices)
 bool Pair(Scratch& scratch, size_t numVertices, size_t numFaces, const Connectivity& mesh)
 {
 	const size_t numHalfEdges = 3 * numFaces;
@@ -60,10 +56,12 @@ bool Pair(Scratch& scratch, size_t numVertices, size_t numFaces, const Connectiv
 	return faults.At(0) == 0;
 }
 
+namespace {
 __device__ uint32_t Bits(float value) { return __float_as_uint(value); }
+} // namespace
 
-// SpreadTolerance(); below zero: none of its own. The floats that are not negative
-// are in the order of their bits, and the others all come after them.
+// (the floats that are not negative are in the order of their bits, and the others
+// all come after them)
 void Spread(Array<float>& tolerance, const Connectivity& mesh, size_t numVertices, size_t numFaces)
 {
 	Array<float> next(numVertices);
@@ -103,8 +101,6 @@ void Spread(Array<float>& tolerance, const Connectivity& mesh, size_t numVertice
 	if (to != tolerance.Data())
 		tolerance.Swap(next);
 }
-
-} // namespace
 
 bool Surface::Load(Scratch& scratch, const DecimateInput& input)
 {

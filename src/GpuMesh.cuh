@@ -46,9 +46,11 @@ struct Connectivity
 	// the half-edge that stands for an edge
 	__device__ uint32_t EdgeOf(uint32_t h) const { return twin[h] < h ? twin[h] : h; }
 
-	__device__ void Gather(uint32_t v, Fan& fan) const
+	__device__ void Gather(uint32_t v, Fan& fan) const { GatherFrom(leaving[v], fan); }
+	// the fan a half-edge leaves its vertex in
+	__device__ void GatherFrom(uint32_t start, Fan& fan) const
 	{
-		uint32_t start = leaving[v], h = start;
+		uint32_t h = start;
 		fan.size = 0;
 		fan.open = false;
 		fan.whole = true;

@@ -29,6 +29,11 @@ struct DecimateInput
 	const uint8_t* locked{nullptr};
 	const uint8_t* lockBoundaryMask{nullptr};
 	size_t numVertices{0}, numFaces{0};
+	// SimplifyParams::reference; without one the input is its own
+	const float* refPositions{nullptr};
+	const uint32_t* refFaces{nullptr};
+	const float* refMaxError{nullptr};
+	size_t numRefVertices{0}, numRefFaces{0};
 	bool lockBoundary{false};
 	float maxNormalChange{0}, minAngle{0};
 	float regularize{0};

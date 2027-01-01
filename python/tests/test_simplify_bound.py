@@ -339,7 +339,7 @@ def test_simplify_on_the_gpu_holds_the_same_bound():
     np.testing.assert_array_equal(piece[1], of)
 
 
-@pytest.mark.parametrize("call", [hm.simplify, hm.decimate_piece])
+@pytest.mark.parametrize("call", [hm.simplify, hm.decimate_piece, hm.finish_seam])
 @pytest.mark.parametrize(
     "kwargs",
     [{"device": "tpu"}, {"bound": "quadric"}, {"whole_faces": True}] + ([] if hm.gpu_available() else [{}]),

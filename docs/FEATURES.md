@@ -588,7 +588,8 @@ three or none. Both passes together then stay within the bound.
   other many more faces stay, since the nearest face does not say which of the two
   a vertex of the reference belongs to.
 - A locked vertex on an open edge is taken for the outline of a piece cut from a
-  larger mesh, where the reference goes on: no vertex merges onto it.
+  larger mesh, where the reference goes on: no vertex merges onto it. The GPU
+  does not refuse such a merge.
 - `Mesh::Simplify` refuses one that is not `Valid()`; `SimplifyArrays` needs it
   to be.
 
@@ -601,22 +602,33 @@ can.
 
 Each round takes the edges that come next among all that share a face with them, as
 many as do not touch each other, and collapses at once all that stay within the
-bound. Every input edge is kept as a chain of stretches, each with the output face
-that holds all of it, so a collapse measures only the stretches on its own faces.
+bound. The rounds end when they find next to nothing more.
+Every edge of the input, or of the `reference`, is kept as a chain of stretches,
+each with the output face that holds all of it, so a collapse measures only the
+stretches on its own faces.
 
-- It takes `ErrorBound::Distance` without a face target, `wholeFaces` or a
-  reference; `Conflict()` names anything else, and `Mesh::Simplify` then leaves the
-  mesh as it is. It does not fall back to the CPU.
+- It takes `ErrorBound::Distance`, with or without a `reference`, and no face
+  target or `wholeFaces`; `Conflict()` names anything else, and `Mesh::Simplify`
+  then leaves the mesh as it is. It does not fall back to the CPU.
 - The bound, the locks, the rule for open edges, the guards and the origin maps are
   those of the CPU. The order of the collapses is not, so the faces differ.
   `partFaces` and `threads` do not matter. The result is the same each time.
+- `maxError` and `vertexError` are upper bounds: a place is measured to the face
+  that holds it, which need not be the nearest one. `maxError` is still never above 1.
 - A new face at an open edge is measured along its edges only, also where the input
   ends under it.
+- Against a `reference`, each of its edges is held over the stretches that are
+  within the tolerance of the input mesh; the rest is out of reach. A vertex of
+  the mesh with no face of the reference within the tolerance stays where it is.
+  Its open edges are held like any other edge: what an open edge holds is the
+  outline of the input mesh, as without a reference. Up to 0.02 % more than the
+  tolerance passes, for a mesh that an earlier pass left all of it away.
 - With `maxNormalChange = 0` a face still does not turn by more than a right angle.
 - An edge whose two ends have more than 48 faces together stays.
 - Input with a face that repeats a vertex or another face is repaired on the CPU
   first.
-- `std::runtime_error` when the device fails or has no memory left.
+- A run takes device memory from a pool of its own and gives it back when it ends.
+  `std::runtime_error` when the device fails or has no memory left.
 
 ### Pieces of a larger mesh
 

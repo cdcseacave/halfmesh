@@ -79,8 +79,8 @@ The halfmesh library version string (`"0.6.0"`), single-sourced from
 
 ### `gpu_available() -> bool`
 
-Whether `simplify` and `decimate_piece` can run with `device="gpu"`: this build has
-the GPU code and the machine an NVIDIA GPU.
+Whether `simplify`, `decimate_piece` and `finish_seam` can run with `device="gpu"`:
+this build has the GPU code and the machine an NVIDIA GPU.
 
 ### `repair(vertices, faces, *, weld=True, weld_epsilon=0.0, drop_degenerate=True, drop_duplicate_faces=True, split_non_manifold=True, drop_unreferenced=True, displace=0.0, return_maps=False) -> (v, f) | (v, f, maps)`
 
@@ -245,7 +245,8 @@ For the reference:
   the reference belongs to. The result stays within the bound, with many more faces
   along such a cut.
 - A locked vertex on an open edge is taken for the outline of a piece cut from
-  a larger mesh, where the reference goes on: no vertex merges onto it.
+  a larger mesh, where the reference goes on: no vertex merges onto it. With
+  `device="gpu"` such a merge is not refused.
 
 #### Guards
 
@@ -343,18 +344,28 @@ device = "gpu" if hm.gpu_available() else "cpu"
 v, f, tol = hm.simplify(v, f, vertex_max_error=tol, bound="distance", device=device)
 ```
 
-- It runs `bound="distance"` without a face target, `whole_faces` or a reference.
-  Anything else raises `ValueError`, as does a device that is not there: it does not
-  fall back to the CPU by itself.
+- It runs `bound="distance"`, with or without a reference, and no face target or
+  `whole_faces`. Anything else raises `ValueError`, as does a device that is not
+  there: it does not fall back to the CPU by itself.
 - The result is within the same bound, with the same locks, guards and maps. The
   collapses come in another order, so the faces are not those of `device="cpu"`.
   The same input gives the same faces again on the same GPU and build.
+- `info["max_error"]` and `info["vertex_error"]` are upper bounds: a place is
+  measured to the face that holds it, which need not be the nearest one.
+  `max_error` is still never above 1.
+- Against a reference, each of its edges is held over the stretches that are
+  within the tolerance of the input mesh; the rest is out of reach. A vertex of
+  the mesh with no face of the reference within the tolerance stays where it is.
+  The open edges of the reference are held like any other edge, and the outline of
+  the mesh stays within its own bound, as without a reference. Up to 0.02 % more
+  than the tolerance passes, for a mesh that an earlier pass left all of it away.
 - A face at an open edge is measured along its edges like any other, also where the
   input ends under it. With `max_normal_change=0` a face still does not turn by more
   than a right angle. An edge whose two ends have more than 48 faces together stays.
 - It pays on large meshes. The first call in a process also waits for the driver to
   start, which can take longer than the decimation.
-- The mesh has to fit in the memory of the GPU: `RuntimeError` when it does not.
+- The run takes GPU memory from a pool of its own and gives it back when it ends.
+  `RuntimeError` when the GPU fails or has no memory left.
 
 ### `decimate_piece(vertices, faces, vertex_max_error, *, locked=None, lock_boundary=False, lock_boundary_mask=None, bound="quadric", vertex_error=None, min_angle=5.0, max_normal_change=75.0, max_step=0.0, whole_faces=False, regularize=1e-3, threads=0, close_holes=True, max_hole_edges=30, max_perimeter=None, max_diameter=None, exclude=None, only=None, fill="refine_fair", min_component_faces=0, min_component_area=None, keep=None, reference_vertices=None, reference_faces=None, reference_max_error=None, return_info=False, device="cpu") -> (v, f, vertex_max_error) | (v, f, info)`
 
@@ -375,6 +386,8 @@ vertices through the stages:
 - `reference_vertices`, `reference_faces`, `reference_max_error`: as in
   `simplify`. The fill of a hole closed here is not in the reference: it joins
   it, each vertex with the bound it has.
+- `device`: as in `simplify`, for the decimation; the stages before it run on the
+  CPU.
 - `exclude`, `only`, `max_hole_edges`, `max_perimeter`, `max_diameter`, `fill`:
   as in `close_holes`. `close_holes=False` skips the stage.
 - `min_component_faces`, `min_component_area`, `keep`: as `min_faces`,
@@ -389,7 +402,7 @@ A vertex a hole fill adds takes the smallest positive bound of its hole's rim
 `vertex_error`, `max_error`, `holes_closed` and `components_removed`. Bad
 arguments raise `ValueError`.
 
-### `finish_seam(vertices, faces, vertex_max_error, *, vertex_error=None, held=None, bound="quadric", max_hole_edges=30, max_perimeter=None, max_diameter=None, fill="refine_fair", min_angle=5.0, max_normal_change=75.0, max_step=0.0, whole_faces=False, regularize=1e-3, threads=0, reference_vertices=None, reference_faces=None, reference_max_error=None, return_info=False) -> (v, f, vertex_max_error) | (v, f, info)`
+### `finish_seam(vertices, faces, vertex_max_error, *, vertex_error=None, held=None, bound="quadric", max_hole_edges=30, max_perimeter=None, max_diameter=None, fill="refine_fair", min_angle=5.0, max_normal_change=75.0, max_step=0.0, whole_faces=False, regularize=1e-3, threads=0, reference_vertices=None, reference_faces=None, reference_max_error=None, device="cpu", return_info=False) -> (v, f, vertex_max_error) | (v, f, info)`
 
 Finish the seam of pieces that were decimated with their shared cut locked: pass
 the strip of faces around the cut, welded along it, and the cut is decimated
@@ -404,7 +417,8 @@ too. It is `decimate_piece` with no component removal and these roles:
   `reference_max_error`; under `bound="quadric"` give the `info["vertex_error"]`
   they returned as `vertex_error`.
 
-The other arguments and the returned `info` are those of `decimate_piece`. See
+The other arguments, `device` among them, and the returned `info` are those of
+`decimate_piece`. See
 [Pieces that share a cut](#pieces-that-share-a-cut).
 
 ### `close_holes(vertices, faces, max_hole_edges=30, *, max_perimeter=None, max_diameter=None, exclude=None, only=None, fill="refine_fair", on_non_manifold="repair", return_info=False, return_maps=False) -> (v, f, closed) | (v, f, closed, maps) | (v, f, info)`
@@ -1043,8 +1057,6 @@ oversights:
   — not bound yet. It needs image-array marshalling and a
   Python-subclassable source resolver, and is planned as its own follow-up
   designed together with the texturing-stage consumer.
-- **`device` in `finish_seam`** — the seam is measured against a reference, which
-  the GPU decimation does not take.
 - **Image utilities** (`Util/Raster.h`: `RasterizeTriangleBary`, `Dilate`,
   `PushPullFill`; `Util/Sampler.h`) — numpy and OpenCV already cover raster
   and image work in Python; these are the C++ building blocks of baking and

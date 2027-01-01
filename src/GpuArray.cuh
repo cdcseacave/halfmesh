@@ -16,6 +16,7 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,56 @@ inline void Ensure(cudaError_t status, const char* what)
 		throw std::runtime_error(std::string("GPU decimation: ") + what + ": " + cudaGetErrorString(status));
 }
 
+// Where the arrays of a run come from. Memory that is freed serves the next array at
+// once, without a wait for the device, and goes back to it at the end of the run.
+class Pool
+{
+	public:
+	Pool()
+	{
+		cudaMemPoolProps props{};
+		props.allocType = cudaMemAllocationTypePinned;
+		props.location.type = cudaMemLocationTypeDevice;
+		Ensure(cudaGetDevice(&props.location.id), "no device");
+		Ensure(cudaMemPoolCreate(&pool, &props), "memory pool");
+		unsigned long long keep = ~0ull;
+		Ensure(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keep), "memory pool");
+		outer = current;
+		current = this;
+	}
+	~Pool()
+	{
+		current = outer;
+		cudaDeviceSynchronize();
+		cudaMemPoolDestroy(pool);
+	}
+	Pool(const Pool&) = delete;
+	Pool& operator=(const Pool&) = delete;
+
+	static void* Allocate(size_t bytes)
+	{
+		void* memory = nullptr;
+		Ensure(cudaMallocFromPoolAsync(&memory, bytes, current->pool, nullptr), "out of memory");
+		return memory;
+	}
+	static void Free(void* memory)
+	{
+		if (memory)
+			cudaFreeAsync(memory, nullptr);
+	}
+	// gives back what is free, in parts that what comes next may not fit
+	static void Trim()
+	{
+		cudaDeviceSynchronize();
+		cudaMemPoolTrimTo(current->pool, 0);
+	}
+
+	private:
+	static thread_local inline Pool* current = nullptr;
+	cudaMemPool_t pool{nullptr};
+	Pool* outer{nullptr};
+};
+
 // Device memory that grows and never shrinks; what it held is lost when it grows,
 // unless asked to be kept.
 template <typename T>
@@ -40,17 +91,22 @@ class Array
 	explicit Array(size_t size) { Resize(size); }
 	Array(const Array&) = delete;
 	Array& operator=(const Array&) = delete;
-	~Array() { cudaFree(data); }
+	~Array() { Pool::Free(data); }
+	void Free()
+	{
+		Pool::Free(data);
+		data = nullptr;
+		size = capacity = 0;
+	}
 
 	void Resize(size_t newSize, bool keep = false)
 	{
 		if (newSize > capacity) {
 			const size_t grown = keep || capacity ? newSize + newSize / 4 : newSize;
-			T* larger = nullptr;
-			Ensure(cudaMalloc(&larger, grown * sizeof(T)), "out of memory");
+			T* larger = static_cast<T*>(Pool::Allocate(grown * sizeof(T)));
 			if (keep && size)
 				Ensure(cudaMemcpy(larger, data, size * sizeof(T), cudaMemcpyDeviceToDevice), "copy");
-			cudaFree(data);
+			Pool::Free(data);
 			data = larger;
 			capacity = grown;
 		}
@@ -106,20 +162,20 @@ void ForEach(size_t count, Fn fn)
 struct Scratch
 {
 	Array<uint8_t> memory;
-	Array<uint32_t> flags, offsets;
+	Array<uint32_t> counts;
 };
 
-// offsets[i] = the sum of the counts before i, for i up to and with `size`, which
-// needs one more entry in both; returns the whole sum
-inline uint32_t Offsets(Scratch& scratch, uint32_t* counts, uint32_t* offsets, size_t size)
+// Puts the sum of the counts before each in its place, for `size` of them and one more
+// entry, which takes the whole sum; returns that.
+inline uint32_t Offsets(Scratch& scratch, uint32_t* counts, size_t size)
 {
 	ForEach(1, [=] __device__(uint32_t) { counts[size] = 0; });
 	size_t bytes = 0;
-	cub::DeviceScan::ExclusiveSum(nullptr, bytes, counts, offsets, static_cast<int>(size + 1));
+	cub::DeviceScan::ExclusiveSum(nullptr, bytes, counts, counts, static_cast<int>(size + 1));
 	scratch.memory.Resize(bytes);
-	Ensure(cub::DeviceScan::ExclusiveSum(scratch.memory.Data(), bytes, counts, offsets, static_cast<int>(size + 1)), "scan");
+	Ensure(cub::DeviceScan::ExclusiveSum(scratch.memory.Data(), bytes, counts, counts, static_cast<int>(size + 1)), "scan");
 	uint32_t total = 0;
-	Ensure(cudaMemcpy(&total, offsets + size, sizeof(total), cudaMemcpyDeviceToHost), "download");
+	Ensure(cudaMemcpy(&total, counts + size, sizeof(total), cudaMemcpyDeviceToHost), "download");
 	return total;
 }
 
@@ -127,18 +183,50 @@ inline uint32_t Offsets(Scratch& scratch, uint32_t* counts, uint32_t* offsets, s
 template <typename Keep>
 uint32_t Select(Scratch& scratch, size_t size, Array<uint32_t>& selected, Keep keep)
 {
-	scratch.flags.Resize(size + 1);
-	scratch.offsets.Resize(size + 1);
-	uint32_t *flags = scratch.flags.Data(), *offsets = scratch.offsets.Data();
-	ForEach(size, [=] __device__(uint32_t i) { flags[i] = keep(i) ? 1u : 0u; });
-	const uint32_t count = Offsets(scratch, flags, offsets, size);
+	// (asked twice, by chunks, which takes less memory than an entry for each)
+	constexpr uint32_t kChunk = 32;
+	const size_t numChunks = (size + kChunk - 1) / kChunk;
+	scratch.counts.Resize(numChunks + 1);
+	uint32_t* counts = scratch.counts.Data();
+	const uint32_t end = static_cast<uint32_t>(size);
+	ForEach(numChunks, [=] __device__(uint32_t chunk) {
+		uint32_t count = 0;
+		for (uint32_t i = chunk * kChunk; i < end && i < (chunk + 1) * kChunk; ++i)
+			count += keep(i) ? 1 : 0;
+		counts[chunk] = count;
+	});
+	const uint32_t count = Offsets(scratch, counts, numChunks);
 	selected.Resize(count);
 	uint32_t* out = selected.Data();
-	ForEach(size, [=] __device__(uint32_t i) {
-		if (flags[i])
-			out[offsets[i]] = i;
+	ForEach(numChunks, [=] __device__(uint32_t chunk) {
+		uint32_t at = counts[chunk];
+		if (at == counts[chunk + 1])
+			return;
+		for (uint32_t i = chunk * kChunk; i < end && i < (chunk + 1) * kChunk; ++i)
+			if (keep(i))
+				out[at++] = i;
 	});
 	return count;
+}
+
+struct AsIs
+{
+	template <typename T>
+	__device__ T operator()(T value) const { return value; }
+};
+
+// Leaves of a row what is at these places, in this order, each changed by `change`, and
+// room for `room` in all.
+template <typename T, typename Change = AsIs>
+void Keep(Array<T>& row, const Array<uint32_t>& places, size_t room = 0, Change change = {})
+{
+	Array<T> kept(std::max(room, places.Size()));
+	kept.Resize(places.Size());
+	const uint32_t* place = places.Data();
+	const T* from = row.Data();
+	T* to = kept.Data();
+	ForEach(places.Size(), [=] __device__(uint32_t i) { to[i] = change(from[place[i]]); });
+	row.Swap(kept);
 }
 
 // sorts the pairs by key; stable
