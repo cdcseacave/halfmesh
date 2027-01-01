@@ -519,6 +519,7 @@ no vertex moved; `repair = false` refuses such input instead).
   distance bound keeps fewer faces and is a limit; `maxStep` is for a mesh where
   that takes too long.
 - `partFaces`, `threads`: see below.
+- `device`: `SimplifyDevice::Cpu` (default) or `Gpu`, see [below](#on-a-gpu).
 
 A vertex on an open edge never moves. It leaves only by a collapse along the
 boundary, while the input vertices its new open edge replaces stay within their
@@ -590,6 +591,32 @@ three or none. Both passes together then stay within the bound.
   larger mesh, where the reference goes on: no vertex merges onto it.
 - `Mesh::Simplify` refuses one that is not `Valid()`; `SimplifyArrays` needs it
   to be.
+
+#### On a GPU
+
+`SimplifyParams::device = SimplifyDevice::Gpu` runs the distance bound on an NVIDIA
+GPU, in a build with `HALFMESH_CUDA`: the repair, the collapses, every distance and
+the measurement at the end. `GpuAvailable()` says whether the build and the machine
+can.
+
+Each round takes the edges that come next among all that share a face with them, as
+many as do not touch each other, and collapses at once all that stay within the
+bound. Every input edge is kept as a chain of stretches, each with the output face
+that holds all of it, so a collapse measures only the stretches on its own faces.
+
+- It takes `ErrorBound::Distance` without a face target, `wholeFaces` or a
+  reference; `Conflict()` names anything else, and `Mesh::Simplify` then leaves the
+  mesh as it is. It does not fall back to the CPU.
+- The bound, the locks, the rule for open edges, the guards and the origin maps are
+  those of the CPU. The order of the collapses is not, so the faces differ.
+  `partFaces` and `threads` do not matter. The result is the same each time.
+- A new face at an open edge is measured along its edges only, also where the input
+  ends under it.
+- With `maxNormalChange = 0` a face still does not turn by more than a right angle.
+- An edge whose two ends have more than 48 faces together stays.
+- Input with a face that repeats a vertex or another face is repaired on the CPU
+  first.
+- `std::runtime_error` when the device fails or has no memory left.
 
 ### Pieces of a larger mesh
 

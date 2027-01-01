@@ -5,6 +5,9 @@ include(CMakeFindDependencyMacro)
 find_dependency(Eigen3 CONFIG)
 find_dependency(OpenCV COMPONENTS core imgproc imgcodecs)
 find_dependency(tinyply CONFIG)
+if(@HALFMESH_CUDA@)
+	find_dependency(CUDAToolkit)
+endif()
 # tinygltf is header-only; no CMake config to find_dependency for it.
 
 include("${CMAKE_CURRENT_LIST_DIR}/halfmeshTargets.cmake")

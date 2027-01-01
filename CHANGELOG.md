@@ -7,6 +7,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- **The distance bound on a GPU.** `SimplifyParams::device = SimplifyDevice::Gpu`
+  runs the whole bounded decimation on an NVIDIA GPU, several times faster on a
+  large mesh, within the same bound and with about as many faces. It is built with
+  `HALFMESH_CUDA` (off by default); `GpuAvailable()` says whether the build and the
+  machine can. A face target, `wholeFaces`, a reference and the quadric bound are
+  refused there. **Python:** `device="gpu"` in `simplify()` and `decimate_piece()`,
+  and `gpu_available()`; the published wheels are without it.
+
 ### Changed
 
 - **The distance bound is slightly faster**, with the same guarantee: a collapse

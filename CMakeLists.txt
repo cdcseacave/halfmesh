@@ -14,6 +14,9 @@ endif()
 option(HALFMESH_BUILD_TESTS "Build unit tests" OFF)
 option(HALFMESH_BUILD_TOOLS "Build example CLIs" OFF)
 option(HALFMESH_BUILD_PYTHON "Build the Python bindings module (pybind11)" OFF)
+# The distance bound of Simplify on an NVIDIA GPU, SimplifyParams::device. Needs the
+# CUDA toolkit to build; the library then runs without a GPU too, on the CPU.
+option(HALFMESH_CUDA "Build the GPU decimation (needs the CUDA toolkit)" OFF)
 
 # Performance regression harness (docs/TESTING.md §7 perf).
 # OFF by default — excluded from the fast ctest run.
@@ -339,6 +342,20 @@ if(HALFMESH_TEST_HOOKS)
 endif()
 
 halfmesh_set_warnings(halfmesh)
+
+if(HALFMESH_CUDA)
+	# (a later device compiles the last one for itself)
+	set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89" CACHE STRING "GPU architectures to build for")
+	enable_language(CUDA)
+	target_sources(halfmesh PRIVATE src/GpuSurface.cu src/GpuDecimator.cu)
+	target_compile_definitions(halfmesh PRIVATE HALFMESH_CUDA)
+	set_target_properties(halfmesh PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Static CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+	target_compile_options(halfmesh PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)
+	# by name, so that a project without CUDA of its own can link the installed library
+	find_package(CUDAToolkit REQUIRED)
+	target_link_libraries(halfmesh PRIVATE CUDA::cudart_static)
+	message(STATUS "halfmesh: GPU decimation enabled (HALFMESH_CUDA)")
+endif()
 
 # Compile in the verbose atlas diagnostics when HALFMESH_ATLAS_DEBUG=ON. PRIVATE:
 # the HM_ATLAS_DEBUG macro is referenced only inside the library's own .cpp files

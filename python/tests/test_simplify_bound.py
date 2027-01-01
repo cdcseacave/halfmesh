@@ -321,3 +321,31 @@ def test_a_reference_run_in_parts_is_the_same_for_any_thread_count():
                  for threads in (1, 8))
     assert len(one[1]) < len(hf)
     assert np.array_equal(one[0], more[0]) and np.array_equal(one[1], more[1])
+
+
+@pytest.mark.skipif(not hm.gpu_available(), reason="no GPU, or a build without it")
+def test_simplify_on_the_gpu_holds_the_same_bound():
+    v, f = _wavy_grid(48)
+    bound = np.full(len(v), 1e-5, np.float32)
+    ov, of, info = hm.simplify(v, f, vertex_max_error=bound, bound="distance", device="gpu", return_info=True)
+    assert 0 < len(of) < len(f) // 2
+    limit = np.sqrt(1e-5) * 1.001
+    assert _distance_to_surface(v, ov, of).max() <= limit
+    assert _distance_to_surface(ov, v, f).max() <= limit
+    assert 0 < info["max_error"] <= 1
+    kept = info["vertex_map"] >= 0
+    np.testing.assert_array_equal(ov[kept], v[info["vertex_map"][kept]])
+    piece = hm.decimate_piece(v, f, bound, bound="distance", device="gpu", close_holes=False)
+    np.testing.assert_array_equal(piece[1], of)
+
+
+@pytest.mark.parametrize("call", [hm.simplify, hm.decimate_piece])
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"device": "tpu"}, {"bound": "quadric"}, {"whole_faces": True}] + ([] if hm.gpu_available() else [{}]),
+)
+def test_what_the_gpu_cannot_do_is_rejected(call, kwargs):
+    v, f = _wavy_grid(8)
+    bound = np.full(len(v), 1e-5, np.float32)
+    with pytest.raises(ValueError, match="device|GPU"):
+        call(v, f, vertex_max_error=bound, **{"bound": "distance", "device": "gpu", **kwargs})
