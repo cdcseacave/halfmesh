@@ -104,7 +104,7 @@ endif()
 # so an absolute path works on all CMake versions >= 3.21.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Utils.cmake")
 
-project(halfmesh VERSION 0.6.0 LANGUAGES CXX)
+project(halfmesh VERSION 0.7.0 LANGUAGES CXX)
 
 # Sources and headers contain UTF-8 text (directory-scoped, not exported to consumers).
 add_compile_options("$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>")

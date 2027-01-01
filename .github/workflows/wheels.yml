@@ -1,7 +1,8 @@
 # Build self-contained manylinux wheels on version tags and attach them to the
-# GitHub Release. Consumers (e.g. radiance) install these by URL — see README
-# "Python bindings". Linux x86_64 only for now (the one deployment target);
-# macOS/Windows wheels are a recorded follow-up.
+# GitHub Release, for the CPU and (+cu12 in the version) for NVIDIA GPUs too.
+# Consumers install these by URL — see README "Python bindings". Linux x86_64
+# only for now (the one deployment target); macOS/Windows wheels are a recorded
+# follow-up.
 name: Wheels
 
 on:
@@ -14,24 +15,46 @@ permissions:
 
 jobs:
   build-wheels:
-    name: manylinux_2_28 x86_64 wheels
+    name: manylinux_2_28 x86_64 wheels (${{ matrix.variant }})
     runs-on: ubuntu-24.04
     timeout-minutes: 300   # cold vcpkg build of opencv dominates; 4 wheels share one container's vcpkg cache
-    permissions:
-      contents: write   # gh release create/upload below
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cpu
+            cuda: ""
+          - variant: cu12
+            cuda: "1"
     steps:
       - uses: actions/checkout@v4
 
       - name: Build wheels
         uses: pypa/cibuildwheel@7940a4c0e76eb2030e473a5f864f291f63ee879b   # v2.21.3
+        env:
+          HALFMESH_CUDA: ${{ matrix.cuda }}   # read by pyproject.toml
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-linux-x86_64
+          name: wheels-linux-x86_64-${{ matrix.variant }}
           path: wheelhouse/*.whl
 
-      - name: Attach wheels to the GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+  # one job for all variants: a release has every wheel or none
+  publish:
+    name: Attach wheels to the GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build-wheels
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # gh release create/upload below
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-linux-x86_64-*
+          path: wheelhouse
+          merge-multiple: true
+
+      - name: Create the release if needed and upload
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -14,13 +14,24 @@ re-exports it.
 [GitHub Release](https://github.com/cdcseacave/halfmesh/releases):
 
 ```sh
-pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.6.0/halfmesh-0.6.0-cp312-cp312-manylinux_2_28_x86_64.whl
+pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.7.0/halfmesh-0.7.0-cp312-cp312-manylinux_2_28_x86_64.whl
 ```
 
 Pick the `cpXY-cpXY` tag matching your interpreter (`cp310`, `cp311`, `cp312`,
 `cp313`). The wheel bundles every dependency (Eigen, OpenCV, tinyply,
 tinygltf) statically — no `VCPKG_ROOT`, no compiler, no system OpenCV needed
 at install time. Only `numpy>=1.24` is pulled in.
+
+**For NVIDIA GPUs** — the wheels with `+cu12` in their version are the same package
+with [`device="gpu"`](#on-a-gpu):
+
+```sh
+pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.7.0/halfmesh-0.7.0+cu12-cp312-cp312-manylinux_2_28_x86_64.whl
+```
+
+They need an NVIDIA driver for CUDA 12 or later and a GPU of the Turing generation or
+later, and no CUDA toolkit: the runtime is linked in. Without such a GPU they are the
+wheels above, and `gpu_available()` is `False`. Install one or the other, not both.
 
 **From source** — building against a checkout:
 
@@ -74,7 +85,7 @@ any C++ work happens. The GIL is released around all native computation (see
 
 ### `version() -> str`
 
-The halfmesh library version string (`"0.6.0"`), single-sourced from
+The halfmesh library version string (`"0.7.0"`), single-sourced from
 `project(halfmesh VERSION …)` in `CMakeLists.txt`. Also exposed as
 `halfmesh.__version__`.
 
@@ -337,8 +348,8 @@ to it from another thread during the call. The returned arrays own the result.
 
 `device="gpu"` runs the whole decimation on an NVIDIA GPU, from the connectivity
 of the input to the faces that are left. `gpu_available()` says whether this build
-and this machine can. The published wheels cannot: build the package with
-`-DHALFMESH_CUDA=ON`, which needs the CUDA toolkit.
+and this machine can. It takes a `+cu12` wheel (see [Install](#install)), or a build from
+source with `HALFMESH_CUDA=1` in the environment, which needs the CUDA toolkit.
 
 ```python
 device = "gpu" if hm.gpu_available() else "cpu"
