@@ -9,6 +9,8 @@
 
 #include "GpuReference.cuh"
 
+#include <halfmesh/Util/Assert.h>
+
 namespace halfmesh {
 namespace gpu {
 
@@ -45,11 +47,12 @@ __device__ void EachStretch(const Reference& input, const TreeView& mesh, uint32
 	while (true) { // (each time further)
 		// (along a very long edge the faces are shorter than kSlack, but no step is finer than the floats there)
 		const float slack = fminf(kSlack, fmaxf(end, 4 * FLT_EPSILON * reach));
+		ASSERT(slack > 0);
 		Box here;
 		here.Add(p + d * reach);
 		here.Add(p + d * (reach + slack));
 		uint32_t best = kNone, later = kNone;
-		float furthest = face == kNone ? -1.f : reach + slack, begins = 0, start = FLT_MAX;
+		float furthest = face == kNone ? reach : reach + slack, begins = 0, start = FLT_MAX;
 		const auto SpanOf = [&](uint32_t other) {
 			float3 corner[3];
 			mesh.Corners(other, corner);
@@ -57,7 +60,7 @@ __device__ void EachStretch(const Reference& input, const TreeView& mesh, uint32
 		};
 		mesh.Each([&](const Box& box) { return box.Near(here, around); }, [&](uint32_t other) {
 			const Span span = SpanOf(other);
-			if (!span.Empty() && span.from <= reach + slack && (span.to > furthest || (best != kNone && span.to == furthest && other < best))) {
+			if (!span.Empty() && span.from <= reach + slack && (span.to > furthest || (span.to == furthest && other < best))) {
 				best = other;
 				furthest = span.to;
 				begins = span.from;

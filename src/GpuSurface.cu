@@ -207,8 +207,8 @@ bool Surface::Load(Scratch& scratch, const DecimateInput& input)
 		// (an edge of more than two faces may be one of two in each fan now)
 		if (numSplit > 0) {
 			Array<uint32_t> sides;
-			if (Select(scratch, numHalfEdges, sides, [=] __device__(uint32_t h) { return mesh.twin[h] == kNone; }) > 0)
-				PairSides(scratch, numVertices, mesh, sides);
+			Select(scratch, numHalfEdges, sides, [=] __device__(uint32_t h) { return mesh.twin[h] == kNone; });
+			PairSides(scratch, numVertices, mesh, sides);
 		}
 		ForEach(numHalfEdges, [=] __device__(uint32_t h) {
 			if (mesh.twin[h] == kNone)

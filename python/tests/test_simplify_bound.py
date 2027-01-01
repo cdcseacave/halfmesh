@@ -339,21 +339,15 @@ def test_simplify_on_the_gpu_holds_the_same_bound():
     np.testing.assert_array_equal(piece[1], of)
 
 
-@pytest.mark.parametrize("call", [hm.simplify, hm.decimate_piece, hm.finish_seam])
-@pytest.mark.parametrize(
-    "kwargs",
-    [{"device": "tpu"}, {"bound": "quadric"}, {"whole_faces": True}] + ([] if hm.gpu_available() else [{}]),
-)
-def test_what_the_gpu_cannot_do_is_rejected(call, kwargs):
+def test_what_the_gpu_cannot_do_is_rejected():
     v, f = _wavy_grid(8)
     bound = np.full(len(v), 1e-5, np.float32)
-    with pytest.raises(ValueError, match="device|GPU"):
-        call(v, f, vertex_max_error=bound, **{"bound": "distance", "device": "gpu", **kwargs})
-
-
-@pytest.mark.parametrize("device", ["gpu", "tpu"])
-@pytest.mark.parametrize("lock", [False, True])
-def test_a_device_is_checked_without_a_bound_too(device, lock):
-    v, f = _wavy_grid(8)
-    with pytest.raises(ValueError, match="device"):
-        hm.simplify(v, f, target=0.5, lock_boundary=lock, device=device)
+    cannot = [{"device": "tpu"}, {"bound": "quadric"}, {"whole_faces": True}] + ([] if hm.gpu_available() else [{}])
+    for call in (hm.simplify, hm.decimate_piece, hm.finish_seam):
+        for kwargs in cannot:
+            with pytest.raises(ValueError, match="device|GPU"):
+                call(v, f, vertex_max_error=bound, **{"bound": "distance", "device": "gpu", **kwargs})
+    for device in ("gpu", "tpu"):  # without a bound too
+        for lock in (False, True):
+            with pytest.raises(ValueError, match="device"):
+                hm.simplify(v, f, target=0.5, lock_boundary=lock, device=device)

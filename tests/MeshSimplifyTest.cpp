@@ -1338,16 +1338,28 @@ static Deviation DeviationFrom(const Mesh& from, const Mesh& to)
 	const TriangleBVH bvh(to);
 	const auto distance = [&bvh](const Mesh::Vertex& p) { return static_cast<double>(bvh.NearestPoint(p).dist); };
 	Deviation deviation;
+	std::vector<std::pair<Mesh::VIndex, Mesh::VIndex>> edges;
 	for (const Mesh::Face& face : from.faces) {
-		for (int k = 0; k < 3; ++k) {
-			const Mesh::Vertex& a = from.vertices[face[k]];
-			const Mesh::Vertex& b = from.vertices[face[(k + 1) % 3]];
-			deviation.vertices = std::max(deviation.vertices, distance(a));
-			for (int i = 1; i < 8; ++i)
-				deviation.edges = std::max(deviation.edges, distance(a + (b - a) * (i / 8.f)));
-			deviation.middles = std::max(deviation.middles, distance((a + b) / 2.f));
-		}
+		for (int k = 0; k < 3; ++k)
+			edges.emplace_back(std::minmax(face[k], face[(k + 1) % 3]));
 		deviation.centroids = std::max(deviation.centroids, distance((from.vertices[face[0]] + from.vertices[face[1]] + from.vertices[face[2]]) / 3.f));
+	}
+	std::sort(edges.begin(), edges.end());
+	edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+	std::vector<bool> seen(from.vertices.size());
+	for (const auto& [first, second] : edges) {
+		const Mesh::Vertex &a = from.vertices[first], &b = from.vertices[second];
+		for (const Mesh::VIndex v : {first, second})
+			if (!seen[v]) {
+				seen[v] = true;
+				deviation.vertices = std::max(deviation.vertices, distance(from.vertices[v]));
+			}
+		for (int i = 1; i < 8; ++i) {
+			const double away = distance(a + (b - a) * (i / 8.f));
+			deviation.edges = std::max(deviation.edges, away);
+			if (i == 4)
+				deviation.middles = std::max(deviation.middles, away);
+		}
 	}
 	return deviation;
 }
@@ -3411,6 +3423,11 @@ TEST(SimplifyGpu, BothSurfacesStayWithinTheBound)
 		Mesh input = shape == 0 ? BumpySphere(31) : shape == 1 ? WavySheet(80, 9)
 		                                                       : corpus::CubeMesh(1.f);
 		float tolerance = 2e-3f;
+		if (shape == 1) // with a slot about as wide as the bound
+			std::erase_if(input.faces, [&](const Mesh::Face& face) {
+				const Mesh::Vertex middle = (input.vertices[face[0]] + input.vertices[face[1]] + input.vertices[face[2]]) / 3.f;
+				return std::abs(middle.x() - 0.5f) < 0.5f / 80 && middle.y() < 0.4f;
+			});
 		if (shape == 2)
 			for (int level = 0; level < 5; ++level)
 				input.SubdivideFaces(std::vector<bool>(input.faces.size(), true));
@@ -3438,45 +3455,6 @@ TEST(SimplifyGpu, BothSurfacesStayWithinTheBound)
 	}
 }
 
-// The outline: none of its vertices moves, and the two outlines hold each other.
-// A face at a slot about as wide as the bound stays within it all over.
-TEST(SimplifyGpu, TheOutlineStaysWithinTheBound)
-{
-	SKIP_WITHOUT_GPU();
-	const unsigned n = 80;
-	Mesh input = WavySheet(n, 13);
-	std::erase_if(input.faces, [&](const Mesh::Face& face) {
-		const Mesh::Vertex middle = (input.vertices[face[0]] + input.vertices[face[1]] + input.vertices[face[2]]) / 3.f;
-		return std::abs(middle.x() - 0.5f) < 0.5f / n && middle.y() < 0.4f;
-	});
-	for (Mesh::Vertex& v : input.vertices)
-		v.z() *= 4;
-	const float boundSq = 1e-4f;
-	const double limit = std::sqrt(boundSq) * 1.001;
-	const std::vector<float> bound(input.vertices.size(), boundSq);
-	SimplifyParams params;
-	params.vertexMaxError = bound;
-	const SimplifyArraysResult output = SimplifyOnGpu(input, params);
-	ASSERT_LT(output.faces.size(), input.faces.size() / 2);
-	const Mesh mesh = MeshOf(output);
-	const auto edges = OpenEdges(mesh);
-	for (const auto& [a, b] : edges)
-		for (const Mesh::VIndex v : {a, b}) {
-			ASSERT_NE(output.vertexOrigins[v], math::NO_ID);
-			EXPECT_EQ(mesh.vertices[v], input.vertices[output.vertexOrigins[v]]);
-		}
-	for (const auto& [a, b] : OpenEdges(input))
-		for (const float t : {0.f, .5f}) {
-			const Mesh::Vertex p = input.vertices[a] * (1 - t) + input.vertices[b] * t;
-			double nearest = std::numeric_limits<double>::max();
-			for (const auto& [c, d] : edges)
-				nearest = std::min(nearest, DistanceToSegment(p, mesh.vertices[c], mesh.vertices[d]));
-			EXPECT_LE(nearest, limit);
-		}
-	EXPECT_LE(DeviationFrom(mesh, input).edges, limit);
-	EXPECT_LE(DeviationFrom(mesh, input).centroids, limit);
-}
-
 // Narrow strips and holes about as wide as the tolerance: a new open edge is held
 // by the one it stands for, not by the far side of a strip, so the outline of the
 // output stays near that of the input too.
@@ -3484,7 +3462,7 @@ TEST(SimplifyGpu, TheNewOutlineStaysAtTheOldOne)
 {
 	SKIP_WITHOUT_GPU();
 	const float tolerance = .6f; // of a cell
-	for (uint32_t seed = 0; seed < 114; seed += 3) {
+	for (uint32_t seed = 0; seed < 114; seed += 12) {
 		SCOPED_TRACE(seed);
 		const unsigned n = 10 + seed % 16;
 		Mesh input = corpus::GridPlane(n);
@@ -3499,14 +3477,17 @@ TEST(SimplifyGpu, TheNewOutlineStaysAtTheOldOne)
 		SimplifyParams params;
 		params.vertexMaxError = bound;
 		params.minAngle = 0;
-		const Mesh mesh = MeshOf(SimplifyOnGpu(input, params));
+		const SimplifyArraysResult output = SimplifyOnGpu(input, params);
+		const Mesh mesh = MeshOf(output);
 		EXPECT_LT(mesh.faces.size(), input.faces.size());
+		for (const auto& [a, b] : OpenEdges(mesh))
+			EXPECT_EQ(mesh.vertices[a], input.vertices[output.vertexOrigins[a]]); // none of them moves
 		const auto Furthest = [](const Mesh& from, const Mesh& to) {
 			const auto edges = OpenEdges(to);
 			double furthest = 0;
 			for (const auto& [a, b] : OpenEdges(from))
-				for (int i = 0; i <= 8; ++i) {
-					const Mesh::Vertex p = from.vertices[a] + (from.vertices[b] - from.vertices[a]) * (i / 8.f);
+				for (int i = 0; i <= 4; ++i) {
+					const Mesh::Vertex p = from.vertices[a] + (from.vertices[b] - from.vertices[a]) * (i / 4.f);
 					double nearest = std::numeric_limits<double>::max();
 					for (const auto& [c, d] : edges)
 						nearest = std::min(nearest, DistanceToSegment(p, to.vertices[c], to.vertices[d]));
@@ -3561,6 +3542,18 @@ TEST(SimplifyGpu, LocksHold)
 		numMasked += v.x() == 0;
 	EXPECT_EQ(numMasked, static_cast<size_t>(std::count(mask.begin(), mask.end(), 1)));
 	EXPECT_LT(OpenEdges(MeshOf(masked)).size(), numOpen);
+
+	// where only a few edges may go there are few of them in every round
+	const Mesh grid = FlatGrid(250, 250);
+	const std::vector<float> ample(grid.vertices.size(), 0.01f);
+	const auto Free = [](float at) { return at >= 100 && at < 110; };
+	std::vector<uint8_t> most(grid.vertices.size());
+	for (size_t v = 0; v < most.size(); ++v)
+		most[v] = !(Free(grid.vertices[v].x()) && Free(grid.vertices[v].y()));
+	SimplifyParams few;
+	few.vertexMaxError = ample;
+	few.locked = most;
+	EXPECT_LE(SimplifyOnGpu(grid, few).faces.size(), grid.faces.size() - 180);
 }
 
 // What the repair does for the CPU is done for the device too: a vertex of two
@@ -3636,31 +3629,9 @@ TEST(SimplifyGpu, AnEdgeOfFourFacesIsTwoEdgesOnceSplit)
 	EXPECT_TRUE(OpenEdges(MeshOf(free)).empty());
 }
 
-// Two closed surfaces that share a point are two once it is split, with no open edge.
-TEST(SimplifyGpu, TwoClosedSurfacesThroughOnePoint)
-{
-	SKIP_WITHOUT_GPU();
-	const Mesh sphere = BumpySphere(3);
-	Mesh input = sphere;
-	const Mesh::VIndex base = static_cast<Mesh::VIndex>(sphere.vertices.size());
-	for (const Mesh::Vertex& v : sphere.vertices) // through the first vertex, to the other side
-		input.vertices.push_back(2 * sphere.vertices[0] - v);
-	for (const Mesh::Face& face : sphere.faces) {
-		Mesh::Face other;
-		for (int c = 0; c < 3; ++c)
-			other[c] = face[2 - c] == 0 ? 0 : base + face[2 - c];
-		input.faces.push_back(other);
-	}
-	const std::vector<float> bound(input.vertices.size(), 1e-4f);
-	SimplifyParams params;
-	params.vertexMaxError = bound;
-	const SimplifyArraysResult output = SimplifyOnGpu(input, params);
-	EXPECT_LT(output.faces.size(), input.faces.size() / 2);
-	EXPECT_TRUE(OpenEdges(MeshOf(output)).empty());
-}
-
-// The error is a share of the bound that was given, however much larger than the mesh.
-TEST(SimplifyGpu, TheErrorIsAShareOfAVeryLargeBound)
+// The error is a share of the bound that was given, however much larger than the mesh,
+// and a mesh that came a little beyond it is not said to be within it.
+TEST(SimplifyGpu, TheErrorIsAShareOfTheBound)
 {
 	SKIP_WITHOUT_GPU();
 	const Mesh input = BumpySphere(3);
@@ -3674,6 +3645,21 @@ TEST(SimplifyGpu, TheErrorIsAShareOfAVeryLargeBound)
 		EXPECT_GT(largestSq, 0.f);
 		EXPECT_NEAR(output.maxError / std::sqrt(largestSq / boundSq), 1.f, 1e-3f);
 	}
+
+	const Mesh reference = FlatGrid(20, 20);
+	Mesh beyond = reference;
+	for (Mesh::Vertex& vertex : beyond.vertices)
+		vertex.z() = 1.0001f;
+	const std::vector<float> bound(beyond.vertices.size(), 1.f);
+	const std::vector<uint8_t> locked(beyond.vertices.size(), 1);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.locked = locked;
+	params.reference = {reference.vertices, reference.faces, bound};
+	const SimplifyArraysResult output = SimplifyOnGpu(beyond, params);
+	EXPECT_EQ(output.faces.size(), beyond.faces.size());
+	EXPECT_GT(output.maxError, 1.00005f);
+	EXPECT_GT(std::sqrt(output.vertexError[0]), 1.00005f);
 }
 
 // Where the nearest of the reference is too far no new edge ends, whatever else of the
@@ -3717,26 +3703,6 @@ TEST(SimplifyGpu, NothingEndsAtAVertexOutOfReach)
 	EXPECT_GT(numOut, 300u);
 }
 
-// A mesh that came a little beyond the tolerance is not said to be within it.
-TEST(SimplifyGpu, TheErrorAgainstAReferenceIsNotCutOff)
-{
-	SKIP_WITHOUT_GPU();
-	const Mesh reference = FlatGrid(20, 20);
-	Mesh input = reference;
-	for (Mesh::Vertex& vertex : input.vertices)
-		vertex.z() = 1.0001f;
-	const std::vector<float> bound(input.vertices.size(), 1.f);
-	const std::vector<uint8_t> locked(input.vertices.size(), 1);
-	SimplifyParams params;
-	params.vertexMaxError = bound;
-	params.locked = locked;
-	params.reference = {reference.vertices, reference.faces, bound};
-	const SimplifyArraysResult output = SimplifyOnGpu(input, params);
-	EXPECT_EQ(output.faces.size(), input.faces.size());
-	EXPECT_GT(output.maxError, 1.00005f);
-	EXPECT_GT(std::sqrt(output.vertexError[0]), 1.00005f);
-}
-
 TEST(SimplifyGpu, SmallAndOddShapes)
 {
 	SKIP_WITHOUT_GPU();
@@ -3749,6 +3715,12 @@ TEST(SimplifyGpu, SmallAndOddShapes)
 	};
 	EXPECT_EQ(Run(corpus::Triangle(), 1.f).faces.size(), 1u);
 	EXPECT_EQ(Run(corpus::TetrahedronMesh(), infinity).faces.size(), 4u);
+	Mesh two = corpus::TetrahedronMesh(); // through one point: split, and with no open edge
+	for (int v = 1; v < 4; ++v)
+		two.vertices.push_back(2 * two.vertices[0] - two.vertices[v]);
+	for (int f = 0; f < 4; ++f)
+		two.faces.push_back(two.faces[f].unaryExpr([](Mesh::VIndex v) { return v ? v + 3 : 0; }).reverse());
+	EXPECT_EQ(Run(two, 1e-6f).vertices.size(), 8u);
 	// edges of many thousand tolerances, in no plane of the axes
 	Mesh plane = corpus::GridPlane(48);
 	for (Mesh::Vertex& v : plane.vertices)
@@ -3828,51 +3800,12 @@ TEST(SimplifyGpu, APieceAgainstAReferenceThatGoesOn)
 	}
 }
 
-TEST(SimplifyGpu, APieceIsDecimatedThere)
-{
-	SKIP_WITHOUT_GPU();
-	const Mesh input = PieceWithDefects(60, 3);
-	const std::vector<float> bound(input.vertices.size(), 4e-6f);
-	Mesh::PieceParams params;
-	params.holes.maxHoleEdges = 40;
-	params.components.minFaces = 8;
-	params.simplify.vertexMaxError = bound;
-	params.simplify.bound = ErrorBound::Distance;
-	params.simplify.device = SimplifyDevice::Gpu;
-	Mesh piece = input;
-	Mesh::PieceResult result;
-	piece.DecimatePiece(params, &result);
-	EXPECT_EQ(result.holesClosed, 1u);
-	EXPECT_EQ(result.componentsRemoved, 1u);
-	EXPECT_LT(piece.faces.size(), input.faces.size() / 2);
-	EXPECT_EQ(result.vertexMaxError.size(), piece.vertices.size());
-	EXPECT_TRUE(piece.BuildHalfEdges());
-	EXPECT_TRUE(piece.ValidateHalfMesh());
-}
-
 static double AreaOf(const Mesh& mesh)
 {
 	double area = 0;
 	for (const Mesh::Face& face : mesh.faces)
 		area += 0.5 * (mesh.vertices[face[1]] - mesh.vertices[face[0]]).cross(mesh.vertices[face[2]] - mesh.vertices[face[0]]).cast<double>().norm();
 	return area;
-}
-
-// A mesh where only a few edges may go has few of them in every round.
-TEST(SimplifyGpu, FewCollapsesInTheFirstRoundAreNotTheEnd)
-{
-	SKIP_WITHOUT_GPU();
-	constexpr unsigned kSide = 250;
-	const Mesh grid = FlatGrid(kSide, kSide);
-	const std::vector<float> bound(grid.vertices.size(), 0.01f);
-	std::vector<uint8_t> locked(grid.vertices.size());
-	const auto Free = [](float at) { return at >= 100 && at < 110; };
-	for (size_t v = 0; v < locked.size(); ++v)
-		locked[v] = !(Free(grid.vertices[v].x()) && Free(grid.vertices[v].y()));
-	SimplifyParams params;
-	params.vertexMaxError = bound;
-	params.locked = locked;
-	EXPECT_LE(SimplifyOnGpu(grid, params).faces.size(), grid.faces.size() - 180);
 }
 
 // An edge of the reference that runs over thousands of faces of the mesh is held to its

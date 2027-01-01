@@ -222,8 +222,6 @@ __device__ inline float CostOf(const Current& now, uint32_t h)
 		return kNever;
 	const Form &planes0 = now.planes[v0], &planes1 = now.planes[v1];
 	const float weight = planes0.Trace() + planes1.Trace();
-	if (!(weight == weight))
-		return kNever;
 	const Form all0 = planes0 + now.lines[v0], all1 = planes1 + now.lines[v1];
 	const float3 edge = Xyz(now.at[v1]) - Xyz(now.at[v0]);
 	float3 to;
@@ -237,6 +235,7 @@ __device__ inline float CostOf(const Current& now, uint32_t h)
 	}
 	const float bound = rank0 == 2 ? now.at[v1].w : rank1 == 2 ? now.at[v0].w
 	                                                           : fminf(now.at[v0].w, now.at[v1].w);
+	// (also where there is no number: around a vertex of too many faces)
 	if (!(planes0.At(to) + planes1.At(to - edge) <= bound * (weight > 0 ? weight : 1)))
 		return kNever;
 	return all0.At(to) + all1.At(to - edge);
@@ -477,7 +476,7 @@ __device__ inline bool Same(float3 a, float3 b) { return a.x == b.x && a.y == b.
 // to measure there. (Not looked for at a vertex of very many faces.)
 __device__ inline bool IsInputEdge(const Reference& input, uint32_t face, float3 from, float3 to)
 {
-	for (uint32_t h = 3 * face; face != kNone && h < 3 * face + 3; ++h) {
+	for (uint32_t h = 3 * face; h < 3 * face + 3; ++h) {
 		if (!Same(Xyz(input.at[input.mesh.vertex[h]]), from))
 			continue;
 		Fan fan;

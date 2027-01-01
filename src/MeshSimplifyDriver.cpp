@@ -231,8 +231,8 @@ void SimplifyOnGpu(std::span<const Vertex> vertices, std::span<const Face> faces
 	const std::vector<float> maxError = Gather(origins, params.vertexMaxError);
 	const std::vector<uint8_t> locked = params.locked.empty() ? std::vector<uint8_t>() : Gather(origins, params.locked);
 	const std::vector<uint8_t> mask = params.lockBoundaryMask.empty() ? std::vector<uint8_t>() : Gather(origins, params.lockBoundaryMask);
-	if (!RunOnGpu(repaired.vertices, repaired.faces, maxError, locked, mask, params, result))
-		throw std::runtime_error("GPU decimation: the repaired input was refused");
+	[[maybe_unused]] const bool done = RunOnGpu(repaired.vertices, repaired.faces, maxError, locked, mask, params, result);
+	ASSERT(done);
 	for (VIndex& origin : result.vertexOrigins)
 		origin = origin == NO_ID ? NO_ID : origins[origin];
 	for (FIndex& origin : result.faceOrigins)

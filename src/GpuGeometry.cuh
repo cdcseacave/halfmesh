@@ -164,7 +164,7 @@ struct Form
 	}
 	__device__ Form operator+(const Form& o) const { return {xx + o.xx, xy + o.xy, xz + o.xz, yy + o.yy, yz + o.yz, zz + o.zz}; }
 	__device__ float3 operator*(float3 v) const { return {xx * v.x + xy * v.y + xz * v.z, xy * v.x + yy * v.y + yz * v.z, xz * v.x + yz * v.y + zz * v.z}; }
-	// (one that is no number stays so)
+	// (no number where the form has none)
 	__device__ float At(float3 v) const
 	{
 		const float value = Dot(v, *this * v);
