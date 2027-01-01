@@ -34,13 +34,14 @@ struct DecimatorPart;
 class ReferenceEdges
 {
 	public:
-	// in Edge::face[1]: more than two faces have the edge
-	static constexpr uint32_t kMore = math::NO_ID - 1;
+	// the top bit of Edge::face[1], other than NO_ID: more than two faces have the
+	// edge, and the rest of the number says where they are listed
+	static constexpr uint32_t kMore = uint32_t(1) << 31;
 	struct Edge
 	{
 		uint32_t v[2]; // the lower first
-		uint32_t face[2]; // NO_ID: none; see DistanceReference::EachFace()
-		float faceToleranceSq[2]; // of each, the second the smallest of all after the first
+		uint32_t face[2]; // NO_ID: none; see EachFace()
+		float faceToleranceSq[2]; // of each
 	};
 	// an edge at a vertex, and the vertex at its other end
 	struct Spoke
@@ -55,9 +56,29 @@ class ReferenceEdges
 	std::span<const Spoke> At(uint32_t r) const { return {spokes.data() + start[r], spokes.data() + start[r + 1]}; }
 	// the edge between two vertices that share a face
 	uint32_t Find(uint32_t ra, uint32_t rb) const;
+	// `fn(face, toleranceSq)` for each face that has an edge, in their order at
+	// its lower vertex
+	template <class Fn>
+	void EachFace(const Edge& edge, const Fn& fn) const
+	{
+		if (edge.face[1] != math::NO_ID && (edge.face[1] & kMore)) {
+			for (const FaceOfEdge& one : more[edge.face[1] & ~kMore])
+				fn(one.face, one.toleranceSq);
+			return;
+		}
+		for (int side = 0; side < 2; ++side)
+			if (edge.face[side] != math::NO_ID)
+				fn(edge.face[side], edge.faceToleranceSq[side]);
+	}
 
 	private:
+	struct FaceOfEdge
+	{
+		uint32_t face;
+		float toleranceSq;
+	};
 	std::vector<Edge> edges;
+	std::vector<std::vector<FaceOfEdge>> more; // the faces of the edges with more than two
 	std::vector<uint32_t> start;
 	std::vector<Spoke> spokes; // those of vertex r from spokes[start[r]] to spokes[start[r + 1] - 1]
 };
@@ -139,15 +160,7 @@ class DistanceReference
 	template <class Fn>
 	void EachFace(const ReferenceEdges::Edge& edge, const Fn& fn) const
 	{
-		if (edge.face[1] != ReferenceEdges::kMore) {
-			for (int side = 0; side < 2; ++side)
-				if (edge.face[side] != math::NO_ID)
-					fn(edge.face[side], edge.faceToleranceSq[side]);
-			return;
-		}
-		for (const uint32_t face : facesAt[edge.v[0]])
-			if (HasCorner(face, edge.v[1]))
-				fn(face, ToleranceSq(face));
+		edges.EachFace(edge, fn);
 	}
 	// whether a vertex is on an open edge: one of its neighbours shares a single
 	// face with it

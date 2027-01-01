@@ -408,12 +408,32 @@ TEST(InternalsTest, TheEdgesOfAReferenceAreThereOnce)
 	EXPECT_EQ(shared, edges.Find(0, 1));
 	EXPECT_EQ(edges[shared].v[0], 0u);
 	EXPECT_EQ(edges[shared].v[1], 1u);
-	EXPECT_EQ(edges[shared].face[1], halfmesh::detail::ReferenceEdges::kMore);
-	EXPECT_EQ(std::min(edges[shared].faceToleranceSq[0], edges[shared].faceToleranceSq[1]), 1.f);
+	std::vector<std::pair<uint32_t, float>> faces;
+	const auto Note = [&](uint32_t face, float toleranceSq) { faces.emplace_back(face, toleranceSq); };
+	edges.EachFace(edges[shared], Note);
+	EXPECT_EQ(faces, (std::vector<std::pair<uint32_t, float>>{{0, 3.f}, {1, 2.f}, {2, 1.f}}));
 	const halfmesh::detail::ReferenceEdges::Edge& open = edges[edges.Find(3, 1)];
 	EXPECT_EQ(open.face[0], 1u);
 	EXPECT_EQ(open.face[1], math::NO_ID);
 	EXPECT_EQ(open.faceToleranceSq[0], 2.f);
+	faces.clear();
+	edges.EachFace(open, Note);
+	EXPECT_EQ(faces, (std::vector<std::pair<uint32_t, float>>{{1, 2.f}}));
+}
+
+// An infinite tolerance stays infinite on each face of an edge.
+TEST(InternalsTest, AnInfiniteToleranceStaysOnBothFacesOfAnEdge)
+{
+	Mesh mesh;
+	mesh.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}};
+	mesh.faces = {{0, 1, 2}, {1, 0, 3}};
+	const float infinity = std::numeric_limits<float>::infinity();
+	const std::vector<float> tolerance(mesh.vertices.size(), infinity);
+	const halfmesh::detail::FacesAtVertices facesAt(mesh.vertices.size(), mesh.faces);
+	const halfmesh::detail::ReferenceEdges edges(mesh, tolerance, facesAt);
+	const halfmesh::detail::ReferenceEdges::Edge& shared = edges[edges.Find(0, 1)];
+	EXPECT_EQ(shared.faceToleranceSq[0], infinity);
+	EXPECT_EQ(shared.faceToleranceSq[1], infinity);
 }
 
 // A part that comes with a reference and no record of how it lies against it

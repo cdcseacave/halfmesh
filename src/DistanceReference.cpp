@@ -93,15 +93,23 @@ ReferenceEdges::ReferenceEdges(const Mesh& mesh, const std::vector<float>& toler
 				if (other <= r)
 					continue;
 				if (found[other] <= first) {
-					edges.push_back({{r, other}, {face, math::NO_ID}, {toleranceSq, std::numeric_limits<float>::max()}});
+					edges.push_back({{r, other}, {face, math::NO_ID}, {toleranceSq, std::numeric_limits<float>::infinity()}});
 					found[other] = Size();
 					++start[r + 1];
 					++start[other + 1];
 					continue;
 				}
 				Edge& edge = edges[found[other] - 1];
-				edge.face[1] = edge.face[1] == math::NO_ID ? face : kMore;
-				edge.faceToleranceSq[1] = std::min(edge.faceToleranceSq[1], toleranceSq);
+				if (edge.face[1] == math::NO_ID) {
+					edge.face[1] = face;
+					edge.faceToleranceSq[1] = toleranceSq;
+					continue;
+				}
+				if (!(edge.face[1] & kMore)) {
+					more.push_back({{edge.face[0], edge.faceToleranceSq[0]}, {edge.face[1], edge.faceToleranceSq[1]}});
+					edge.face[1] = kMore | static_cast<uint32_t>(more.size() - 1);
+				}
+				more[edge.face[1] & ~kMore].push_back({face, toleranceSq});
 			}
 		}
 	}
