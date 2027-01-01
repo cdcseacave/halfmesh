@@ -173,7 +173,7 @@ struct AtlasParams
 // mesh.faces.size() and each face holds a chart id in [0, return_value); the
 // return value is the chart count (>= 1 for a non-empty mesh, 0 for an empty one).
 //
-// Guarantees (see tests/ParametrizeTest.cpp):
+// Guarantees (see tests/ParametrizeTest.cpp and tests/RealMeshAtlasTest.cpp):
 //   - Partition:    every face gets exactly one chart id in [0, N).
 //   - Connectivity: each chart is a single connected face set.
 //   - Flattenable:  each chart flattens without folds (flip-free UV) — the cone
@@ -248,10 +248,9 @@ struct AtlasResult
 	// roughly halves it even though the first page is packed as tightly as ever.
 	float coverage = 0.f;
 	// Rect-only probe packs the scale search performed (0 = fitToResolution
-	// off), bounded at 11: one analytic estimate, up to 5 bracketing steps in
-	// whichever direction that estimate was wrong, then 5 halvings of the
-	// bracket. A well-estimated fit takes 3-4. Values at the bound mean the
-	// bracket never closed — a diagnosability hook for huge chart counts.
+	// off), at most 14: one analytic estimate, up to 5 steps up or 8 down to
+	// bracket the scale, then 5 halvings of the bracket. Many of them mean the
+	// estimate was far off.
 	unsigned fitAttempts = 0;
 	// The single global scale fit-to-resolution applied to every chart's UVs
 	// (1 when fitToResolution is off): the LARGEST scale whose charts pack into
