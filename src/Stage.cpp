@@ -271,14 +271,19 @@ void StageRunner::TakeChains(DecimatorPart& part) const
 }
 
 // The edges on record at the faces of a chunk; `RefIndex` gives the index a
-// vertex of the reference has in the one of the part.
+// vertex of the reference has in the one of the part. The lower end first, as
+// DistanceBound::AddThrough keeps them, so that an edge is on record once.
 template <class Fn>
 void StageRunner::TakeThrough(DecimatorPart& part, const Fn& RefIndex) const
 {
 	part.through.Reset(part.faceId.size());
 	for (size_t i = 0; i < part.faceId.size(); ++i)
-		for (const EdgeLists::Edge& edge : stage.through[part.faceId[i]])
-			part.through.Add(part.through.heads[i], RefIndex(edge.ra), RefIndex(edge.rb));
+		for (const EdgeLists::Edge& edge : stage.through[part.faceId[i]]) {
+			uint32_t ra = RefIndex(edge.ra), rb = RefIndex(edge.rb);
+			if (ra > rb)
+				std::swap(ra, rb);
+			part.through.Add(part.through.heads[i], ra, rb);
+		}
 }
 
 // The reference of a part: the faces of it at the vertices the faces of the part
