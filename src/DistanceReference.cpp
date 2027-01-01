@@ -123,17 +123,6 @@ ReferenceEdges::ReferenceEdges(const Mesh& mesh, const std::vector<float>& toler
 	}
 }
 
-uint32_t ReferenceEdges::Find(uint32_t ra, uint32_t rb) const
-{
-	if (At(rb).size() < At(ra).size())
-		std::swap(ra, rb);
-	for (const Spoke& spoke : At(ra))
-		if (spoke.other == rb)
-			return spoke.edge;
-	ASSERT(false);
-	return math::NO_ID;
-}
-
 // (few queries for each face: the tree that is quick to build)
 ReferenceSurface::ReferenceSurface(Mesh surface, const std::vector<float>& tolerance, const FacesAtVertices& facesAt, bool wholeFaces) :
     mesh(std::move(surface)), tolerance(tolerance), facesAt(facesAt), edges(mesh, tolerance, facesAt), tree(mesh, 4u, TriangleBVH::Split::Morton)
