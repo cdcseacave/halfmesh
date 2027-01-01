@@ -14,6 +14,7 @@
 #include "DecimatePart.h"
 #ifdef HALFMESH_CUDA
 	#include "GpuDecimator.h"
+	#include "GpuRun.h"
 #endif
 #include "IndexUtils.h"
 #include "SimplifyInput.h"
@@ -28,10 +29,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <numeric>
-#include <stdexcept>
 
 #include <BS_thread_pool.hpp>
 
@@ -156,90 +155,6 @@ void WriteResult(const SimplifyInput& input, SimplifiedMesh mesh, SimplifyArrays
 		origin = input.FaceSource(origin);
 }
 
-#ifdef HALFMESH_CUDA
-// False when the input is not fit for the device as it is.
-bool RunOnGpu(std::span<const Vertex> vertices, std::span<const Face> faces, std::span<const float> maxError, std::span<const uint8_t> locked, std::span<const uint8_t> lockBoundaryMask, const SimplifyParams& params, SimplifyArraysResult& result)
-{
-	static_assert(sizeof(Vertex) == 3 * sizeof(float) && sizeof(Face) == 3 * sizeof(uint32_t));
-	gpu::DecimateInput task;
-	task.positions = vertices.data()->data();
-	task.faces = faces.data()->data();
-	task.maxError = maxError.data();
-	task.locked = locked.empty() ? nullptr : locked.data();
-	task.lockBoundaryMask = lockBoundaryMask.empty() ? nullptr : lockBoundaryMask.data();
-	task.numVertices = vertices.size();
-	task.numFaces = faces.size();
-	if (params.reference.Given()) {
-		task.refPositions = params.reference.vertices.data()->data();
-		task.refFaces = params.reference.faces.data()->data();
-		task.refMaxError = params.reference.maxError.data();
-		task.numRefVertices = params.reference.vertices.size();
-		task.numRefFaces = params.reference.faces.size();
-	}
-	task.lockBoundary = params.lockBoundary;
-	task.maxNormalChange = params.maxNormalChange;
-	task.minAngle = params.minAngle;
-	task.regularize = params.regularize;
-	task.repair = params.repair;
-	#ifdef HALFMESH_TEST_HOOKS
-	task.countFaults = params.checkEdgeRecordsForTest;
-	#endif
-	gpu::DecimateOutput done;
-	if (!gpu::Decimate(task, done))
-		return false;
-	if (done.numSplit + done.numDropped > 0)
-		REPORT_STATUS("Simplify: input repaired first ({} vertices split, {} unreferenced dropped)", done.numSplit, done.numDropped);
-	const size_t numVertices = done.origin.size();
-	result.vertices.resize(numVertices);
-	std::memcpy(result.vertices.data()->data(), done.positions.data(), done.positions.size() * sizeof(float));
-	result.faces.resize(done.faceOrigin.size());
-	std::memcpy(result.faces.data()->data(), done.faces.data(), done.faces.size() * sizeof(uint32_t));
-	result.vertexOrigins = std::move(done.origin);
-	result.faceOrigins = std::move(done.faceOrigin);
-	result.vertexMaxError = std::move(done.maxError);
-	result.vertexError = std::move(done.error);
-	for (size_t v = 0; v < numVertices; ++v) {
-		// (as WriteResult() has it)
-		if (!(result.vertexMaxError[v] > 0) && result.vertexOrigins[v] != NO_ID)
-			result.vertexMaxError[v] = maxError[result.vertexOrigins[v]];
-		result.vertexError[v] *= result.vertexError[v];
-	}
-	result.maxError = std::sqrt(done.maxRatio);
-	#ifdef HALFMESH_TEST_HOOKS
-	result.numEdgePointsAdrift = done.numFaults;
-	#endif
-	return true;
-}
-
-// The whole run on the device. Faces that repeat a vertex or another face, which
-// are rare, are dropped here first.
-void SimplifyOnGpu(std::span<const Vertex> vertices, std::span<const Face> faces, const SimplifyParams& params, SimplifyArraysResult& result)
-{
-	if (RunOnGpu(vertices, faces, params.vertexMaxError, params.locked, params.lockBoundaryMask, params, result))
-		return;
-	if (!params.repair) {
-		result.refused = true;
-		return;
-	}
-	RepairParams repairParams;
-	repairParams.weldVertices = false;
-	repairParams.threads = params.threads;
-	const RepairResult repaired = RepairArrays(vertices, faces, repairParams);
-	if (repaired.faces.empty())
-		return;
-	const std::vector<VIndex>& origins = repaired.vertexOrigins;
-	const std::vector<float> maxError = Gather(origins, params.vertexMaxError);
-	const std::vector<uint8_t> locked = params.locked.empty() ? std::vector<uint8_t>() : Gather(origins, params.locked);
-	const std::vector<uint8_t> mask = params.lockBoundaryMask.empty() ? std::vector<uint8_t>() : Gather(origins, params.lockBoundaryMask);
-	[[maybe_unused]] const bool done = RunOnGpu(repaired.vertices, repaired.faces, maxError, locked, mask, params, result);
-	ASSERT(done);
-	for (VIndex& origin : result.vertexOrigins)
-		origin = origin == NO_ID ? NO_ID : origins[origin];
-	for (FIndex& origin : result.faceOrigins)
-		origin = repaired.faceOrigins[origin];
-}
-#endif
-
 } // namespace
 
 bool SimplifyReference::Valid() const
@@ -294,9 +209,7 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<
 	const auto start = std::chrono::steady_clock::now();
 	if (params.device == SimplifyDevice::Gpu) {
 #ifdef HALFMESH_CUDA
-		SimplifyOnGpu(vertices, faces, params, result);
-		REPORT_STATUS("Mesh decimated: {} -> {} faces on the GPU ({:.2f}s)", faces.size(), result.faces.size(), SecondsSince(start));
-		return result;
+		return SimplifyOnGpu(vertices, faces, params);
 #else
 		throw std::runtime_error("GPU decimation: this build is without HALFMESH_CUDA");
 #endif

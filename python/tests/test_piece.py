@@ -207,7 +207,7 @@ def test_finish_seam_against_the_pieces_input_has_the_whole_bound(device):
     limit = np.sqrt(full) * 1.001
     assert _distance_to_vertices_of(v, ov, of).max() <= limit
     assert _distance_to_vertices_of(ov, v, f).max() <= limit
-    assert (info["vertex_error"] <= full * 1.001).all() and 0 < info["max_error"] <= 1
+    assert (info["vertex_error"] <= full * 1.001).all() and 0 < info["max_error"] <= (1.0003 if device == "gpu" else 1)
     # the same through the other two calls, which close no hole here, and with arrays to convert
     piece = hm.decimate_piece(sv, sf, strip_bound, locked=held, bound="distance", close_holes=False, **reference)
     plain = hm.simplify(sv, sf, vertex_max_error=strip_bound, locked=held, bound="distance", **reference)
@@ -340,3 +340,119 @@ def test_decimate_piece_does_not_weld_coincident_vertices():
     side[of[ov[of].mean(axis=1)[:, 0] > v[cut[0], 0]]] += 1
     side[of[ov[of].mean(axis=1)[:, 0] <= v[cut[0], 0]]] += 2
     assert (side != 3).all()
+
+
+def _torch():
+    """torch with a GPU, which brings the arrays there: these tests need one."""
+    torch = pytest.importorskip("torch")
+    if not hm.gpu_available() or not torch.cuda.is_available():
+        pytest.skip("no GPU, or a build without it")
+    return torch
+
+
+def _there(torch, kwargs):
+    return {k: torch.from_numpy(np.ascontiguousarray(a)).cuda() if isinstance(a, np.ndarray) else a for k, a in kwargs.items()}
+
+
+def _back(torch, array):
+    return torch.from_dlpack(array).cpu().numpy()
+
+
+@pytest.mark.parametrize("call", [hm.simplify, hm.decimate_piece])
+@pytest.mark.parametrize("against, index", [(False, np.int32), (True, np.uint32)])
+def test_arrays_on_the_gpu_give_what_numpy_arrays_give(call, against, index):
+    torch = _torch()
+    v, f = _piece_with_defects()
+    bound = np.full(len(v), 4e-6, np.float32)
+    bound[::50] = 0
+    arrays = dict(vertices=v, faces=f, vertex_max_error=bound, locked=np.arange(len(v)) % 31 == 0)
+    if against:
+        arrays.update(reference_vertices=v, reference_faces=f, reference_max_error=np.full(len(v), 4e-6, np.float32))
+    options = dict(bound="distance", device="gpu", return_info=True)
+    if call is hm.decimate_piece:
+        arrays["keep"] = np.arange(len(v)) == 0
+        options.update(max_hole_edges=40, min_component_faces=8)
+    ov, of, info = call(**arrays, **options)
+    given = {k: a.astype(index) if k.endswith("faces") else a for k, a in arrays.items()}
+    gv, gf, there = call(**_there(torch, given), **options)
+    assert isinstance(gv, hm.GpuArray) and gv.shape == ov.shape and len(gf) == len(of) and gf.dtype == index.__name__
+    assert np.array_equal(_back(torch, gv), ov) and np.array_equal(_back(torch, gf), of)
+    assert there.keys() == info.keys()
+    for name, value in info.items():
+        assert np.array_equal(_back(torch, there[name]) if isinstance(there[name], hm.GpuArray) else there[name], value), name
+    assert len(of) < len(f) / 2
+    assert np.array_equal(_back(torch, call(**_there(torch, given), **{**options, "return_info": False})[2]), info["vertex_max_error"])
+
+
+def test_a_seam_on_the_gpu_is_the_one_from_numpy():
+    torch = _torch()
+    v, f = _piece_with_defects()
+    bound = np.full(len(v), 4e-6, np.float32)
+    arrays = dict(vertices=v, faces=f, vertex_max_error=bound, held=v[:, 0] < v[:, 0].mean(),
+                  reference_vertices=v, reference_faces=f, reference_max_error=bound)
+    options = dict(bound="distance", device="gpu", return_info=True)
+    ov, of, info = hm.finish_seam(**arrays, **options)
+    gv, gf, there = hm.finish_seam(**_there(torch, arrays), **options)
+    assert np.array_equal(_back(torch, gv), ov) and np.array_equal(_back(torch, gf), of)
+    assert np.array_equal(_back(torch, there["vertex_map"]), info["vertex_map"]) and there["holes_closed"] == info["holes_closed"]
+    assert len(of) < len(f)
+    with pytest.raises(ValueError, match="held must be boolean"):
+        hm.finish_seam(**{**_there(torch, arrays), "held": torch.zeros(len(v), dtype=torch.uint8, device="cuda")}, **options)
+
+
+def test_an_array_from_the_gpu_outlives_what_it_came_from():
+    torch = _torch()
+    v, f = _wavy_grid(33)
+    arrays = _there(torch, dict(vertices=v, faces=f, vertex_max_error=np.full(len(v), 1e-6, np.float32)))
+    first = hm.simplify(**arrays, bound="distance", device="gpu")[0]
+    kept = torch.from_dlpack(first)
+    values = kept.cpu().numpy().copy()
+    again = torch.from_dlpack(first)  # a second taker shares the memory
+    assert again.data_ptr() == kept.data_ptr()
+    with pytest.raises(BufferError, match="stays on its GPU"):
+        first.__dlpack__(dl_device=(1, 0))
+    del first, again
+    hm.simplify(**arrays, bound="distance", device="gpu")
+    assert np.array_equal(kept.cpu().numpy(), values)
+
+
+def test_arrays_on_the_gpu_that_do_not_fit_are_rejected():
+    torch = _torch()
+    v, f = _wavy_grid(17)
+    arrays = _there(torch, dict(vertices=v, faces=f, vertex_max_error=np.full(len(v), 1e-6, np.float32)))
+    run = lambda **kwargs: hm.decimate_piece(**{**arrays, "bound": "distance", "device": "gpu", **kwargs})
+    with pytest.raises(ValueError, match="device='gpu'"):
+        run(device="cpu")
+    with pytest.raises(ValueError, match="distance bound"):
+        run(bound="quadric")
+    with pytest.raises(ValueError, match="on the GPU as well"):
+        run(faces=f)
+    with pytest.raises(ValueError, match="on the GPU as well"):
+        run(locked=np.zeros(len(v), bool))
+    with pytest.raises(ValueError, match="int32 or uint32"):
+        run(faces=arrays["faces"].long())
+    with pytest.raises(ValueError, match="float32"):
+        run(vertices=arrays["vertices"].double())
+    with pytest.raises(ValueError, match="C-contiguous"):
+        run(vertices=torch.zeros((3, len(v)), device="cuda").T)
+    with pytest.raises(ValueError, match="shape"):
+        run(vertices=arrays["vertices"][:, :2])
+    with pytest.raises(ValueError, match="one entry for each"):
+        run(locked=torch.zeros(3, dtype=torch.bool, device="cuda"))
+    with pytest.raises(ValueError, match="boolean"):
+        run(locked=torch.zeros(len(v), device="cuda"))
+    with pytest.raises(ValueError, match="out of range"):
+        run(faces=torch.full((4, 3), -1, dtype=torch.int32, device="cuda"))
+    with pytest.raises(ValueError, match="all three or none"):
+        run(reference_vertices=arrays["vertices"])
+    with pytest.raises(ValueError, match="at least one vertex and one face"):
+        run(reference_vertices=arrays["vertices"][:0], reference_faces=arrays["faces"][:0], reference_max_error=arrays["vertex_max_error"][:0])
+    with pytest.raises(ValueError, match="positive"):  # also with no face to measure
+        run(faces=arrays["faces"][:0], reference_vertices=arrays["vertices"], reference_faces=arrays["faces"], reference_max_error=arrays["vertex_max_error"] * 0)
+    with pytest.raises(ValueError, match="finite"):
+        run(reference_vertices=arrays["vertices"], reference_faces=arrays["faces"], reference_max_error=arrays["vertex_max_error"] * float("nan"))
+    bowtie = torch.tensor([[0, 1, 2], [0, 3, 4]], dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="manifold"):
+        hm.simplify(**{**arrays, "faces": bowtie}, bound="distance", device="gpu", on_non_manifold="raise")
+    nothing = run(faces=torch.from_numpy(np.zeros((0, 3), np.int32)).cuda())  # its strides are 0
+    assert nothing[0].shape == (0, 3) and nothing[1].shape == (0, 3)

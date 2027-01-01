@@ -9,6 +9,7 @@ simplify, decimate_piece and finish_seam) to follow indices.
 """
 
 from ._halfmesh import (
+    GpuArray,
     Mesh,
     close_holes,
     compute_volume,
@@ -39,6 +40,7 @@ from ._halfmesh import (
 
 __version__ = version()
 __all__ = [
+    "GpuArray",
     "Mesh",
     "close_holes",
     "compute_volume",

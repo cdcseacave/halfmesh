@@ -629,8 +629,6 @@ stretches on its own faces.
   tolerance passes, and is reported, for a mesh that an earlier pass left all of it away.
 - With `maxNormalChange = 0` a face still does not turn by more than a right angle.
 - An edge whose two ends have more than 48 faces together stays.
-- Input with a face that repeats a vertex or another face is repaired on the CPU
-  first.
 - A run takes device memory from a pool of its own and gives it back when it ends.
   `std::runtime_error` from `SimplifyArrays` when there is no device, and from any
   run when it fails or has no memory left.
@@ -647,6 +645,15 @@ hole fill adds takes the smallest positive bound of its hole's rim (locked when
 the rim has none) and no mask selects it. `PieceResult` adds `holesClosed` and
 `componentsRemoved` to `SimplifyResult`. Arguments that do not fit are refused
 with a warning and the mesh is left untouched.
+
+With `simplify.device = SimplifyDevice::Gpu` and the default `repair`, every stage runs
+on the GPU. Only the faces around the holes to close come to the CPU, which
+triangulates the holes as `CloseHoles` does. With another `repair` the stages before
+the decimation run on the CPU. Where an edge of three or more faces is next to a
+hole, the repair there can make one cut more than `Repair`, and the holes then differ
+too. `Mesh::DecimatePieceOnGpu(vertices, faces, params)` is
+the same for a mesh that is in the memory of the GPU: every span is device memory, and
+so is the `GpuPieceResult` it returns. It throws where `DecimatePiece` refuses.
 
 To decimate pieces that share a cut, lock the cut in each piece's own pass
 (`lockBoundaryMask`), weld the pieces, and run `DecimatePiece` on the strip of

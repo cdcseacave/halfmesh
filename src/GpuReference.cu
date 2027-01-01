@@ -105,13 +105,49 @@ __device__ void EachStretch(const Reference& input, const TreeView& mesh, uint32
 void GivenReference::Load(Scratch& scratch, const DecimateInput& input, const Surface& surface)
 {
 	numVertices = input.numRefVertices;
-	Array<float> positions, tolerance;
-	Array<uint32_t> faces, kept;
-	positions.Upload(input.refPositions, 3 * numVertices);
-	tolerance.Upload(input.refMaxError, numVertices);
-	faces.Upload(input.refFaces, 3 * input.numRefFaces);
+	size_t numGiven = input.numRefFaces;
+	const Given<float> positions(input.refPositions, 3 * numVertices, input.onDevice);
+	const Given<uint32_t> faces(input.refFaces, 3 * numGiven, input.onDevice);
 	const float* position = positions.Data();
 	const uint32_t* given = faces.Data();
+	Array<float> tolerance, morePositions;
+	Array<uint32_t> moreFaces, kept;
+	tolerance.Upload(input.refMaxError, numVertices);
+	if (surface.faceSource.Size()) {
+		// the reference has the holes that were closed: their fills join it, each
+		// vertex with the bound it has
+		const uint32_t* source = surface.faceSource.Data();
+		const uint32_t* vertexOf = surface.vertex.Data();
+		Array<uint32_t> fills, ends, marks(surface.numVertices);
+		const uint32_t numFills = Select(scratch, surface.numFaces, fills, [=] __device__(uint32_t f) { return source[f] == kNone; });
+		const uint32_t* fill = fills.Data();
+		uint32_t* mark = marks.Data();
+		ForEach(surface.numVertices, [=] __device__(uint32_t v) { mark[v] = kNone; });
+		ForEach(3 * numFills, [=] __device__(uint32_t i) { mark[vertexOf[3 * fill[i / 3] + i % 3]] = 0; });
+		const uint32_t numEnds = Select(scratch, surface.numVertices, ends, [=] __device__(uint32_t v) { return mark[v] != kNone; });
+		const uint32_t numBefore = static_cast<uint32_t>(numVertices), numFacesBefore = static_cast<uint32_t>(numGiven);
+		numVertices += numEnds;
+		numGiven += numFills;
+		morePositions.Resize(3 * numVertices);
+		moreFaces.Resize(3 * numGiven);
+		tolerance.Extend(numVertices);
+		const uint32_t* end = ends.Data();
+		const float4* meshAt = surface.at.Data();
+		float *to = morePositions.Data(), *limit = tolerance.Data() + numBefore;
+		uint32_t* corner = moreFaces.Data();
+		ForEach(3 * size_t(numBefore), [=] __device__(uint32_t i) { to[i] = position[i]; });
+		ForEach(numEnds, [=] __device__(uint32_t i) {
+			const float4 at = meshAt[end[i]];
+			to[3 * (numBefore + i)] = at.x;
+			to[3 * (numBefore + i) + 1] = at.y;
+			to[3 * (numBefore + i) + 2] = at.z;
+			limit[i] = fminf(fabsf(at.w), FLT_MAX);
+			mark[end[i]] = numBefore + i;
+		});
+		ForEach(3 * numGiven, [=] __device__(uint32_t h) { corner[h] = h / 3 < numFacesBefore ? given[h] : mark[vertexOf[3 * fill[h / 3 - numFacesBefore] + h % 3]]; });
+		position = to;
+		given = corner;
+	}
 	const auto At = [=] __device__(uint32_t v) { return float3{position[3 * v], position[3 * v + 1], position[3 * v + 2]}; };
 	const auto Take = [&] {
 		numFaces = kept.Size();
@@ -126,7 +162,7 @@ void GivenReference::Load(Scratch& scratch, const DecimateInput& input, const Su
 		const float3 sum = At(a) + At(b) + At(c);
 		return a != b && b != c && c != a && isfinite(sum.x) && isfinite(sum.y) && isfinite(sum.z);
 	};
-	Select(scratch, input.numRefFaces, kept, IsSurface);
+	Select(scratch, numGiven, kept, IsSurface);
 	Take();
 
 	// what each vertex is held to, over all of it
@@ -166,7 +202,7 @@ void GivenReference::Load(Scratch& scratch, const DecimateInput& input, const Su
 		});
 		reach = most.At(0);
 		const float margin = reach * 1.01f;
-		Select(scratch, input.numRefFaces, kept, [=] __device__(uint32_t f) {
+		Select(scratch, numGiven, kept, [=] __device__(uint32_t f) {
 			if (!IsSurface(f))
 				return false;
 			Box around;

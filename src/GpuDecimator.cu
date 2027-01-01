@@ -9,8 +9,8 @@
 
 #include "GpuDecimator.h"
 #include "GpuCollapse.cuh"
+#include "GpuPiece.cuh"
 #include "GpuReference.cuh"
-#include "GpuSurface.cuh"
 
 #include <algorithm>
 #include <bit>
@@ -34,6 +34,7 @@ class Decimation
 	    options(input) {}
 
 	bool Load();
+	bool Empty() const { return numFaces == 0; }
 	void Run();
 	void Write(DecimateOutput& output);
 
@@ -62,6 +63,7 @@ class Decimation
 	const DecimateInput& options;
 	Scratch scratch;
 	size_t numVertices{0}, numFaces{0}, numPieces{0}, numLive{0}, mostTried{0};
+	unsigned holesClosed{0}, componentsRemoved{0};
 #ifdef HALFMESH_TEST_HOOKS
 	unsigned numRounds{0};
 	size_t numFaults{0};
@@ -75,7 +77,7 @@ class Decimation
 	Array<float4> at;
 	Array<Form> planes, lines;
 	Array<uint8_t> open, merged, dirty, taken, next;
-	Array<float> cost;
+	Array<float> cost, errors;
 	Array<unsigned long long> lowest, lowestAround;
 
 	Array<uint32_t> pieceEdge, pieceHolder, pieceBefore, pieceAfter;
@@ -91,10 +93,18 @@ class Decimation
 
 bool Decimation::Load()
 {
-	if (!surface.Load(scratch, options) || (!options.repair && surface.numSplit + surface.numDropped > 0))
+	surface.Load(scratch, options);
+	if (!options.repair && surface.numSplit + surface.numDropped + surface.numDroppedFaces > 0)
 		return false;
+	if (options.closeHoles)
+		holesClosed = CloseHoles(scratch, options, surface);
+	if (options.minFaces > 0 || options.minArea > 0)
+		componentsRemoved = RemoveSmallComponents(scratch, options, surface);
+	surface.Finish(scratch, options);
 	numVertices = surface.numVertices;
 	numFaces = numLive = surface.numFaces;
+	if (numFaces == 0)
+		return true;
 
 	home.Resize(numVertices);
 	if (options.numRefFaces) {
@@ -136,6 +146,7 @@ bool Decimation::Load()
 		now.cost[h] = kNever;
 	});
 	const bool against = options.numRefFaces > 0;
+	const uint32_t* faceSource = surface.faceSource.Size() ? surface.faceSource.Data() : nullptr;
 	ForEach(numVertices, [=] __device__(uint32_t v) {
 		now.dirty[v] = 1;
 		now.next[v] = now.merged[v] = 0;
@@ -145,9 +156,10 @@ bool Decimation::Load()
 			now.at[v].w = 0; // what the reference does not reach stays
 	});
 	ForEach(numFaces, [=] __device__(uint32_t f) {
-		now.faceOrigin[f] = f;
+		now.faceOrigin[f] = faceSource ? faceSource[f] : f;
 		now.owner[f] = kNone;
 	});
+	surface.faceSource.Free();
 	if (against) {
 		surface.vertex.Free();
 		surface.twin.Free();
@@ -743,8 +755,8 @@ void Decimation::Measure(DecimateOutput& output)
 	const Current now = View();
 	const Reference input = InputView();
 	const Pieces pieces = PieceView();
-	Array<uint32_t> errors(numFaces), totals(1);
-	uint32_t *error = errors.Data(), *total = totals.Data();
+	Array<uint32_t> faceErrors(numFaces), totals(1);
+	uint32_t *error = faceErrors.Data(), *total = totals.Data();
 	ForEach(1, [=] __device__(uint32_t) { *total = 0; });
 	ForEach(numFaces, [=] __device__(uint32_t f) { error[f] = 0; });
 	// (floats that are not negative are in the order of their bits)
@@ -796,8 +808,10 @@ void Decimation::Measure(DecimateOutput& output)
 			atomicMax(&error[now.mesh.twin[h] / 3], __float_as_uint(most));
 		atomicMax(total, __float_as_uint(ratio));
 	});
-	Array<uint32_t> around(numVertices);
-	uint32_t* errorAt = around.Data();
+	// (as floats, from here on)
+	lowestAround.Free();
+	errors.Resize(numVertices);
+	uint32_t* errorAt = reinterpret_cast<uint32_t*>(errors.Data());
 	ForEach(numVertices, [=] __device__(uint32_t v) {
 		errorAt[v] = 0;
 		if (!input.given || now.home[v] == kNone)
@@ -810,40 +824,100 @@ void Decimation::Measure(DecimateOutput& output)
 		atomicMax(total, __float_as_uint(ratio));
 	});
 	ForEach(3 * numFaces, [=] __device__(uint32_t h) { atomicMax(&errorAt[now.mesh.vertex[h]], error[h / 3]); });
-	static_assert(sizeof(float) == sizeof(uint32_t));
-	output.error.resize(numVertices);
-	Ensure(cudaMemcpy(output.error.data(), errorAt, numVertices * sizeof(float), cudaMemcpyDeviceToHost), "download");
 	output.maxRatio = std::bit_cast<float>(totals.At(0));
+}
+
+// A row of the output, value(i) at each place.
+template <typename T, typename Value>
+void Give(bool onDevice, size_t size, OutputRow<T>& row, Value value)
+{
+	Array<T> staged;
+	T* to = nullptr;
+	if (onDevice) {
+		void* memory = nullptr;
+		Ensure(cudaMalloc(&memory, std::max<size_t>(size, 1) * sizeof(T)), "out of memory");
+		row.device = std::shared_ptr<T>(static_cast<T*>(memory), [](T* held) { cudaFree(held); });
+		to = row.device.get();
+	} else {
+		staged.Resize(size);
+		to = staged.Data();
+	}
+	ForEach(size, [=] __device__(uint32_t i) { to[i] = value(i); });
+	if (!onDevice)
+		staged.Download(row.host);
 }
 
 void Decimation::Write(DecimateOutput& output)
 {
-	Measure(output);
-	output.positions.resize(3 * numVertices);
-	output.maxError.resize(numVertices);
-	output.origin.resize(numVertices);
-	output.faces.resize(3 * numFaces);
-	output.faceOrigin.resize(numFaces);
+	output.numVertices = numVertices;
+	output.numFaces = numFaces;
 	output.numSplit = surface.numSplit;
 	output.numDropped = surface.numDropped;
-	Array<float> positions(3 * numVertices), bounds(numVertices);
-	float *p = positions.Data(), *bound = bounds.Data();
-	const Current now = View();
-	ForEach(numVertices, [=] __device__(uint32_t v) {
-		p[3 * v] = now.at[v].x;
-		p[3 * v + 1] = now.at[v].y;
-		p[3 * v + 2] = now.at[v].z;
-		bound[v] = fabsf(now.at[v].w);
-	});
-	positions.Download(output.positions.data(), 3 * numVertices);
-	bounds.Download(output.maxError.data(), numVertices);
-	origin.Download(output.origin.data(), numVertices);
-	vertex.Download(output.faces.data(), 3 * numFaces);
-	faceOrigin.Download(output.faceOrigin.data(), numFaces);
+	output.numDroppedFaces = surface.numDroppedFaces;
+	output.holesClosed = holesClosed;
+	output.componentsRemoved = componentsRemoved;
 #ifdef HALFMESH_TEST_HOOKS
 	output.numRounds = numRounds;
 	output.numFaults = numFaults;
 #endif
+	if (numFaces == 0) {
+		numVertices = 0;
+		output.numVertices = 0;
+	} else {
+		Measure(output);
+	}
+	const bool onDevice = options.onDevice;
+	if (onDevice) {
+		// the rows come from the device itself, not from the memory of the run
+		for (Array<Form>* row : {&planes, &lines})
+			row->Free();
+		for (Array<uint32_t>* row : {&twin, &leaving, &home, &owner, &pieceEdge, &pieceHolder, &pieceBefore, &pieceAfter})
+			row->Free();
+		Pool::Trim();
+	}
+	const float4* from = at.Data();
+	const uint32_t *corner = vertex.Data(), *source = origin.Data(), *faceSource = faceOrigin.Data();
+	const float *error = errors.Data(), *caller = onDevice ? options.maxError : nullptr;
+	Give(onDevice, 3 * numVertices, output.positions, [=] __device__(uint32_t i) { return i % 3 == 0 ? from[i / 3].x : i % 3 == 1 ? from[i / 3].y
+		                                                                                                                          : from[i / 3].z; });
+	Give(onDevice, numVertices, output.maxError, [=] __device__(uint32_t v) {
+		const float bound = fabsf(from[v].w);
+		return !(bound > 0) && caller && source[v] != kNone ? caller[source[v]] : bound;
+	});
+	Give(onDevice, numVertices, output.error, [=] __device__(uint32_t v) { return error[v] * error[v]; });
+	Give(onDevice, numVertices, output.origin, [=] __device__(uint32_t v) { return source[v]; });
+	Give(onDevice, 3 * numFaces, output.faces, [=] __device__(uint32_t h) { return corner[h]; });
+	Give(onDevice, numFaces, output.faceOrigin, [=] __device__(uint32_t f) { return faceSource[f]; });
+}
+
+// Whether the values are those that the host is asked for as well, in device memory.
+void Check(const DecimateInput& input)
+{
+	Array<uint32_t> faults(1);
+	uint32_t* fault = faults.Data();
+	ForEach(1, [=] __device__(uint32_t) { *fault = 0; });
+	const auto CheckIndices = [&](const uint32_t* vertex, size_t numFaces, size_t numVertices, const char* what) {
+		const uint32_t size = static_cast<uint32_t>(numVertices);
+		ForEach(3 * numFaces, [=] __device__(uint32_t h) {
+			if (vertex[h] >= size)
+				*fault = 1;
+		});
+		if (faults.At(0))
+			throw std::invalid_argument(what);
+	};
+	CheckIndices(input.faces, input.numFaces, input.numVertices, "a face index is out of range for the vertices");
+	if (input.numRefFaces == 0)
+		return;
+	CheckIndices(input.refFaces, input.numRefFaces, input.numRefVertices, "a reference face index is out of range for the reference vertices");
+	const float* bound = input.refMaxError;
+	ForEach(input.numRefVertices, [=] __device__(uint32_t v) {
+		if (!isfinite(bound[v]))
+			atomicOr(fault, 1u);
+		else if (bound[v] > 0)
+			atomicOr(fault, 2u);
+	});
+	if (faults.At(0) != 2)
+		throw std::invalid_argument("the bounds of a reference must be finite and at least one of them positive");
 }
 
 __global__ void Probe() {}
@@ -860,14 +934,41 @@ bool Available()
 	return found;
 }
 
+int UseDeviceOf(std::span<const void* const> rows)
+{
+	int device = -1, before = -1;
+	for (const void* row : rows) {
+		if (!row)
+			continue;
+		cudaPointerAttributes attributes{};
+		const bool known = cudaPointerGetAttributes(&attributes, row) == cudaSuccess && attributes.type == cudaMemoryTypeDevice;
+		cudaGetLastError();
+		if (!known || (device >= 0 && attributes.device != device))
+			return -1;
+		device = attributes.device;
+	}
+	if (device < 0 || cudaGetDevice(&before) != cudaSuccess || cudaSetDevice(device) != cudaSuccess) {
+		cudaGetLastError();
+		return -1;
+	}
+	return before;
+}
+
+void UseDevice(int device) { cudaSetDevice(device); }
+
 bool Decimate(const DecimateInput& input, DecimateOutput& output)
 {
 	cudaGetLastError(); // of a run that failed before
 	const Pool pool;
+	if (input.onDevice)
+		Check(input);
+	if (input.numFaces == 0)
+		return true;
 	Decimation run(input);
 	if (!run.Load())
 		return false;
-	run.Run();
+	if (!run.Empty())
+		run.Run();
 	run.Write(output);
 	return true;
 }

@@ -260,6 +260,11 @@ target_link_libraries(mesh_simplify_test PRIVATE
     halfmesh_metrics
     halfmesh::halfmesh
 )
+if(HALFMESH_CUDA)
+    # (arrays in device memory, as a caller has them)
+    target_compile_definitions(mesh_simplify_test PRIVATE HALFMESH_CUDA)
+    target_link_libraries(mesh_simplify_test PRIVATE CUDA::cudart_static)
+endif()
 halfmesh_discover_tests(mesh_simplify_test)
 
 # mesh_remesh_test: isotropic remeshing + quality-metric regression baselines

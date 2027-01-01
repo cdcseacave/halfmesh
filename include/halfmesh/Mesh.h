@@ -14,11 +14,16 @@
 #include <halfmesh/OrientedBoundingBox.h>
 #include <halfmesh/Util/Maths.h>
 
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace halfmesh {
+
+namespace detail {
+struct GpuRun;
+} // namespace detail
 
 // Defines a mesh represented as a list of vertices and triangles (faces).
 class Mesh
@@ -830,11 +835,40 @@ class Mesh
 	// own passes spent (SimplifyResult::vertexError).
 	void DecimatePiece(const PieceParams& params, PieceResult* result = nullptr);
 
+	// What DecimatePieceOnGpu leaves, as in SimplifyResult: rows in the memory of
+	// the GPU, each freed with its last owner. NO_ID in an origin map: a vertex at a
+	// new place, a face that closes a hole.
+	struct GpuPieceResult
+	{
+		std::size_t numVertices{0}, numFaces{0};
+		std::shared_ptr<Vertex> vertices;
+		std::shared_ptr<Face> faces;
+		std::shared_ptr<VIndex> vertexOrigins;
+		std::shared_ptr<FIndex> faceOrigins;
+		std::shared_ptr<float> vertexMaxError;
+		std::shared_ptr<float> vertexError;
+		float maxError{0};
+		unsigned holesClosed{0};
+		unsigned componentsRemoved{0};
+	};
+	// DecimatePiece with SimplifyDevice::Gpu for a mesh that is in the memory of a GPU:
+	// neither it nor the result passes through the host. Every span, those in `params`
+	// included, is device memory of one GPU, which runs the call. They are read on its
+	// default stream: work that still writes them must be on it too, or done. Throws
+	// std::invalid_argument where DecimatePiece refuses, and std::runtime_error when
+	// the GPU fails or has no memory left. DecimatePiece repairs whatever
+	// params.simplify.repair says; here false refuses a mesh that needs a repair.
+	static GpuPieceResult DecimatePieceOnGpu(std::span<const Vertex> vertices, std::span<const Face> faces, const PieceParams& params);
+
 	private:
 	// whether `params` can be used on this mesh; warns otherwise
 	bool Accepts(const SimplifyParams& params, const char* caller) const;
+	// puts what the decimation of this mesh left in its place
+	void TakeDecimated(SimplifyArraysResult& decimated, SimplifyResult* result);
+	// `componentAreas`: per vertex on a rim, where the faces here are not all
 	unsigned CloseHolesImpl(const CloseHolesParams&, std::vector<std::vector<FIndex>>* holesFaces,
-	                        std::vector<std::vector<VIndex>>* rims);
+	                        std::vector<std::vector<VIndex>>* rims, std::span<const double> componentAreas = {});
+	friend struct detail::GpuRun; // DecimatePiece on the GPU (src/GpuRun.h)
 
 	public:
 	// smooth the vertex positions in place using HC Laplacian smoothing:

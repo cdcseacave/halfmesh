@@ -9,7 +9,8 @@
 
 // pybind11 bindings for the halfmesh library — the native half of the
 // pip-installable `halfmesh` package (see python/halfmesh/__init__.py).
-// numpy-only by design: consumers using torch convert via torch.from_numpy().
+// numpy in and out, and for the GPU decimation arrays on the GPU as well (GpuArrays.h);
+// no other library is needed for either.
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
@@ -21,6 +22,8 @@
 #include <halfmesh/AtlasCharting.h>
 #include <halfmesh/AtlasPacking.h>
 #include <halfmesh/RectPacking.h>
+
+#include "GpuArrays.h"
 
 #include <algorithm>
 #include <array>
@@ -350,54 +353,42 @@ void CheckConflict(const halfmesh::SimplifyParams& params)
 		throw py::value_error(conflict);
 }
 
-// decimate_piece and finish_seam: Mesh::DecimatePiece on a copy of the arrays.
-struct PieceArguments
+// The options of a bounded decimation and of the stages before it, without the arrays.
+struct PieceOptions
 {
-	const py::object& locked;
-	bool lockBoundary{false};
-	const py::object& lockBoundaryMask;
 	const std::string& bound;
-	const std::optional<BoundArray>& vertexError;
+	bool lockBoundary{false};
 	float minAngle, maxNormalChange, maxStep;
 	bool wholeFaces;
 	float regularize;
 	unsigned threads;
 	bool closeHoles{true};
-	std::optional<unsigned> maxHoleEdges;
-	std::optional<float> maxPerimeter, maxDiameter;
-	std::vector<uint8_t> exclude, only;
+	std::optional<unsigned> maxHoleEdges{};
+	std::optional<float> maxPerimeter{}, maxDiameter{};
 	const std::string& fill;
 	unsigned minComponentFaces{0};
-	std::optional<float> minComponentArea;
-	const py::object& keep;
-	ReferenceArguments reference;
-	bool returnInfo;
+	std::optional<float> minComponentArea{};
 	halfmesh::SimplifyDevice device{halfmesh::SimplifyDevice::Cpu};
 };
 
-py::object RunPiece(const char* name, const VertArray& v, const FaceArray& f, const BoundArray& vertexMaxError, const PieceArguments& args)
+Mesh::PieceParams ParamsOf(const std::string& prefix, const PieceOptions& options)
 {
-	const std::string prefix = std::string(name) + " ";
-	const py::ssize_t numVertices = Rows(v);
-	if (vertexMaxError.ndim() != 1 || vertexMaxError.shape(0) != numVertices)
-		throw py::value_error("vertex_max_error must have shape [N] matching the N vertices");
-	if (args.bound != "quadric" && args.bound != "distance")
-		throw py::value_error("bound must be 'quadric' or 'distance', got '" + args.bound + "'");
-	if (!(args.minAngle >= 0.f) || !(args.minAngle < 60.f) || !(args.maxNormalChange >= 0.f) || !(args.maxNormalChange <= 180.f))
+	if (options.bound != "quadric" && options.bound != "distance")
+		throw py::value_error("bound must be 'quadric' or 'distance', got '" + options.bound + "'");
+	if (!(options.minAngle >= 0.f) || !(options.minAngle < 60.f) || !(options.maxNormalChange >= 0.f) || !(options.maxNormalChange <= 180.f))
 		throw py::value_error(prefix + "min_angle must lie in [0, 60) and max_normal_change in [0, 180] degrees (0 disables)");
-	if (!(args.regularize >= 0.f) || !std::isfinite(args.regularize))
+	if (!(options.regularize >= 0.f) || !std::isfinite(options.regularize))
 		throw py::value_error(prefix + "regularize must be finite and >= 0 (0 disables)");
-	CheckSpentError(args.vertexError, numVertices, args.bound);
-	CheckMaxStep(args.maxStep, args.bound);
-	CheckWholeFaces(args.wholeFaces, args.bound);
+	CheckMaxStep(options.maxStep, options.bound);
+	CheckWholeFaces(options.wholeFaces, options.bound);
 	Mesh::PieceParams params;
 	using Holes = Mesh::CloseHolesParams;
-	if (args.fill == "triangulate")
+	if (options.fill == "triangulate")
 		params.holes.fill = Holes::Fill::Triangulate;
-	else if (args.fill == "refine")
+	else if (options.fill == "refine")
 		params.holes.fill = Holes::Fill::Refine;
-	else if (args.fill != "refine_fair")
-		throw py::value_error("fill must be 'triangulate', 'refine' or 'refine_fair', got '" + args.fill + "'");
+	else if (options.fill != "refine_fair")
+		throw py::value_error("fill must be 'triangulate', 'refine' or 'refine_fair', got '" + options.fill + "'");
 	const auto Limit = [](const std::optional<float>& limit, const char* what) {
 		if (!limit)
 			return 0.f;
@@ -405,15 +396,49 @@ py::object RunPiece(const char* name, const VertArray& v, const FaceArray& f, co
 			throw py::value_error(std::string(what) + " must be finite and > 0, or None for no limit");
 		return *limit;
 	};
-	params.holes.maxPerimeter = Limit(args.maxPerimeter, "max_perimeter");
-	params.holes.maxDiameter = Limit(args.maxDiameter, "max_diameter");
-	params.holes.maxHoleEdges = args.maxHoleEdges.value_or(0u);
+	params.holes.maxPerimeter = Limit(options.maxPerimeter, "max_perimeter");
+	params.holes.maxDiameter = Limit(options.maxDiameter, "max_diameter");
+	params.holes.maxHoleEdges = options.maxHoleEdges.value_or(0u);
 	// 0 edges closes nothing, as in close_holes; None is no edge limit
-	params.closeHoles = args.closeHoles && !(args.maxHoleEdges && *args.maxHoleEdges == 0);
+	params.closeHoles = options.closeHoles && !(options.maxHoleEdges && *options.maxHoleEdges == 0);
+	params.components.minFaces = options.minComponentFaces;
+	params.components.minArea = Limit(options.minComponentArea, "min_component_area");
+	params.simplify.lockBoundary = options.lockBoundary;
+	params.simplify.bound = options.bound == "distance" ? halfmesh::ErrorBound::Distance : halfmesh::ErrorBound::Quadric;
+	params.simplify.minAngle = options.minAngle;
+	params.simplify.maxNormalChange = options.maxNormalChange;
+	params.simplify.regularize = options.regularize;
+	params.simplify.maxStep = options.maxStep;
+	params.simplify.wholeFaces = options.wholeFaces;
+	params.simplify.threads = options.threads;
+	params.simplify.device = options.device;
+	params.repair.threads = options.threads;
+	params.holes.threads = options.threads;
+	return params;
+}
+
+// decimate_piece and finish_seam: Mesh::DecimatePiece on a copy of the arrays.
+struct PieceArguments
+{
+	PieceOptions options;
+	const py::object& locked;
+	const py::object& lockBoundaryMask;
+	const std::optional<BoundArray>& vertexError;
+	std::vector<uint8_t> exclude{}, only{};
+	const py::object& keep;
+	ReferenceArguments reference;
+	bool returnInfo;
+};
+
+py::object RunPiece(const char* name, const VertArray& v, const FaceArray& f, const BoundArray& vertexMaxError, const PieceArguments& args)
+{
+	const py::ssize_t numVertices = Rows(v);
+	if (vertexMaxError.ndim() != 1 || vertexMaxError.shape(0) != numVertices)
+		throw py::value_error("vertex_max_error must have shape [N] matching the N vertices");
+	Mesh::PieceParams params = ParamsOf(std::string(name) + " ", args.options);
+	CheckSpentError(args.vertexError, numVertices, args.options.bound);
 	params.holes.exclude = args.exclude;
 	params.holes.only = args.only;
-	params.components.minFaces = args.minComponentFaces;
-	params.components.minArea = Limit(args.minComponentArea, "min_component_area");
 	const std::vector<uint8_t> keepMask = MaskPerVertex(args.keep, numVertices, "keep");
 	params.components.keep = keepMask;
 	const std::vector<uint8_t> lockedMask = MaskPerVertex(args.locked, numVertices, "locked");
@@ -422,20 +447,9 @@ py::object RunPiece(const char* name, const VertArray& v, const FaceArray& f, co
 	if (args.vertexError)
 		params.simplify.vertexError = std::span<const float>(args.vertexError->data(), static_cast<size_t>(numVertices));
 	params.simplify.locked = lockedMask;
-	params.simplify.lockBoundary = args.lockBoundary;
 	params.simplify.lockBoundaryMask = boundaryMask;
-	params.simplify.bound = args.bound == "distance" ? halfmesh::ErrorBound::Distance : halfmesh::ErrorBound::Quadric;
-	params.simplify.minAngle = args.minAngle;
-	params.simplify.maxNormalChange = args.maxNormalChange;
-	params.simplify.regularize = args.regularize;
-	params.simplify.maxStep = args.maxStep;
-	params.simplify.wholeFaces = args.wholeFaces;
-	params.simplify.threads = args.threads;
-	params.simplify.device = args.device;
-	SetReference(params.simplify, args.reference, args.bound == "distance");
+	SetReference(params.simplify, args.reference, args.options.bound == "distance");
 	CheckConflict(params.simplify);
-	params.repair.threads = args.threads;
-	params.holes.threads = args.threads;
 	Mesh mesh = MeshFromArrays(v, f);
 	Mesh::PieceResult result;
 	{
@@ -468,6 +482,76 @@ py::object RunPiece(const char* name, const VertArray& v, const FaceArray& f, co
 	info["holes_closed"] = result.holesClosed;
 	info["components_removed"] = result.componentsRemoved;
 	return py::make_tuple(vf[0], vf[1], std::move(info));
+}
+
+// simplify, decimate_piece and finish_seam for arrays on a GPU: Mesh::DecimatePieceOnGpu.
+struct GpuPieceArguments
+{
+	PieceOptions options;
+	const OnGpu& vertices;
+	const py::object &faces, &vertexMaxError;
+	const py::object &locked, &lockBoundaryMask, &exclude, &only, &keep;
+	const py::object &referenceVertices, &referenceFaces, &referenceMaxError;
+	bool repair{true};
+};
+
+py::dict RunPieceOnGpu(const char* name, const GpuPieceArguments& args)
+{
+	if (args.options.device != halfmesh::SimplifyDevice::Gpu)
+		throw py::value_error("the arrays are on the GPU: pass device='gpu', or numpy arrays");
+	const GpuInput vertices(args.vertices.array, "vertices", 3), faces(args.faces, "faces", 3), bounds(args.vertexMaxError, "vertex_max_error", 0);
+	if (!faces.Given() || !bounds.Given())
+		throw py::value_error("faces and vertex_max_error must be given");
+	const size_t numVertices = vertices.Rows();
+	if (bounds.Rows() != numVertices)
+		throw py::value_error("vertex_max_error must have shape [N] matching the N vertices");
+	Mesh::PieceParams params = ParamsOf(std::string(name) + " ", args.options);
+	const GpuInput locked(args.locked, "locked", 0), boundaryMask(args.lockBoundaryMask, "lock_boundary_mask", 0), exclude(args.exclude, "exclude", 0), only(args.only, "only", 0), keep(args.keep, "keep", 0);
+	params.simplify.vertexMaxError = bounds.Floats<float>();
+	params.simplify.locked = locked.Mask(numVertices);
+	params.simplify.lockBoundaryMask = boundaryMask.Mask(numVertices);
+	params.simplify.repair = args.repair;
+	params.holes.exclude = exclude.Mask(numVertices);
+	params.holes.only = only.Mask(numVertices);
+	params.components.keep = keep.Mask(numVertices);
+	const GpuInput refVertices(args.referenceVertices, "reference_vertices", 3), refFaces(args.referenceFaces, "reference_faces", 3), refBounds(args.referenceMaxError, "reference_max_error", 0);
+	if (refVertices.Given() != refFaces.Given() || refFaces.Given() != refBounds.Given())
+		throw py::value_error("reference_vertices, reference_faces and reference_max_error go together: pass all three or none");
+	if (refFaces.Given() && (refFaces.Rows() == 0 || refVertices.Rows() == 0))
+		throw py::value_error("a reference needs at least one vertex and one face");
+	params.simplify.reference = {refVertices.Floats<Mesh::Vertex>(), refFaces.Indices<Mesh::Face>(), refBounds.Floats<float>()};
+	const std::span<const Mesh::Vertex> positions = vertices.Floats<Mesh::Vertex>();
+	const std::span<const Mesh::Face> corners = faces.Indices<Mesh::Face>();
+	Mesh::GpuPieceResult result;
+	{
+		py::gil_scoped_release release;
+		result = Mesh::DecimatePieceOnGpu(positions, corners, params);
+	}
+	const int device = vertices.DeviceId();
+	const auto outVertices = static_cast<int64_t>(result.numVertices), outFaces = static_cast<int64_t>(result.numFaces);
+	constexpr dlpack::Type kFloat32{dlpack::kFloat, 32, 1}, kInt32{dlpack::kInt, 32, 1};
+	py::dict out;
+	out["vertices"] = GpuOutput(result.vertices, {outVertices, 3}, kFloat32, device);
+	out["faces"] = GpuOutput(result.faces, {outFaces, 3}, faces.Type(), device);
+	out["vertex_max_error"] = GpuOutput(result.vertexMaxError, {outVertices}, kFloat32, device);
+	// (an element without a source is NO_ID, which is -1 here)
+	out["vertex_map"] = GpuOutput(result.vertexOrigins, {outVertices}, kInt32, device);
+	out["face_map"] = GpuOutput(result.faceOrigins, {outFaces}, kInt32, device);
+	out["vertex_error"] = GpuOutput(result.vertexError, {outVertices}, kFloat32, device);
+	out["max_error"] = result.maxError;
+	out["holes_closed"] = result.holesClosed;
+	out["components_removed"] = result.componentsRemoved;
+	return out;
+}
+
+// What the overloads for numpy return, from that.
+py::object Returned(py::dict out, bool returnInfo)
+{
+	const auto Take = [&out](const char* name) { return py::object(out.attr("pop")(name)); };
+	const py::object v = Take("vertices"), f = Take("faces");
+	if (returnInfo)
+		return py::make_tuple(v, f, std::move(out));
+	return py::make_tuple(v, f, Take("vertex_max_error"));
 }
 
 } // namespace
@@ -536,6 +620,18 @@ PYBIND11_MODULE(_halfmesh, m)
 		}
 		return ArraysFromMesh(mesh); }, py::arg("vertices"), py::arg("faces"), py::arg("iterations"), py::arg("method"), "Smooth vertex positions: 'taubin' (band-pass, ~zero shrink) or 'hc' (anti-shrink Laplacian).");
 
+	GpuOutput::Bind(m);
+	// (one place for what the calls share, arrays on the CPU or on a GPU)
+	const halfmesh::SimplifyParams defaults;
+	constexpr unsigned kMaxHoleEdges = 30;
+	m.def("simplify", [](const OnGpu& v, const py::object& f, const py::object& vertexMaxError, const py::object& locked, bool lock_boundary, const py::object& lock_boundary_mask, const std::string& bound, float min_angle, float max_normal_change, float regularize, unsigned threads, const py::object& referenceVertices, const py::object& referenceFaces, const py::object& referenceMaxError, const std::string& on_non_manifold, bool return_info, const std::string& device) -> py::object {
+		if (on_non_manifold != "repair" && on_non_manifold != "raise")
+			throw py::value_error("on_non_manifold must be 'repair' or 'raise', got '" + on_non_manifold + "'");
+		const py::none none;
+		py::dict out = RunPieceOnGpu("simplify", {.options = {.bound = bound, .lockBoundary = lock_boundary, .minAngle = min_angle, .maxNormalChange = max_normal_change, .maxStep = 0.f, .wholeFaces = false, .regularize = regularize, .threads = threads, .closeHoles = false, .fill = "refine_fair", .device = ParseDevice(device)}, .vertices = v, .faces = f, .vertexMaxError = vertexMaxError, .locked = locked, .lockBoundaryMask = lock_boundary_mask, .exclude = none, .only = none, .keep = none, .referenceVertices = referenceVertices, .referenceFaces = referenceFaces, .referenceMaxError = referenceMaxError, .repair = on_non_manifold == "repair"});
+		out.attr("pop")("holes_closed");
+		out.attr("pop")("components_removed");
+		return Returned(std::move(out), return_info); }, py::arg("vertices"), py::arg("faces"), py::kw_only(), py::arg("vertex_max_error"), py::arg("locked") = py::none(), py::arg("lock_boundary") = false, py::arg("lock_boundary_mask") = py::none(), py::arg("bound") = "quadric", py::arg("min_angle") = defaults.minAngle, py::arg("max_normal_change") = defaults.maxNormalChange, py::arg("regularize") = defaults.regularize, py::arg("threads") = 0u, py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("on_non_manifold") = "repair", py::arg("return_info") = false, py::arg("device") = "cpu", "The same for arrays that are on a GPU, with bound='distance' and device='gpu': neither they nor the result pass through the host. Every array is then there, on one GPU, as any object with __dlpack__ (torch, cupy): float32, faces int32 or uint32, masks boolean. The arrays returned are GpuArray objects, for torch.from_dlpack; vertex_map and face_map are int32.");
 	m.def("simplify", [](const VertArray& v, const FaceArray& f, float target, float aggressiveness, std::optional<BoundArray> vertexMaxError, const py::object& locked, bool lock_boundary, const py::object& lock_boundary_mask, const std::string& bound, std::optional<BoundArray> vertexError, float min_angle, float max_normal_change, float max_step, bool whole_faces, float regularize, unsigned threads, std::optional<VertArray> referenceVertices, std::optional<FaceArray> referenceFaces, std::optional<BoundArray> referenceMaxError, const std::string& on_non_manifold, bool return_info, const std::string& device) -> py::object {
 		if (!(target > 0.f) || !std::isfinite(target))
 			throw py::value_error("simplify target must be finite and > 0 (fraction in (0,1) or absolute count > 1)");
@@ -653,7 +749,7 @@ PYBIND11_MODULE(_halfmesh, m)
 		}
 		if (vertexMaxError)
 			return py::make_tuple(std::move(outV), std::move(outF), std::move(outBounds));
-		return py::make_tuple(std::move(outV), std::move(outF)); }, py::arg("vertices"), py::arg("faces"), py::arg("target") = 1.f, py::arg("aggressiveness") = 0.f, py::arg("vertex_max_error") = py::none(), py::kw_only(), py::arg("locked") = py::none(), py::arg("lock_boundary") = false, py::arg("lock_boundary_mask") = py::none(), py::arg("bound") = "quadric", py::arg("vertex_error") = py::none(), py::arg("min_angle") = 5.f, py::arg("max_normal_change") = 75.f, py::arg("max_step") = 0.f, py::arg("whole_faces") = false, py::arg("regularize") = 1e-3f, py::arg("threads") = 0u, py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("on_non_manifold") = "repair", py::arg("return_info") = false, py::arg("device") = "cpu", "QEM edge-collapse decimation. target in (0,1) = keep-fraction, > 1 = absolute face count, 1 = no face target.\n\nvertex_max_error: optional [N] float32 per-vertex bound on the error, a SQUARED distance (exact mode only, so leave aggressiveness at 0); zero or less LOCKS its vertex. With target == 1 the bound alone stops the decimation (it is no longer the identity call); with a face target, whichever comes first. Passing it returns a 3-tuple (vertices, faces, vertex_max_error) whose third entry holds each surviving vertex's bound.\n\nbound says what the bound is tested against. 'quadric' (default, fast): an edge collapses only while the mean squared distance of its new point to the planes of its merged quadric stays within the smaller bound of its endpoints; this follows the surface closely but is not a distance, and a thin fold can vanish within it. 'distance': the input and the output stay within the bound of each other: every input vertex and every input edge, along its whole length, is measured against the faces that replace it, and every new edge, along its whole length, against the input. It keeps more faces and takes several times longer.\n\nmax_step (bound='quadric' only; 0 = no limit): the furthest one collapse may move the surface, in tolerances (the square root of the smaller bound of its two vertices). It trims the largest errors, at the price of some faces and time, and does not bound them. At about max_step=1 bound='distance' keeps fewer faces and is a limit; max_step is for a mesh where that takes too long.\n\nwhole_faces (bound='distance' only): every new face is held within the bound of the input all over, not along its edges alone; on a body a few tolerances thick a face can otherwise cut through the inside. It takes longer and keeps a few more faces.\n\nvertex_error (bound='quadric' only): optional [N] float32, the error an earlier pass already spent at each vertex (a squared distance: the vertex_error that pass returned in its info). The pass then has only what is left of each bound.\n\nreference_vertices ([R,3] float32), reference_faces ([K,3] uint32) and reference_max_error ([R] float32, squared distances, finite and at least one of them positive; one that is not positive takes the smallest next to it), all three or none, with bound='distance' only: the surface the distances are measured against in place of the input. For a later pass over a mesh an earlier pass decimated: with the first input as the reference, both passes together stay within the bound. The reference may be larger than the mesh and need not be manifold; it is read in place. A place is held to the smaller of the two bounds there, that of the reference and vertex_max_error, which still locks where it is not positive. A part of the mesh further from the reference than that stays as it is. On the CPU a locked vertex on an open edge is then taken for the outline of a piece cut from a larger mesh: no vertex merges onto it. The errors returned are those of the whole output against the reference, also where nothing was removed, but for the parts out of its reach.\n\nWith a bound or a lock the collapses are guarded: min_angle rejects a collapse whose smallest new angle is below it (degrees) and below the smallest angle of the faces it replaces; max_normal_change rejects one that turns a surviving face by more than it (degrees); 0 disables either. regularize weighs a term that keeps a merged vertex near its edge where the planes leave it free (flat ground); 0 disables. A vertex on an open edge never moves and leaves only along the boundary, while the vertices its new edge replaces stay within their bound of it.\n\nlocked: optional [N] boolean mask of vertices that must stay. A locked vertex is in the output at its exact position, and an edge between two locked vertices is never removed. lock_boundary=True locks every vertex on an open edge; lock_boundary_mask ([N] boolean) locks only the open-edge vertices it selects (a cut shared with another piece, not the scene's own boundaries). Locks alone leave the target as the stopping rule.\n\nNon-manifold input is manifoldized in place first (no vertex moves; a copy of a split vertex takes its source's bound, error, lock and mask); on_non_manifold='raise' refuses it instead. A call with a bound or a lock reads float32 / uint32 C-contiguous input in place, without a copy (do not write to it from another thread during the call), and returns arrays that own the result. With a bound and no face target a large mesh is cut into spatial parts that are decimated in parallel and then finished across their borders; threads (0 = all) changes the time, never the result.\n\ndevice='gpu' runs the whole decimation on an NVIDIA GPU (gpu_available() says whether this build and machine can), with bound='distance' and without a face target or whole_faces; anything else raises ValueError. It is several times faster on a large mesh and within the same bound, but collapses in another order, so the faces differ from those of device='cpu'. RuntimeError when the GPU fails or has no memory left.\n\nreturn_info=True returns (vertices, faces, info): info holds vertex_map and face_map (the input index of each output vertex and face as int64; -1 for a vertex the decimation placed at a new position) and, when a bound was passed, vertex_max_error, vertex_error and max_error. vertex_error is a squared distance per output vertex. bound='quadric': the error spent there, to pass to a later pass. bound='distance': the largest distance on the faces around it, measured or bounded from above; it is no input to a later pass, and it may exceed the vertex_max_error of its vertex, since those faces reach places with a larger bound. max_error (bound='distance'; 0 otherwise) is the largest ratio of a distance, measured or bounded from above, to the tolerance at its place, never above 1 (1.0003 with device='gpu' and a reference, see docs/PYTHON.md).");
+		return py::make_tuple(std::move(outV), std::move(outF)); }, py::arg("vertices"), py::arg("faces"), py::arg("target") = 1.f, py::arg("aggressiveness") = 0.f, py::arg("vertex_max_error") = py::none(), py::kw_only(), py::arg("locked") = py::none(), py::arg("lock_boundary") = false, py::arg("lock_boundary_mask") = py::none(), py::arg("bound") = "quadric", py::arg("vertex_error") = py::none(), py::arg("min_angle") = defaults.minAngle, py::arg("max_normal_change") = defaults.maxNormalChange, py::arg("max_step") = 0.f, py::arg("whole_faces") = false, py::arg("regularize") = defaults.regularize, py::arg("threads") = 0u, py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("on_non_manifold") = "repair", py::arg("return_info") = false, py::arg("device") = "cpu", "QEM edge-collapse decimation. target in (0,1) = keep-fraction, > 1 = absolute face count, 1 = no face target.\n\nvertex_max_error: optional [N] float32 per-vertex bound on the error, a SQUARED distance (exact mode only, so leave aggressiveness at 0); zero or less LOCKS its vertex. With target == 1 the bound alone stops the decimation (it is no longer the identity call); with a face target, whichever comes first. Passing it returns a 3-tuple (vertices, faces, vertex_max_error) whose third entry holds each surviving vertex's bound.\n\nbound says what the bound is tested against. 'quadric' (default, fast): an edge collapses only while the mean squared distance of its new point to the planes of its merged quadric stays within the smaller bound of its endpoints; this follows the surface closely but is not a distance, and a thin fold can vanish within it. 'distance': the input and the output stay within the bound of each other: every input vertex and every input edge, along its whole length, is measured against the faces that replace it, and every new edge, along its whole length, against the input. It keeps more faces and takes several times longer.\n\nmax_step (bound='quadric' only; 0 = no limit): the furthest one collapse may move the surface, in tolerances (the square root of the smaller bound of its two vertices). It trims the largest errors, at the price of some faces and time, and does not bound them. At about max_step=1 bound='distance' keeps fewer faces and is a limit; max_step is for a mesh where that takes too long.\n\nwhole_faces (bound='distance' only): every new face is held within the bound of the input all over, not along its edges alone; on a body a few tolerances thick a face can otherwise cut through the inside. It takes longer and keeps a few more faces.\n\nvertex_error (bound='quadric' only): optional [N] float32, the error an earlier pass already spent at each vertex (a squared distance: the vertex_error that pass returned in its info). The pass then has only what is left of each bound.\n\nreference_vertices ([R,3] float32), reference_faces ([K,3] uint32) and reference_max_error ([R] float32, squared distances, finite and at least one of them positive; one that is not positive takes the smallest next to it), all three or none, with bound='distance' only: the surface the distances are measured against in place of the input. For a later pass over a mesh an earlier pass decimated: with the first input as the reference, both passes together stay within the bound. The reference may be larger than the mesh and need not be manifold; it is read in place. A place is held to the smaller of the two bounds there, that of the reference and vertex_max_error, which still locks where it is not positive. A part of the mesh further from the reference than that stays as it is. On the CPU a locked vertex on an open edge is then taken for the outline of a piece cut from a larger mesh: no vertex merges onto it. The errors returned are those of the whole output against the reference, also where nothing was removed, but for the parts out of its reach.\n\nWith a bound or a lock the collapses are guarded: min_angle rejects a collapse whose smallest new angle is below it (degrees) and below the smallest angle of the faces it replaces; max_normal_change rejects one that turns a surviving face by more than it (degrees); 0 disables either. regularize weighs a term that keeps a merged vertex near its edge where the planes leave it free (flat ground); 0 disables. A vertex on an open edge never moves and leaves only along the boundary, while the vertices its new edge replaces stay within their bound of it.\n\nlocked: optional [N] boolean mask of vertices that must stay. A locked vertex is in the output at its exact position, and an edge between two locked vertices is never removed. lock_boundary=True locks every vertex on an open edge; lock_boundary_mask ([N] boolean) locks only the open-edge vertices it selects (a cut shared with another piece, not the scene's own boundaries). Locks alone leave the target as the stopping rule.\n\nNon-manifold input is manifoldized in place first (no vertex moves; a copy of a split vertex takes its source's bound, error, lock and mask); on_non_manifold='raise' refuses it instead. A call with a bound or a lock reads float32 / uint32 C-contiguous input in place, without a copy (do not write to it from another thread during the call), and returns arrays that own the result. With a bound and no face target a large mesh is cut into spatial parts that are decimated in parallel and then finished across their borders; threads (0 = all) changes the time, never the result.\n\ndevice='gpu' runs the whole decimation on an NVIDIA GPU (gpu_available() says whether this build and machine can), with bound='distance' and without a face target or whole_faces; anything else raises ValueError. It is several times faster on a large mesh and within the same bound, but collapses in another order, so the faces differ from those of device='cpu'. RuntimeError when the GPU fails or has no memory left.\n\nreturn_info=True returns (vertices, faces, info): info holds vertex_map and face_map (the input index of each output vertex and face as int64; -1 for a vertex the decimation placed at a new position) and, when a bound was passed, vertex_max_error, vertex_error and max_error. vertex_error is a squared distance per output vertex. bound='quadric': the error spent there, to pass to a later pass. bound='distance': the largest distance on the faces around it, measured or bounded from above; it is no input to a later pass, and it may exceed the vertex_max_error of its vertex, since those faces reach places with a larger bound. max_error (bound='distance'; 0 otherwise) is the largest ratio of a distance, measured or bounded from above, to the tolerance at its place, never above 1 (1.0003 with device='gpu' and a reference, see docs/PYTHON.md).");
 
 	m.def("close_holes", [](const VertArray& v, const FaceArray& f, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const py::object& exclude, const py::object& only, const std::string& fill, const std::string& on_non_manifold, bool return_info, bool return_maps) -> py::tuple {
 		using Params = Mesh::CloseHolesParams;
@@ -704,17 +800,19 @@ PYBIND11_MODULE(_halfmesh, m)
 		};
 		Flatten(result.faces, "fill_faces", "fill_offsets");
 		Flatten(result.rims, "rim_vertices", "rim_offsets");
-		return py::make_tuple(out[0], out[1], std::move(info)); }, py::arg("vertices"), py::arg("faces"), py::arg("max_hole_edges") = 30u, py::kw_only(), py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("exclude") = py::none(), py::arg("only") = py::none(), py::arg("fill") = "refine_fair", py::arg("on_non_manifold") = "repair", py::arg("return_info") = false, py::arg("return_maps") = false, "Liepa hole filling of every hole within the limits; a loop that outlines its own connected component (an isolated triangle, a flat fragment) stays open. No existing vertex moves. Returns (vertices, faces, closed).\n\nA hole stays open when any limit that is set is exceeded: max_hole_edges boundary edges (None = no edge limit, 0 closes nothing), max_perimeter (rim length) or max_diameter (diagonal of the rim's bounding box), both in world units, None = no limit. exclude ([N] boolean): a loop with any rim vertex set stays open. only ([N] boolean): a loop is closed only if every rim vertex is set. fill: 'triangulate' adds no vertex, 'refine' remeshes the patch to the surrounding density, 'refine_fair' also fairs it.\n\nreturn_info=True returns (vertices, faces, info): info holds vertex_map and face_map (as return_maps) and, per closed hole i, its added faces fill_faces[fill_offsets[i]:fill_offsets[i+1]] and its rim rim_vertices[rim_offsets[i]:rim_offsets[i+1]], all int64 indices into the returned arrays. return_maps=True instead appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, -1 for an element the call created. on_non_manifold='raise' refuses input that is not manifold as indexed instead of repairing it in place (the repair moves no vertex).");
+		return py::make_tuple(out[0], out[1], std::move(info)); }, py::arg("vertices"), py::arg("faces"), py::arg("max_hole_edges") = kMaxHoleEdges, py::kw_only(), py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("exclude") = py::none(), py::arg("only") = py::none(), py::arg("fill") = "refine_fair", py::arg("on_non_manifold") = "repair", py::arg("return_info") = false, py::arg("return_maps") = false, "Liepa hole filling of every hole within the limits; a loop that outlines its own connected component (an isolated triangle, a flat fragment) stays open. No existing vertex moves. Returns (vertices, faces, closed).\n\nA hole stays open when any limit that is set is exceeded: max_hole_edges boundary edges (None = no edge limit, 0 closes nothing), max_perimeter (rim length) or max_diameter (diagonal of the rim's bounding box), both in world units, None = no limit. exclude ([N] boolean): a loop with any rim vertex set stays open. only ([N] boolean): a loop is closed only if every rim vertex is set. fill: 'triangulate' adds no vertex, 'refine' remeshes the patch to the surrounding density, 'refine_fair' also fairs it.\n\nreturn_info=True returns (vertices, faces, info): info holds vertex_map and face_map (as return_maps) and, per closed hole i, its added faces fill_faces[fill_offsets[i]:fill_offsets[i+1]] and its rim rim_vertices[rim_offsets[i]:rim_offsets[i+1]], all int64 indices into the returned arrays. return_maps=True instead appends a dict with vertex_map and face_map: the input index of each output vertex and face as int64, -1 for an element the call created. on_non_manifold='raise' refuses input that is not manifold as indexed instead of repairing it in place (the repair moves no vertex).");
 
-	m.def("decimate_piece", [](const VertArray& v, const FaceArray& f, const BoundArray& vertexMaxError, const py::object& locked, bool lock_boundary, const py::object& lock_boundary_mask, const std::string& bound, std::optional<BoundArray> vertexError, float min_angle, float max_normal_change, float max_step, bool whole_faces, float regularize, unsigned threads, bool close_holes, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const py::object& exclude, const py::object& only, const std::string& fill, unsigned min_component_faces, std::optional<float> min_component_area, const py::object& keep, std::optional<VertArray> referenceVertices, std::optional<FaceArray> referenceFaces, std::optional<BoundArray> referenceMaxError, bool return_info, const std::string& device) -> py::object { return RunPiece("decimate_piece", v, f, vertexMaxError, {.locked = locked, .lockBoundary = lock_boundary, .lockBoundaryMask = lock_boundary_mask, .bound = bound, .vertexError = vertexError, .minAngle = min_angle, .maxNormalChange = max_normal_change, .maxStep = max_step, .wholeFaces = whole_faces, .regularize = regularize, .threads = threads, .closeHoles = close_holes, .maxHoleEdges = max_hole_edges, .maxPerimeter = max_perimeter, .maxDiameter = max_diameter, .exclude = MaskPerVertex(exclude, Rows(v), "exclude"), .only = MaskPerVertex(only, Rows(v), "only"), .fill = fill, .minComponentFaces = min_component_faces, .minComponentArea = min_component_area, .keep = keep, .reference = {referenceVertices, referenceFaces, referenceMaxError}, .returnInfo = return_info, .device = ParseDevice(device)}); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_max_error"), py::kw_only(), py::arg("locked") = py::none(), py::arg("lock_boundary") = false, py::arg("lock_boundary_mask") = py::none(), py::arg("bound") = "quadric", py::arg("vertex_error") = py::none(), py::arg("min_angle") = 5.f, py::arg("max_normal_change") = 75.f, py::arg("max_step") = 0.f, py::arg("whole_faces") = false, py::arg("regularize") = 1e-3f, py::arg("threads") = 0u, py::arg("close_holes") = true, py::arg("max_hole_edges") = 30u, py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("exclude") = py::none(), py::arg("only") = py::none(), py::arg("fill") = "refine_fair", py::arg("min_component_faces") = 0u, py::arg("min_component_area") = py::none(), py::arg("keep") = py::none(), py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("return_info") = false, py::arg("device") = "cpu", "The post-process of one piece of a larger mesh (a tile) in one call: repair, close_holes, remove_small_components and the bounded simplify, in that order, with one connectivity build for the two middle stages. Returns (vertices, faces, vertex_max_error) like the bounded simplify.\n\nEvery per-vertex argument ([N], indexed by the input vertices) follows its vertices through the stages: vertex_max_error, vertex_error, locked and lock_boundary_mask as in simplify; exclude and only select the holes as in close_holes; keep holds a component as in remove_small_components. A vertex a hole fill adds takes the smallest positive bound of its hole's rim (locked when the rim has none) and no mask. The repair does not weld: coincident vertices stay separate, each with its own entries (weld a soup with repair() first). Holes: close_holes=False skips the stage; max_hole_edges (None = no edge limit, 0 closes nothing), max_perimeter, max_diameter and fill as in close_holes. Components: a component below every limit that is set (min_component_faces, min_component_area; 0 / None = not set) is removed; with none set the stage is skipped. bound, min_angle, max_normal_change, max_step, whole_faces, regularize and the reference arrays as in simplify (the fill of a hole closed here joins the reference); threads (0 = all) bounds the repair, the hole filling and the decimation. device='gpu' runs the decimation on a GPU, as in simplify, and the stages before it on the CPU.\n\nreturn_info=True returns (vertices, faces, info): info holds vertex_map and face_map (the input index of each output vertex and face as int64, -1 for an element a fill or the decimation created), vertex_max_error, vertex_error, max_error, holes_closed and components_removed.");
+	m.def("decimate_piece", [](const OnGpu& v, const py::object& f, const py::object& vertexMaxError, const py::object& locked, bool lock_boundary, const py::object& lock_boundary_mask, const std::string& bound, float min_angle, float max_normal_change, float regularize, unsigned threads, bool close_holes, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const py::object& exclude, const py::object& only, const std::string& fill, unsigned min_component_faces, std::optional<float> min_component_area, const py::object& keep, const py::object& referenceVertices, const py::object& referenceFaces, const py::object& referenceMaxError, bool return_info, const std::string& device) -> py::object { return Returned(RunPieceOnGpu("decimate_piece", {.options = {.bound = bound, .lockBoundary = lock_boundary, .minAngle = min_angle, .maxNormalChange = max_normal_change, .maxStep = 0.f, .wholeFaces = false, .regularize = regularize, .threads = threads, .closeHoles = close_holes, .maxHoleEdges = max_hole_edges, .maxPerimeter = max_perimeter, .maxDiameter = max_diameter, .fill = fill, .minComponentFaces = min_component_faces, .minComponentArea = min_component_area, .device = ParseDevice(device)}, .vertices = v, .faces = f, .vertexMaxError = vertexMaxError, .locked = locked, .lockBoundaryMask = lock_boundary_mask, .exclude = exclude, .only = only, .keep = keep, .referenceVertices = referenceVertices, .referenceFaces = referenceFaces, .referenceMaxError = referenceMaxError}), return_info); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_max_error"), py::kw_only(), py::arg("locked") = py::none(), py::arg("lock_boundary") = false, py::arg("lock_boundary_mask") = py::none(), py::arg("bound") = "quadric", py::arg("min_angle") = defaults.minAngle, py::arg("max_normal_change") = defaults.maxNormalChange, py::arg("regularize") = defaults.regularize, py::arg("threads") = 0u, py::arg("close_holes") = true, py::arg("max_hole_edges") = kMaxHoleEdges, py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("exclude") = py::none(), py::arg("only") = py::none(), py::arg("fill") = "refine_fair", py::arg("min_component_faces") = 0u, py::arg("min_component_area") = py::none(), py::arg("keep") = py::none(), py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("return_info") = false, py::arg("device") = "cpu", "The same for arrays that are on a GPU, with bound='distance' and device='gpu', as in simplify. Only the faces around the holes to close pass through the host.");
+	m.def("decimate_piece", [](const VertArray& v, const FaceArray& f, const BoundArray& vertexMaxError, const py::object& locked, bool lock_boundary, const py::object& lock_boundary_mask, const std::string& bound, std::optional<BoundArray> vertexError, float min_angle, float max_normal_change, float max_step, bool whole_faces, float regularize, unsigned threads, bool close_holes, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const py::object& exclude, const py::object& only, const std::string& fill, unsigned min_component_faces, std::optional<float> min_component_area, const py::object& keep, std::optional<VertArray> referenceVertices, std::optional<FaceArray> referenceFaces, std::optional<BoundArray> referenceMaxError, bool return_info, const std::string& device) -> py::object { return RunPiece("decimate_piece", v, f, vertexMaxError, {.options = {.bound = bound, .lockBoundary = lock_boundary, .minAngle = min_angle, .maxNormalChange = max_normal_change, .maxStep = max_step, .wholeFaces = whole_faces, .regularize = regularize, .threads = threads, .closeHoles = close_holes, .maxHoleEdges = max_hole_edges, .maxPerimeter = max_perimeter, .maxDiameter = max_diameter, .fill = fill, .minComponentFaces = min_component_faces, .minComponentArea = min_component_area, .device = ParseDevice(device)}, .locked = locked, .lockBoundaryMask = lock_boundary_mask, .vertexError = vertexError, .exclude = MaskPerVertex(exclude, Rows(v), "exclude"), .only = MaskPerVertex(only, Rows(v), "only"), .keep = keep, .reference = {referenceVertices, referenceFaces, referenceMaxError}, .returnInfo = return_info}); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_max_error"), py::kw_only(), py::arg("locked") = py::none(), py::arg("lock_boundary") = false, py::arg("lock_boundary_mask") = py::none(), py::arg("bound") = "quadric", py::arg("vertex_error") = py::none(), py::arg("min_angle") = defaults.minAngle, py::arg("max_normal_change") = defaults.maxNormalChange, py::arg("max_step") = 0.f, py::arg("whole_faces") = false, py::arg("regularize") = defaults.regularize, py::arg("threads") = 0u, py::arg("close_holes") = true, py::arg("max_hole_edges") = kMaxHoleEdges, py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("exclude") = py::none(), py::arg("only") = py::none(), py::arg("fill") = "refine_fair", py::arg("min_component_faces") = 0u, py::arg("min_component_area") = py::none(), py::arg("keep") = py::none(), py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("return_info") = false, py::arg("device") = "cpu", "The post-process of one piece of a larger mesh (a tile) in one call: repair, close_holes, remove_small_components and the bounded simplify, in that order, with one connectivity build for the two middle stages. Returns (vertices, faces, vertex_max_error) like the bounded simplify.\n\nEvery per-vertex argument ([N], indexed by the input vertices) follows its vertices through the stages: vertex_max_error, vertex_error, locked and lock_boundary_mask as in simplify; exclude and only select the holes as in close_holes; keep holds a component as in remove_small_components. A vertex a hole fill adds takes the smallest positive bound of its hole's rim (locked when the rim has none) and no mask. The repair does not weld: coincident vertices stay separate, each with its own entries (weld a soup with repair() first). Holes: close_holes=False skips the stage; max_hole_edges (None = no edge limit, 0 closes nothing), max_perimeter, max_diameter and fill as in close_holes. Components: a component below every limit that is set (min_component_faces, min_component_area; 0 / None = not set) is removed; with none set the stage is skipped. bound, min_angle, max_normal_change, max_step, whole_faces, regularize and the reference arrays as in simplify (the fill of a hole closed here joins the reference); threads (0 = all) bounds the repair, the hole filling and the decimation. device='gpu' runs every stage on a GPU; only the faces around the holes to close come to the CPU.\n\nreturn_info=True returns (vertices, faces, info): info holds vertex_map and face_map (the input index of each output vertex and face as int64, -1 for an element a fill or the decimation created), vertex_max_error, vertex_error, max_error, holes_closed and components_removed.");
 
+	m.def("finish_seam", [](const OnGpu& v, const py::object& f, const py::object& vertexMaxError, const py::object& held, const std::string& bound, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const std::string& fill, float min_angle, float max_normal_change, float regularize, unsigned threads, const py::object& referenceVertices, const py::object& referenceFaces, const py::object& referenceMaxError, bool return_info, const std::string& device) -> py::object {
+		const py::none none;
+		GpuInput(held, "held", 0).Mask(GpuInput(v.array, "vertices", 3).Rows()); // refused by its own name
+		return Returned(RunPieceOnGpu("finish_seam", {.options = {.bound = bound, .minAngle = min_angle, .maxNormalChange = max_normal_change, .maxStep = 0.f, .wholeFaces = false, .regularize = regularize, .threads = threads, .maxHoleEdges = max_hole_edges, .maxPerimeter = max_perimeter, .maxDiameter = max_diameter, .fill = fill, .device = ParseDevice(device)}, .vertices = v, .faces = f, .vertexMaxError = vertexMaxError, .locked = held, .lockBoundaryMask = none, .exclude = held, .only = none, .keep = none, .referenceVertices = referenceVertices, .referenceFaces = referenceFaces, .referenceMaxError = referenceMaxError}), return_info); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_max_error"), py::kw_only(), py::arg("held") = py::none(), py::arg("bound") = "quadric", py::arg("max_hole_edges") = kMaxHoleEdges, py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("fill") = "refine_fair", py::arg("min_angle") = defaults.minAngle, py::arg("max_normal_change") = defaults.maxNormalChange, py::arg("regularize") = defaults.regularize, py::arg("threads") = 0u, py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("return_info") = false, py::arg("device") = "cpu", "The same for arrays that are on a GPU, as in decimate_piece.");
 	m.def("finish_seam", [](const VertArray& v, const FaceArray& f, const BoundArray& vertexMaxError, std::optional<BoundArray> vertexError, const py::object& held, const std::string& bound, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const std::string& fill, float min_angle, float max_normal_change, float max_step, bool whole_faces, float regularize, unsigned threads, std::optional<VertArray> referenceVertices, std::optional<FaceArray> referenceFaces, std::optional<BoundArray> referenceMaxError, bool return_info, const std::string& device) -> py::object {
-		// holes close where the whole rim is free, and the held vertices stay
-		const std::vector<uint8_t> heldMask = MaskPerVertex(held, Rows(v), "held");
-		std::vector<uint8_t> free(heldMask.size());
-		for (size_t i = 0; i < heldMask.size(); ++i)
-			free[i] = !heldMask[i];
-		return RunPiece("finish_seam", v, f, vertexMaxError, {.locked = held, .lockBoundaryMask = py::none(), .bound = bound, .vertexError = vertexError, .minAngle = min_angle, .maxNormalChange = max_normal_change, .maxStep = max_step, .wholeFaces = whole_faces, .regularize = regularize, .threads = threads, .maxHoleEdges = max_hole_edges, .maxPerimeter = max_perimeter, .maxDiameter = max_diameter, .only = std::move(free), .fill = fill, .keep = py::none(), .reference = {referenceVertices, referenceFaces, referenceMaxError}, .returnInfo = return_info, .device = ParseDevice(device)}); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_max_error"), py::kw_only(), py::arg("vertex_error") = py::none(), py::arg("held") = py::none(), py::arg("bound") = "quadric", py::arg("max_hole_edges") = 30u, py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("fill") = "refine_fair", py::arg("min_angle") = 5.f, py::arg("max_normal_change") = 75.f, py::arg("max_step") = 0.f, py::arg("whole_faces") = false, py::arg("regularize") = 1e-3f, py::arg("threads") = 0u, py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("return_info") = false, py::arg("device") = "cpu", "Finish the seam of pieces that were decimated with their shared cut locked: pass the strip of faces around the cut, welded along it, and the cut is decimated too. held ([N] boolean) marks the vertices the rest of the mesh hangs on (the strip's outline away from the cut): they stay where they are, and a hole is closed only if no rim vertex is held. vertex_max_error is the bound of each strip vertex. With bound='distance' pass the pieces' input around the cut as reference_vertices, reference_faces and reference_max_error (as in simplify), reaching past the strip by a few of its faces: the strip is measured against it, and the fill of a hole closed here joins it. With bound='quadric' pass as vertex_error what the pieces' own passes spent (the vertex_error their simplify returned). It never needs more than the strip: with return_info=True the vertex_map and face_map say which strip vertices and faces survived, to splice the result back. Hole limits and fill as in close_holes; bound, min_angle, max_normal_change, max_step, whole_faces and regularize as in simplify, threads and device as in decimate_piece. The strip is not welded here. Returns (vertices, faces, vertex_max_error), or (vertices, faces, info) as decimate_piece.");
+		// the held vertices stay, and so does a hole with one on its rim
+		std::vector<uint8_t> heldMask = MaskPerVertex(held, Rows(v), "held");
+		return RunPiece("finish_seam", v, f, vertexMaxError, {.options = {.bound = bound, .minAngle = min_angle, .maxNormalChange = max_normal_change, .maxStep = max_step, .wholeFaces = whole_faces, .regularize = regularize, .threads = threads, .maxHoleEdges = max_hole_edges, .maxPerimeter = max_perimeter, .maxDiameter = max_diameter, .fill = fill, .device = ParseDevice(device)}, .locked = held, .lockBoundaryMask = py::none(), .vertexError = vertexError, .exclude = std::move(heldMask), .keep = py::none(), .reference = {referenceVertices, referenceFaces, referenceMaxError}, .returnInfo = return_info}); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_max_error"), py::kw_only(), py::arg("vertex_error") = py::none(), py::arg("held") = py::none(), py::arg("bound") = "quadric", py::arg("max_hole_edges") = kMaxHoleEdges, py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("fill") = "refine_fair", py::arg("min_angle") = defaults.minAngle, py::arg("max_normal_change") = defaults.maxNormalChange, py::arg("max_step") = 0.f, py::arg("whole_faces") = false, py::arg("regularize") = defaults.regularize, py::arg("threads") = 0u, py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("return_info") = false, py::arg("device") = "cpu", "Finish the seam of pieces that were decimated with their shared cut locked: pass the strip of faces around the cut, welded along it, and the cut is decimated too. held ([N] boolean) marks the vertices the rest of the mesh hangs on (the strip's outline away from the cut): they stay where they are, and a hole is closed only if no rim vertex is held. vertex_max_error is the bound of each strip vertex. With bound='distance' pass the pieces' input around the cut as reference_vertices, reference_faces and reference_max_error (as in simplify), reaching past the strip by a few of its faces: the strip is measured against it, and the fill of a hole closed here joins it. With bound='quadric' pass as vertex_error what the pieces' own passes spent (the vertex_error their simplify returned). It never needs more than the strip: with return_info=True the vertex_map and face_map say which strip vertices and faces survived, to splice the result back. Hole limits and fill as in close_holes; bound, min_angle, max_normal_change, max_step, whole_faces and regularize as in simplify, threads and device as in decimate_piece. The strip is not welded here. Returns (vertices, faces, vertex_max_error), or (vertices, faces, info) as decimate_piece.");
 
 	m.def("subdivide_faces", [](const VertArray& v, const FaceArray& f, const py::array& selected, bool return_maps) {
 		Mesh mesh = MeshFromArrays(v, f);

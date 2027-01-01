@@ -18,6 +18,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   refused there. **Python:** `device="gpu"` in `simplify()`, `decimate_piece()` and
   `finish_seam()`, with or without the `reference_*` arrays, and `gpu_available()`;
   the published wheels are without it.
+- **A whole piece on a GPU, without the way through the host.** With
+  `SimplifyDevice::Gpu`, `Mesh::DecimatePiece` also repairs, closes holes and removes
+  small components there. `Mesh::DecimatePieceOnGpu` takes a mesh that is in the
+  memory of the GPU and returns the result there. **Python:** `simplify()`,
+  `decimate_piece()` and `finish_seam()` take arrays on the GPU (PyTorch, CuPy, anything with
+  `__dlpack__`) and return `GpuArray` objects for `from_dlpack`.
 
 ### Changed
 

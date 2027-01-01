@@ -49,7 +49,10 @@ segmentation → SLIM/ARAP flattening → uniform-density + skyline-packed textu
   rather than alias them (the exceptions are read-only views held for the duration
   of the call: the vertex / face arrays in `repair` and in a bounded or locked
   `simplify`, the float per-vertex arrays of `simplify`, `decimate_piece` and
-  `finish_seam`, and the reference arrays of those three); raise
+  `finish_seam`, and the reference arrays of those three). Arrays on a GPU
+  (`python/GpuArrays.h`) come in over DLPack, are all read in place, masks too, and are
+  never converted; what comes out is a new `GpuArray`. An overload for them takes what
+  the numpy one takes, with the same defaults, less what the GPU refuses. Raise
   `ValueError` where the C++ only warns and carries on or silently drops input; refuse
   input requiring topology repair when an argument is indexed by input vertex or
   face and cannot be carried through the repair (`RequireIndexStableBuild`:
