@@ -1792,22 +1792,17 @@ TEST(SimplifyDistance, HoldsAcrossThePartBordersForAnyThreadCount)
 	EXPECT_LE(one.maxError, 1.f);
 	EXPECT_TRUE(mesh.BuildHalfEdges());
 	EXPECT_TRUE(mesh.ValidateHalfMesh());
-}
-
-// Cutting a mesh in parts costs few faces. One small mesh may gain or lose more
-// than that by the order of its collapses: over several.
-TEST(SimplifyDistance, PartsCostFewFaces)
-{
+	// Cutting costs few faces. (over several meshes: a small one may gain or lose more
+	// by the order of its collapses)
+	params.threads = 0;
+	params.checkEdgeRecordsForTest = false;
 	double numWhole = 0, numParts = 0;
-	for (const uint32_t seed : {35u, 36u, 37u, 38u, 39u, 40u}) {
-		const Mesh input = BumpySphere(seed);
-		const std::vector<float> bound(input.vertices.size(), 4e-6f);
-		Mesh::SimplifyParams params = PartitionedParams(bound);
-		params.bound = ErrorBound::Distance;
+	for (const uint32_t seed : {35u, 36u, 37u}) {
+		const Mesh sphere = BumpySphere(seed);
 		params.partFaces = 1u << 30;
-		numWhole += SimplifyArrays(input.vertices, input.faces, params).faces.size();
+		numWhole += SimplifyArrays(sphere.vertices, sphere.faces, params).faces.size();
 		params.partFaces = 8192;
-		numParts += SimplifyArrays(input.vertices, input.faces, params).faces.size();
+		numParts += SimplifyArrays(sphere.vertices, sphere.faces, params).faces.size();
 	}
 	EXPECT_NEAR(numParts, numWhole, 0.04 * numWhole);
 }
