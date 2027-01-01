@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "Decimator.h"
+#include "DistanceReference.h"
 #include "MeshRemeshShared.h"
 #include "ParallelFor.h"
 #include "SurfaceGap.h"
@@ -388,6 +389,31 @@ TEST(InternalsTest, AVertexLeavesItsPlaceOnlyWithinTheTolerance)
 			inPlace = inPlace || (part.vertexId[v] == lifted && !part.moved[v] && part.vertices[v].z() == height);
 		EXPECT_EQ(inPlace, limited);
 	}
+}
+
+// Each edge of a reference is there once, with its faces, also where more than two
+// share it.
+TEST(InternalsTest, TheEdgesOfAReferenceAreThereOnce)
+{
+	Mesh mesh;
+	mesh.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}};
+	mesh.faces = {{0, 1, 2}, {1, 0, 3}, {0, 1, 4}}; // three at the edge 0-1
+	const std::vector<float> tolerance{5, 4, 3, 2, 1};
+	const halfmesh::detail::FacesAtVertices facesAt(mesh.vertices.size(), mesh.faces);
+	const halfmesh::detail::ReferenceEdges edges(mesh, tolerance, facesAt);
+	ASSERT_EQ(edges.Size(), 7u);
+	EXPECT_EQ(edges.At(0).size(), 4u);
+	EXPECT_EQ(edges.At(4).size(), 2u);
+	const uint32_t shared = edges.Find(1, 0);
+	EXPECT_EQ(shared, edges.Find(0, 1));
+	EXPECT_EQ(edges[shared].v[0], 0u);
+	EXPECT_EQ(edges[shared].v[1], 1u);
+	EXPECT_EQ(edges[shared].face[1], halfmesh::detail::ReferenceEdges::kMore);
+	EXPECT_EQ(std::min(edges[shared].faceToleranceSq[0], edges[shared].faceToleranceSq[1]), 1.f);
+	const halfmesh::detail::ReferenceEdges::Edge& open = edges[edges.Find(3, 1)];
+	EXPECT_EQ(open.face[0], 1u);
+	EXPECT_EQ(open.face[1], math::NO_ID);
+	EXPECT_EQ(open.faceToleranceSq[0], 2.f);
 }
 
 // A part that comes with a reference and no record of how it lies against it

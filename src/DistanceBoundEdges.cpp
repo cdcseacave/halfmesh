@@ -29,44 +29,12 @@ static constexpr float kSameGap = 1.0001f;
 // halvings that find how far along an edge a face holds it
 static constexpr int kReachSteps = 24;
 
-// Whether a reference edge lies within the tolerance of the faces after the
-// collapse: null when not. An end keeps its own tolerance; a point inside the
-// edge takes the smaller of the two, which is no more than what lies between
-// them. Asked once per candidate and edge.
-const DistanceBound::Cut* DistanceBound::EdgeCovered(uint32_t ra, uint32_t rb)
-{
-	const uint64_t key = EdgeKey(ra, rb);
-	size_t place = (key * 0x9E3779B97F4A7C15ull) >> (64 - kCutBits);
-	Cut* cut = nullptr;
-	for (unsigned probe = 0; probe < 8; ++probe, place = (place + 1) & ((size_t(1) << kCutBits) - 1)) {
-		if (cuts[place].check != checkId) {
-			cut = &cuts[place];
-			break;
-		}
-		if (cuts[place].key == key)
-			return cuts[place].covered ? &cuts[place] : nullptr;
-	}
-	if (!cut)
-		cut = &spare;
-	cut->check = checkId;
-	cut->key = key;
-	cut->count = 0;
-	cut->atSurvivor = -1;
-	LowerTo(measured.least, std::min(reference.tolerance[ra], reference.tolerance[rb]));
-	between.clear();
-	cut->covered = Changed(ra) || Changed(rb) ? EdgeWithin(ra, rb, *cut) : ThroughWithin(ra, rb, *cut);
-	if (!cut->covered)
-		return nullptr;
-	for (const uint32_t slot : between)
-		passes.push_back({slot, ra, rb});
-	return cut;
-}
-
-// an edge with an end that changed hands
+// An edge from `ra`, which changed hands. An end keeps its own tolerance; a point
+// inside the edge takes the smaller of the two, which is no more than what lies
+// between them.
 bool DistanceBound::EdgeWithin(uint32_t ra, uint32_t rb, Cut& cut)
 {
-	if (!Changed(ra))
-		std::swap(ra, rb);
+	between.clear();
 	FanFace& faceA = fan[tentative[ra]];
 	if (!Changed(rb))
 		return EdgeWalk(ra, rb, cut, faceA);

@@ -211,51 +211,54 @@ bool DistanceBound::HoldVertices(const Collapse& collapse)
 	return true;
 }
 
-// Reference to part, the edges: those at a vertex that changed hands, unless one
-// face holds both ends, and those on record at a face that changes. Where an
-// edge was found this close to a new edge, the point of the new edge there is as
-// close to the triangles of the edge: noted for the other direction.
+// Reference to part, the edges, each once: those at a vertex that changed hands,
+// unless one face holds both ends, and those on record at a face that changes.
+// Where an edge was found this close to a new edge, the point of the new edge there
+// is as close to the triangles of the edge: noted for the other direction.
 bool DistanceBound::HoldEdges()
 {
 	seen.clear();
 	crossings.clear();
 	for (const Point& point : points)
-		for (const uint32_t face : reference.facesAt[point.ref]) {
-			const Face& corners = reference.mesh.faces[face];
-			const bool held[3] = {Changed(corners[0]), Changed(corners[1]), Changed(corners[2])};
-			// each triangle once, at its first such corner
-			if (corners[held[0] ? 0 : held[1] ? 1
-			                                  : 2]
-			    != point.ref)
+		for (const auto [number, other] : reference.edges.At(point.ref)) {
+			// (one with both ends in new hands is taken at its lower)
+			if (Changed(other) && (other < point.ref || tentative[other] == point.owner))
 				continue;
-			if (held[0] && held[1] && held[2] && tentative[corners[0]] == tentative[corners[1]] && tentative[corners[1]] == tentative[corners[2]])
-				continue;
-			const float toleranceSq = reference.ToleranceSq(face);
-			LowerTo(measured.least, toleranceSq);
-			for (int c = 0; c < 3; ++c) {
-				const int next = (c + 1) % 3;
-				if (!held[c] && !held[next])
-					continue;
-				if (held[c] && held[next] && tentative[corners[c]] == tentative[corners[next]])
-					continue;
-				const Cut* cut = EdgeCovered(corners[c], corners[next]);
-				if (!cut)
-					return false;
-				NoteCut(*cut, face, toleranceSq);
-			}
+			Cut cut;
+			if (!EdgeWithin(point.ref, other, cut))
+				return false;
+			KeepBetween(point.ref, other);
+			reference.EachFace(reference.edges[number], [&](uint32_t face, float toleranceSq) { NoteCut(cut, face, toleranceSq); });
 		}
+	recorded.clear();
 	for (const FanFace& entry : fan)
 		for (const EdgeLists::Edge& edge : through[entry.slot])
-			// (one with an end that changed hands was taken above)
-			if (!Changed(edge.ra) && !Changed(edge.rb) && !EdgeCovered(edge.ra, edge.rb))
-				return false;
+			if (!Changed(edge.ra) && !Changed(edge.rb))
+				recorded.emplace_back(edge.ra, edge.rb);
+	std::sort(recorded.begin(), recorded.end());
+	recorded.erase(std::unique(recorded.begin(), recorded.end()), recorded.end());
+	for (const auto& [ra, rb] : recorded) {
+		Cut cut;
+		if (!ThroughWithin(ra, rb, cut))
+			return false;
+		LowerTo(measured.least, std::min(reference.tolerance[ra], reference.tolerance[rb]));
+		KeepBetween(ra, rb);
+	}
 	return true;
+}
+
+// the faces the last edge passes over between its ends have it on record
+void DistanceBound::KeepBetween(uint32_t ra, uint32_t rb)
+{
+	for (const uint32_t slot : between)
+		passes.push_back({slot, ra, rb});
 }
 
 // What the cuts of a side of a reference triangle say of the new edges, where
 // it holds for the tolerance of the triangle, the smallest of its three.
 void DistanceBound::NoteCut(const Cut& cut, uint32_t face, float toleranceSq)
 {
+	LowerTo(measured.least, toleranceSq);
 	for (unsigned i = 0; i < cut.count; ++i)
 		if (cut.gap[i] * cut.gap[i] <= toleranceSq) {
 			if (cut.along[i] <= 0)

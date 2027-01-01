@@ -69,7 +69,7 @@ struct DistanceBound::Adoption
 		uint32_t edge; // of the part: its even half-edge, which `along` runs with
 		Type along;
 		float gap;
-		uint32_t face[2]; // of the reference; NO_ID: none on that side
+		uint32_t reference; // the reference edge
 	};
 	std::vector<Passing> passings; // in the order of the edges and along them
 
@@ -218,25 +218,21 @@ void DistanceBound::MeasureVertices(Adoption& run)
 void DistanceBound::AdoptEdges(Adoption& run)
 {
 	WalkNotes notes;
-	for (uint32_t face = 0; face < reference.mesh.faces.size(); ++face)
-		for (int c = 0; c < 3; ++c) {
-			uint32_t ra = reference.mesh.faces[face][c], rb = reference.mesh.faces[face][(c + 1) % 3];
-			if (holder[ra] == kOutside || holder[rb] == kOutside || !reference.IsFirstSide(face, c))
-				continue;
-			// from a face that holds an end
-			if (holder[ra] & kOnVertex)
-				std::swap(ra, rb);
-			const bool followed = FollowOnce(ra, rb, notes);
-			if (!notes.steps.empty()) {
-				const uint32_t opposite = reference.Opposite(face, c);
-				for (const Crossed& step : notes.steps)
-					run.passings.push_back({step.edge >> 1, step.edge & 1 ? Type(1) - step.along : step.along, step.gap, {face, opposite}});
-			}
-			if (!followed && !HoldInPieces(run.surface, ra, rb)) {
-				run.Blame(ra);
-				run.Blame(rb);
-			}
+	for (uint32_t number = 0; number < reference.edges.Size(); ++number) {
+		uint32_t ra = reference.edges[number].v[0], rb = reference.edges[number].v[1];
+		if (holder[ra] == kOutside || holder[rb] == kOutside)
+			continue;
+		// from a face that holds an end
+		if (holder[ra] & kOnVertex)
+			std::swap(ra, rb);
+		const bool followed = FollowOnce(ra, rb, notes);
+		for (const Crossed& step : notes.steps)
+			run.passings.push_back({step.edge >> 1, step.edge & 1 ? Type(1) - step.along : step.along, step.gap, number});
+		if (!followed && !HoldInPieces(run.surface, ra, rb)) {
+			run.Blame(ra);
+			run.Blame(rb);
 		}
+	}
 	std::sort(run.passings.begin(), run.passings.end(), [](const Adoption::Passing& a, const Adoption::Passing& b) { return a.edge != b.edge ? a.edge < b.edge : a.along < b.along; });
 }
 
@@ -516,13 +512,10 @@ bool DistanceBound::MeasureEdge(const Adoption& run, HIndex edge, Measure& measu
 	while (at != run.passings.end() && at->edge == key) {
 		Stop stop(at->along);
 		for (; at != run.passings.end() && at->edge == key && at->along == stop.along; ++at)
-			for (const uint32_t face : at->face) {
-				if (face == math::NO_ID)
-					continue;
-				const float toleranceSq = reference.ToleranceSq(face);
+			reference.EachFace(reference.edges[at->reference], [&](uint32_t face, float toleranceSq) {
 				if (at->gap * at->gap <= toleranceSq)
 					stop.Add({at->gap, face, toleranceSq});
-			}
+			});
 		if (stop.count == 0)
 			continue;
 		if (!Reach(stop, false))
@@ -621,34 +614,31 @@ void DistanceBound::RecordEdges(OutlineExits& exits)
 	measured.ratio = part.maxRatio;
 	PartSurface surface;
 	WalkNotes notes;
-	for (uint32_t face = 0; face < reference.mesh.faces.size(); ++face)
-		for (int c = 0; c < 3; ++c) {
-			uint32_t ra = reference.mesh.faces[face][c], rb = reference.mesh.faces[face][(c + 1) % 3];
-			if (!reference.IsFirstSide(face, c))
+	for (uint32_t number = 0; number < reference.edges.Size(); ++number) {
+		uint32_t ra = reference.edges[number].v[0], rb = reference.edges[number].v[1];
+		// from an end the part holds, a face before a vertex
+		if (holder[ra] == kOutside || ((holder[ra] & kOnVertex) && !(holder[rb] & kOnVertex)))
+			std::swap(ra, rb);
+		// Any walk within the tolerance shows that an edge is, but not how
+		// near it is, which is reported: it is asked to be as near as
+		// something is known to be far already. One that is not is held in
+		// pieces, each by the face nearest to it, and only asked where it
+		// leaves.
+		notes.share = std::clamp(measured.ratio, kLeastShare, 1.f);
+		if (holder[ra] == kOutside || !FollowOnce(ra, rb, notes)) {
+			RecordPieces(surface, ra, rb);
+			if (holder[ra] == kOutside || holder[rb] != kOutside)
 				continue;
-			// from an end the part holds, a face before a vertex
-			if (holder[ra] == kOutside || ((holder[ra] & kOnVertex) && !(holder[rb] & kOnVertex)))
-				std::swap(ra, rb);
-			// Any walk within the tolerance shows that an edge is, but not how
-			// near it is, which is reported: it is asked to be as near as
-			// something is known to be far already. One that is not is held in
-			// pieces, each by the face nearest to it, and only asked where it
-			// leaves.
-			notes.share = std::clamp(measured.ratio, kLeastShare, 1.f);
-			if (holder[ra] == kOutside || !FollowOnce(ra, rb, notes)) {
-				RecordPieces(surface, ra, rb);
-				if (holder[ra] == kOutside || holder[rb] != kOutside)
-					continue;
-				const Measure before = measured;
-				notes.share = 1;
-				if (!Follow(ra, rb, notes))
-					notes.exit = kNoExit;
-				measured = before;
-				beyond.clear();
-			}
-			if (notes.exit != kNoExit)
-				exits.emplace(EdgeKey(part.RefName(ra), part.RefName(rb)), notes.exit);
+			const Measure before = measured;
+			notes.share = 1;
+			if (!Follow(ra, rb, notes))
+				notes.exit = kNoExit;
+			measured = before;
+			beyond.clear();
 		}
+		if (notes.exit != kNoExit)
+			exits.emplace(EdgeKey(part.RefName(ra), part.RefName(rb)), notes.exit);
+	}
 	RaiseTo(part.maxRatio, measured.ratio);
 }
 

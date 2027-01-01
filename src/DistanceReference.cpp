@@ -77,9 +77,58 @@ void FacesAcross(const Mesh& mesh, const FacesAtVertices& facesAt, std::vector<u
 
 } // namespace
 
+ReferenceEdges::ReferenceEdges(const Mesh& mesh, const std::vector<float>& tolerance, const FacesAtVertices& facesAt) :
+    start(mesh.vertices.size() + 1, 0)
+{
+	const uint32_t numVertices = static_cast<uint32_t>(mesh.vertices.size());
+	edges.reserve(mesh.faces.size() * 3 / 2 + mesh.faces.size() / 16);
+	std::vector<uint32_t> found(numVertices, 0); // of the last edge to each vertex, its number and one
+	for (uint32_t r = 0; r < numVertices; ++r) {
+		const uint32_t first = Size();
+		for (const uint32_t face : facesAt[r]) {
+			const Face& corners = mesh.faces[face];
+			const float toleranceSq = std::min({tolerance[corners[0]], tolerance[corners[1]], tolerance[corners[2]]});
+			for (int c = 0; c < 3; ++c) {
+				const uint32_t other = corners[c];
+				if (other <= r)
+					continue;
+				if (found[other] <= first) {
+					edges.push_back({{r, other}, {face, math::NO_ID}, {toleranceSq, std::numeric_limits<float>::max()}});
+					found[other] = Size();
+					++start[r + 1];
+					++start[other + 1];
+					continue;
+				}
+				Edge& edge = edges[found[other] - 1];
+				edge.face[1] = edge.face[1] == math::NO_ID ? face : kMore;
+				edge.faceToleranceSq[1] = std::min(edge.faceToleranceSq[1], toleranceSq);
+			}
+		}
+	}
+	std::partial_sum(start.begin(), start.end(), start.begin());
+	spokes.resize(start[numVertices]);
+	std::vector<uint32_t> next(start.begin(), start.end() - 1);
+	for (uint32_t number = 0; number < edges.size(); ++number) {
+		const auto [lower, upper] = edges[number].v;
+		spokes[next[lower]++] = {number, upper};
+		spokes[next[upper]++] = {number, lower};
+	}
+}
+
+uint32_t ReferenceEdges::Find(uint32_t ra, uint32_t rb) const
+{
+	if (At(rb).size() < At(ra).size())
+		std::swap(ra, rb);
+	for (const Spoke& spoke : At(ra))
+		if (spoke.other == rb)
+			return spoke.edge;
+	ASSERT(false);
+	return math::NO_ID;
+}
+
 // (few queries for each face: the tree that is quick to build)
 ReferenceSurface::ReferenceSurface(Mesh surface, const std::vector<float>& tolerance, const FacesAtVertices& facesAt, bool wholeFaces) :
-    mesh(std::move(surface)), tolerance(tolerance), facesAt(facesAt), tree(mesh, 4u, TriangleBVH::Split::Morton)
+    mesh(std::move(surface)), tolerance(tolerance), facesAt(facesAt), edges(mesh, tolerance, facesAt), tree(mesh, 4u, TriangleBVH::Split::Morton)
 {
 	MeasureScale(mesh, tolerance, shortest, reach, smallest);
 	if (wholeFaces)
@@ -107,17 +156,6 @@ const ReferenceSurface& DistanceReference::Own(DecimatorPart& part)
 	}
 	ownFacesAt = FacesAtVertices(mesh.vertices.size(), mesh.faces);
 	return own.emplace(std::move(mesh), part.refTolerance, ownFacesAt, part.options.wholeFaces);
-}
-
-uint32_t DistanceReference::Opposite(uint32_t face, int c) const
-{
-	const uint32_t head = mesh.faces[face][c], tail = mesh.faces[face][(c + 1) % 3];
-	for (const uint32_t beside : facesAt[head]) {
-		const Face& other = mesh.faces[beside];
-		if ((other[0] == tail && other[1] == head) || (other[1] == tail && other[2] == head) || (other[2] == tail && other[0] == head))
-			return beside;
-	}
-	return math::NO_ID;
 }
 
 bool DistanceReference::OnOpenEdge(uint32_t r) const

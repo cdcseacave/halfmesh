@@ -108,8 +108,6 @@ class DistanceBound
 	// one new edge is cut no more often than this, and so are one new face and one
 	// span of a reference edge
 	static constexpr unsigned kMostCuts = 512;
-	// places for the reference edges of one candidate, as a bit count
-	static constexpr unsigned kCutBits = 10;
 	// new edges one reference edge is noted to cross
 	static constexpr unsigned kMostCrossings = 3;
 	// reference faces known at one point of a new edge
@@ -207,19 +205,15 @@ class DistanceBound
 				hit[count++] = one;
 		}
 	};
-	// What is known of a reference edge for the candidate: whether it is
-	// covered, and when one point of it was found within the tolerance of a
-	// new edge, that edge, how far along it from the survivor, and how close.
+	// Where a reference edge was found within the tolerance of new edges: which,
+	// how far along each from the survivor, and how close.
 	struct Cut
 	{
-		uint32_t check{0};
-		uint64_t key;
-		bool covered;
-		uint8_t count;
+		uint8_t count{0};
 		uint32_t spoke[kMostCrossings];
 		Type along[kMostCrossings];
 		float gap[kMostCrossings];
-		float atSurvivor; // how close the edge passes the survivor when a cut is there, else below zero
+		float atSurvivor{-1}; // how close the edge passes the survivor when a cut is there, else below zero
 		void Cross(uint32_t onSpoke, Type at, float by)
 		{
 			if (count < kMostCrossings) {
@@ -314,6 +308,7 @@ class DistanceBound
 	bool HoldVertices(const Collapse& collapse);
 	bool HoldEdges();
 	void NoteCut(const Cut& cut, uint32_t face, float toleranceSq);
+	void KeepBetween(uint32_t ra, uint32_t rb);
 	bool CertifySpokes(const Collapse& collapse);
 	bool CertifySurvivor(const Collapse& collapse);
 	bool CertifySpoke(uint32_t spoke, const Stop& first);
@@ -328,7 +323,6 @@ class DistanceBound
 	bool VertexHit(VIndex v, Hit& hit, Measure& measure);
 
 	// DistanceBoundEdges.cpp
-	const Cut* EdgeCovered(uint32_t ra, uint32_t rb);
 	bool EdgeWithin(uint32_t ra, uint32_t rb, Cut& cut);
 	bool ThroughWithin(uint32_t ra, uint32_t rb, Cut& cut);
 	bool WalkFromHolder(uint32_t ra, uint32_t rb, Cut& cut, WalkNotes* notes = nullptr);
@@ -516,8 +510,7 @@ class DistanceBound
 	std::vector<Hit> seen; // reference faces found next to the survivor
 	std::vector<Crossing> crossings;
 	std::vector<uint32_t> spokeHead, stops; // the crossings of each new edge as a list, and of one in order
-	std::vector<Cut> cuts{size_t(1) << kCutBits}; // a hash table, the entries of this candidate by their stamp
-	Cut spare;
+	std::vector<std::pair<uint32_t, uint32_t>> recorded; // the reference edges on record at the fan, in their order
 	std::vector<Passed> passes;
 	std::vector<Beyond> beyond;
 	// Of the candidate, or of all the setup measures. The largest distance is of
