@@ -351,6 +351,10 @@ if(HALFMESH_CUDA)
 	target_compile_definitions(halfmesh PRIVATE HALFMESH_CUDA)
 	set_target_properties(halfmesh PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Static CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 	target_compile_options(halfmesh PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)
+	if(MSVC)
+		# the headers of newer toolkits refuse the traditional preprocessor
+		target_compile_options(halfmesh PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>)
+	endif()
 	# by name, so that a project without CUDA of its own can link the installed library
 	find_package(CUDAToolkit REQUIRED)
 	target_link_libraries(halfmesh PRIVATE CUDA::cudart_static)

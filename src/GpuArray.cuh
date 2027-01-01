@@ -88,7 +88,7 @@ class Array
 {
 	public:
 	Array() = default;
-	explicit Array(size_t size) { Resize(size); }
+	explicit Array(size_t count) { Resize(count); }
 	Array(const Array&) = delete;
 	Array& operator=(const Array&) = delete;
 	~Array() { Pool::Free(data); }

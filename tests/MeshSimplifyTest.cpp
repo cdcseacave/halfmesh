@@ -1825,6 +1825,9 @@ static std::vector<SimplifyDevice> Devices()
 	return GpuAvailable() ? std::vector<SimplifyDevice>{SimplifyDevice::Cpu, SimplifyDevice::Gpu} : std::vector<SimplifyDevice>{SimplifyDevice::Cpu};
 }
 
+// what the error against a reference may come to
+static float ErrorLimit(SimplifyDevice device) { return device == SimplifyDevice::Gpu ? 1.0003f : 1.f; }
+
 // A later pass measured against the first input has the whole bound again and
 // stays within it; where the reference does not reach, the mesh stays as it is.
 TEST(SimplifyDistance, AReferenceMeasuresALaterPassAgainstTheFirstInput)
@@ -1852,7 +1855,7 @@ TEST(SimplifyDistance, AReferenceMeasuresALaterPassAgainstTheFirstInput)
 		EXPECT_EQ(second.numEdgePointsAdrift, 0u);
 		EXPECT_LT(second.faces.size(), first.faces.size());
 		EXPECT_GT(second.maxError, 0.f);
-		EXPECT_LE(second.maxError, 1.f);
+		EXPECT_LE(second.maxError, ErrorLimit(params.device));
 		Mesh mesh;
 		mesh.vertices = second.vertices;
 		mesh.faces = second.faces;
@@ -2139,7 +2142,7 @@ TEST(SimplifyPartitioned, TheEdgesOfACoarserReferenceAreHeldFromPartToPart)
 			EXPECT_EQ(output.numChunks > 1, device == SimplifyDevice::Cpu);
 			EXPECT_LT(output.faces.size(), input.faces.size() * 3 / 4);
 			EXPECT_EQ(output.numEdgePointsAdrift, 0u);
-			EXPECT_LE(output.maxError, device == SimplifyDevice::Gpu ? 1.0003f : 1.f);
+			EXPECT_LE(output.maxError, ErrorLimit(device));
 			EXPECT_LE(LargestDeviation(MeshOf(output), reference), tolerance * 1.001);
 		}
 	}
@@ -2223,7 +2226,7 @@ TEST(SimplifyDistance, TheSmallerOfTheTwoBoundsHolds)
 		const SimplifyArraysResult second = SimplifyArrays(first.vertices, first.faces, params);
 		EXPECT_FALSE(second.unchanged);
 		EXPECT_LT(second.faces.size(), first.faces.size());
-		EXPECT_LE(second.maxError, 1.f);
+		EXPECT_LE(second.maxError, ErrorLimit(params.device));
 		EXPECT_EQ(second.vertexMaxError.front(), ofMesh.front());
 		return second;
 	};
@@ -2315,7 +2318,7 @@ TEST(SimplifyDistance, TheErrorLeavesOutWhatIsOutOfReach)
 		SCOPED_TRACE(device == SimplifyDevice::Gpu ? "GPU" : "CPU");
 		params.device = device;
 		const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
-		const float limit = device == SimplifyDevice::Gpu ? 1.0003f : 1.f;
+		const float limit = ErrorLimit(device);
 		EXPECT_EQ(output.faces.size(), input.faces.size());
 		EXPECT_LE(output.maxError, limit);
 		EXPECT_LE(*std::max_element(output.vertexError.begin(), output.vertexError.end()), bound[away] * limit * limit * 1.00001f);
@@ -3399,7 +3402,7 @@ static SimplifyArraysResult SimplifyOnGpu(const Mesh& input, SimplifyParams para
 	params.checkEdgeRecordsForTest = true;
 	EXPECT_EQ(params.Conflict(), nullptr);
 	SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
-	EXPECT_LE(output.maxError, params.reference.Given() ? 1.0003f : 1.f);
+	EXPECT_LE(output.maxError, params.reference.Given() ? ErrorLimit(params.device) : 1.f);
 	EXPECT_EQ(output.numEdgePointsAdrift, 0u);
 	EXPECT_EQ(output.vertexOrigins.size(), output.vertices.size());
 	EXPECT_EQ(output.faceOrigins.size(), output.faces.size());

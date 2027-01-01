@@ -165,14 +165,14 @@ void GivenReference::Load(Scratch& scratch, const DecimateInput& input, const Su
 			*furthest = kShareOfGiven * sqrtf(__uint_as_float(extent[6]));
 		});
 		reach = most.At(0);
-		const float far = reach * 1.01f;
+		const float margin = reach * 1.01f;
 		Select(scratch, input.numRefFaces, kept, [=] __device__(uint32_t f) {
 			if (!IsSurface(f))
 				return false;
 			Box around;
 			for (int c = 0; c < 3; ++c)
 				around.Add(At(given[3 * f + c]));
-			return around.Near(*box, far);
+			return around.Near(*box, margin);
 		});
 		Take();
 	}

@@ -135,11 +135,11 @@ bool Decimation::Load()
 		now.mesh.twin[h] = from.twin[h];
 		now.cost[h] = kNever;
 	});
-	const bool given = options.numRefFaces > 0;
+	const bool against = options.numRefFaces > 0;
 	ForEach(numVertices, [=] __device__(uint32_t v) {
 		now.dirty[v] = 1;
 		now.next[v] = now.merged[v] = 0;
-		if (!given)
+		if (!against)
 			now.home[v] = now.mesh.leaving[v] / 3;
 		else if (now.home[v] == kNone)
 			now.at[v].w = 0; // what the reference does not reach stays
@@ -148,7 +148,7 @@ bool Decimation::Load()
 		now.faceOrigin[f] = f;
 		now.owner[f] = kNone;
 	});
-	if (given) {
+	if (against) {
 		surface.vertex.Free();
 		surface.twin.Free();
 		return true;
@@ -694,14 +694,14 @@ void Decimation::Compact()
 		const uint32_t faces = Select(scratch, numFaces, faceIds, [=] __device__(uint32_t f) { return was.vertex[3 * f] != kNone; });
 		const uint32_t vertices = Select(scratch, numVertices, vertexIds, [=] __device__(uint32_t v) { return was.leaving[v] != kNone; });
 		sideIds.Resize(3 * size_t(faces));
-		const uint32_t *face = faceIds.Data(), *vertex = vertexIds.Data();
+		const uint32_t *oldFace = faceIds.Data(), *oldVertex = vertexIds.Data();
 		uint32_t* side = sideIds.Data();
 		ForEach(faces, [=] __device__(uint32_t f) {
-			toFace[face[f]] = f;
+			toFace[oldFace[f]] = f;
 			for (int c = 0; c < 3; ++c)
-				side[3 * f + c] = 3 * face[f] + c;
+				side[3 * f + c] = 3 * oldFace[f] + c;
 		});
-		ForEach(vertices, [=] __device__(uint32_t v) { toVertex[vertex[v]] = v; });
+		ForEach(vertices, [=] __device__(uint32_t v) { toVertex[oldVertex[v]] = v; });
 		numFaces = numLive = faces;
 		numVertices = vertices;
 	}
