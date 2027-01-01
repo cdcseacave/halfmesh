@@ -6,9 +6,10 @@
 function(halfmesh_set_warnings target)
 	if(MSVC)
 		target_compile_options(${target} PRIVATE
-			/W4       # Warning level 4
-			/wd4100   # Suppress: unreferenced formal parameter
-			/wd4127   # Suppress: conditional expression is constant
+			# (nvcc hands the GNU spellings on to its host compiler, but not these)
+			$<$<COMPILE_LANGUAGE:CXX>:/W4>       # Warning level 4
+			$<$<COMPILE_LANGUAGE:CXX>:/wd4100>   # Suppress: unreferenced formal parameter
+			$<$<COMPILE_LANGUAGE:CXX>:/wd4127>   # Suppress: conditional expression is constant
 		)
 	else()
 		# -Wall -Wextra catch the valuable warnings. -Wpedantic is intentionally

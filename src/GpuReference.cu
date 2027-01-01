@@ -42,12 +42,14 @@ __device__ void EachStretch(const Reference& input, const TreeView& mesh, uint32
 	uint32_t face = kNone; // that holds the piece being made
 	float from = 0, reach = 0; // where it begins, and how far the face holds
 	bool goesOn = false;
-	while (true) { // (each time further by more than kSlack)
+	while (true) { // (each time further)
+		// (along a very long edge the faces are shorter than kSlack, but no step is finer than the floats there)
+		const float slack = fminf(kSlack, fmaxf(end, 4 * FLT_EPSILON * reach));
 		Box here;
 		here.Add(p + d * reach);
-		here.Add(p + d * (reach + kSlack));
+		here.Add(p + d * (reach + slack));
 		uint32_t best = kNone, later = kNone;
-		float furthest = face == kNone ? reach : reach + kSlack, begins = 0, start = FLT_MAX;
+		float furthest = face == kNone ? reach : reach + slack, begins = 0, start = FLT_MAX;
 		const auto SpanOf = [&](uint32_t other) {
 			float3 corner[3];
 			mesh.Corners(other, corner);
@@ -55,7 +57,7 @@ __device__ void EachStretch(const Reference& input, const TreeView& mesh, uint32
 		};
 		mesh.Each([&](const Box& box) { return box.Near(here, around); }, [&](uint32_t other) {
 			const Span span = SpanOf(other);
-			if (!span.Empty() && span.from <= reach + kSlack && (span.to > furthest || (span.to == furthest && other < best))) {
+			if (!span.Empty() && span.from <= reach + slack && (span.to > furthest || (span.to == furthest && other < best))) {
 				best = other;
 				furthest = span.to;
 				begins = span.from;
@@ -63,7 +65,7 @@ __device__ void EachStretch(const Reference& input, const TreeView& mesh, uint32
 		if (best == kNone)
 			mesh.Each([&](const Box& box) { return box.Enters(p, d, around, reach, fminf(start, 1.f)); }, [&](uint32_t other) {
 				const Span span = SpanOf(other);
-				if (!span.Empty() && span.from > reach + kSlack && (span.from < start || (span.from == start && other < later))) {
+				if (!span.Empty() && span.from > reach + slack && (span.from < start || (span.from == start && other < later))) {
 					later = other;
 					start = span.from;
 				} });
@@ -88,7 +90,7 @@ __device__ void EachStretch(const Reference& input, const TreeView& mesh, uint32
 			// (how far it holds comes with the next look)
 			reach = fmaxf(SpanOf(face).to, from);
 		}
-		if (reach >= 1 - kSlack) {
+		if (reach >= 1 - slack) {
 			onPiece(face, from, 1.f, goesOn);
 			return;
 		}

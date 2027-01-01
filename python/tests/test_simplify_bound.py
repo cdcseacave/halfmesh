@@ -349,3 +349,11 @@ def test_what_the_gpu_cannot_do_is_rejected(call, kwargs):
     bound = np.full(len(v), 1e-5, np.float32)
     with pytest.raises(ValueError, match="device|GPU"):
         call(v, f, vertex_max_error=bound, **{"bound": "distance", "device": "gpu", **kwargs})
+
+
+@pytest.mark.parametrize("device", ["gpu", "tpu"])
+@pytest.mark.parametrize("lock", [False, True])
+def test_a_device_is_checked_without_a_bound_too(device, lock):
+    v, f = _wavy_grid(8)
+    with pytest.raises(ValueError, match="device"):
+        hm.simplify(v, f, target=0.5, lock_boundary=lock, device=device)

@@ -9,51 +9,84 @@
 
 #include "GpuSurface.cuh"
 
+#include <bit>
+
 namespace halfmesh {
 namespace gpu {
 
-// (they meet when all are sorted by their two vertices)
-bool Pair(Scratch& scratch, size_t numVertices, size_t numFaces, const Connectivity& mesh)
+namespace {
+// Pairs these half-edges among themselves; `sides` is left sorted by their two vertices,
+// where the two of an edge meet. Returns whether none of their faces is there twice.
+bool PairSides(Scratch& scratch, size_t numVertices, const Connectivity& mesh, Array<uint32_t>& sides)
 {
-	const size_t numHalfEdges = 3 * numFaces;
-	Array<unsigned long long> keys(numHalfEdges);
-	Array<uint32_t> order(numHalfEdges), faults(1);
-	int bits = 1;
-	while ((numVertices >> bits) != 0)
-		++bits;
-	uint32_t* fault = faults.Data();
+	const size_t size = sides.Size();
+	const int bits = std::bit_width(numVertices);
+	Array<unsigned long long> keys(size);
 	{
 		unsigned long long* key = keys.Data();
-		uint32_t* by = order.Data();
-		ForEach(1, [=] __device__(uint32_t) { *fault = 0; });
-		ForEach(numHalfEdges, [=] __device__(uint32_t h) {
-			const unsigned long long a = mesh.vertex[h], b = mesh.Head(h);
-			key[h] = a < b ? a << bits | b : b << bits | a;
-			by[h] = h;
-			mesh.twin[h] = kNone;
-			if (a == b)
+		const uint32_t* side = sides.Data();
+		ForEach(size, [=] __device__(uint32_t i) {
+			const unsigned long long a = mesh.vertex[side[i]], b = mesh.Head(side[i]);
+			key[i] = a < b ? a << bits | b : b << bits | a;
+		});
+	}
+	SortPairs(scratch, keys, sides, 2 * bits);
+	const unsigned long long* key = keys.Data();
+	const uint32_t* side = sides.Data();
+	const auto Starts = [=] __device__(uint32_t i) { return i == 0 || key[i - 1] != key[i]; };
+	const auto Ends = [=] __device__(uint32_t i) { return i + 1 == size || key[i + 1] != key[i]; };
+	// the first of an edge with two
+	const auto IsPair = [=] __device__(uint32_t i) { return Starts(i) && !Ends(i) && Ends(i + 1); };
+	Array<uint32_t> faults(1);
+	uint32_t* fault = faults.Data();
+	ForEach(1, [=] __device__(uint32_t) { *fault = 0; });
+	ForEach(size, [=] __device__(uint32_t i) {
+		if (!IsPair(i))
+			return;
+		const uint32_t h = side[i], other = side[i + 1];
+		if (mesh.Third(h) == mesh.Third(other))
+			*fault = 1;
+		if (mesh.vertex[h] != mesh.vertex[other]) {
+			mesh.twin[h] = other;
+			mesh.twin[other] = h;
+		}
+	});
+	// of an edge with more, the same face twice is next to itself by the third vertex
+	Array<uint32_t> among;
+	const size_t numMore = Select(scratch, size, among, [=] __device__(uint32_t i) { return !(Starts(i) && Ends(i)) && !IsPair(i) && !(i > 0 && IsPair(i - 1)); });
+	if (numMore > 0) {
+		Array<unsigned long long> thirds(numMore);
+		unsigned long long* third = thirds.Data();
+		uint32_t* place = among.Data();
+		ForEach(numMore, [=] __device__(uint32_t i) { third[i] = mesh.Third(side[place[i]]); });
+		SortPairs(scratch, thirds, among, bits);
+		third = thirds.Data();
+		place = among.Data();
+		ForEach(numMore, [=] __device__(uint32_t i) { third[i] = key[place[i]]; });
+		SortPairs(scratch, thirds, among, 2 * bits);
+		third = thirds.Data();
+		place = among.Data();
+		ForEach(numMore, [=] __device__(uint32_t i) {
+			if (i > 0 && third[i - 1] == third[i] && mesh.Third(side[place[i - 1]]) == mesh.Third(side[place[i]]))
 				*fault = 1;
 		});
 	}
-	SortPairs(scratch, keys, order, 2 * bits);
-	const unsigned long long* key = keys.Data();
-	const uint32_t* by = order.Data();
-	ForEach(numHalfEdges, [=] __device__(uint32_t i) {
-		const uint32_t h = by[i];
-		// (another face with this edge and the same third vertex)
-		for (uint32_t k = i; k > 0 && key[k - 1] == key[i]; --k)
-			if (mesh.Third(by[k - 1]) == mesh.Third(h))
-				*fault = 1;
-		const bool before = i > 0 && key[i - 1] == key[i], after = i + 1 < numHalfEdges && key[i + 1] == key[i];
-		if (before == after)
-			return;
-		if (before ? i > 1 && key[i - 2] == key[i] : i + 2 < numHalfEdges && key[i + 2] == key[i])
-			return;
-		const uint32_t other = by[before ? i - 1 : i + 1];
-		if (mesh.vertex[other] != mesh.vertex[h])
-			mesh.twin[h] = other;
-	});
 	return faults.At(0) == 0;
+}
+} // namespace
+
+bool Pair(Scratch& scratch, size_t numVertices, size_t numFaces, const Connectivity& mesh)
+{
+	Array<uint32_t> sides(3 * numFaces), faults(1);
+	uint32_t *side = sides.Data(), *fault = faults.Data();
+	ForEach(1, [=] __device__(uint32_t) { *fault = 0; });
+	ForEach(3 * numFaces, [=] __device__(uint32_t h) {
+		side[h] = h;
+		mesh.twin[h] = kNone;
+		if (mesh.vertex[h] == mesh.Head(h))
+			*fault = 1;
+	});
+	return PairSides(scratch, numVertices, mesh, sides) && faults.At(0) == 0;
 }
 
 namespace {
@@ -127,24 +160,17 @@ bool Surface::Load(Scratch& scratch, const DecimateInput& input)
 	{
 		const Connectivity mesh = View();
 		uint32_t *first = firsts.Data(), *copy = copyOf.Data();
+		const Groups fans{first};
 		ForEach(numGiven, [=] __device__(uint32_t v) { mesh.leaving[v] = kNone; });
 		ForEach(numHalfEdges, [=] __device__(uint32_t h) {
-			first[h] = kNone;
+			first[h] = h;
 			atomicMin(&mesh.leaving[mesh.vertex[h]], h);
 		});
-		ForEach(numGiven, [=] __device__(uint32_t v) {
-			const uint32_t lowest = mesh.leaving[v];
-			if (lowest != kNone)
-				mesh.Around(lowest, [&](uint32_t h) { first[h] = lowest; });
-		});
-		// (what is left is in another fan of its vertex)
 		ForEach(numHalfEdges, [=] __device__(uint32_t h) {
-			if (first[h] != kNone)
-				return;
-			uint32_t lowest = h;
-			mesh.Around(h, [&](uint32_t other) { lowest = other < lowest ? other : lowest; });
-			first[h] = lowest;
+			if (const uint32_t before = mesh.twin[Previous(h)]; before != kNone)
+				fans.Join(h, before);
 		});
+		ForEach(numHalfEdges, [=] __device__(uint32_t h) { first[h] = fans.First(h); });
 		numSplit = Select(scratch, numHalfEdges, copies, [=] __device__(uint32_t h) { return first[h] == h && mesh.leaving[mesh.vertex[h]] != h; });
 		const uint32_t* from = copies.Data();
 		ForEach(numSplit, [=] __device__(uint32_t i) { copy[from[i]] = i; });
@@ -178,6 +204,12 @@ bool Surface::Load(Scratch& scratch, const DecimateInput& input)
 			const uint32_t v = mesh.vertex[h];
 			mesh.vertex[h] = first[h] == mesh.leaving[v] ? place[v] : numKept + copy[first[h]];
 		});
+		// (an edge of more than two faces may be one of two in each fan now)
+		if (numSplit > 0) {
+			Array<uint32_t> sides;
+			Select(scratch, numHalfEdges, sides, [=] __device__(uint32_t h) { return mesh.twin[h] == kNone; });
+			PairSides(scratch, numVertices, mesh, sides);
+		}
 		ForEach(numHalfEdges, [=] __device__(uint32_t h) {
 			if (mesh.twin[h] == kNone)
 				open[mesh.vertex[h]] = open[mesh.Head(h)] = 1;

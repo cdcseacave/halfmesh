@@ -352,13 +352,15 @@ v, f, tol = hm.simplify(v, f, vertex_max_error=tol, bound="distance", device=dev
   The same input gives the same faces again on the same GPU and build.
 - `info["max_error"]` and `info["vertex_error"]` are upper bounds: a place is
   measured to the face that holds it, which need not be the nearest one.
-  `max_error` is still never above 1.
+  `max_error` is still never above 1, or 1.0003 against a reference. It is
+  measured in `float32`: where a tolerance is not well above what that can tell
+  apart, at the size of a coordinate or of a face, it can be more.
 - Against a reference, each of its edges is held over the stretches that are
   within the tolerance of the input mesh; the rest is out of reach. A vertex of
   the mesh with no face of the reference within the tolerance stays where it is.
   The open edges of the reference are held like any other edge, and the outline of
-  the mesh stays within its own bound, as without a reference. Up to 0.02 % more
-  than the tolerance passes, for a mesh that an earlier pass left all of it away.
+  the mesh stays within its own bound, as without a reference. Up to 0.03 % more
+  than the tolerance passes, and is reported, for a mesh that an earlier pass left all of it away.
 - A face at an open edge is measured along its edges like any other, also where the
   input ends under it. With `max_normal_change=0` a face still does not turn by more
   than a right angle. An edge whose two ends have more than 48 faces together stays.

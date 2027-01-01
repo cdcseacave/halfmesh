@@ -2132,7 +2132,7 @@ TEST(SimplifyPartitioned, TheEdgesOfACoarserReferenceAreHeldFromPartToPart)
 			EXPECT_EQ(output.numChunks > 1, device == SimplifyDevice::Cpu);
 			EXPECT_LT(output.faces.size(), input.faces.size() * 3 / 4);
 			EXPECT_EQ(output.numEdgePointsAdrift, 0u);
-			EXPECT_LE(output.maxError, 1.f);
+			EXPECT_LE(output.maxError, device == SimplifyDevice::Gpu ? 1.0003f : 1.f);
 			EXPECT_LE(LargestDeviation(MeshOf(output), reference), tolerance * 1.001);
 		}
 	}
@@ -2308,9 +2308,10 @@ TEST(SimplifyDistance, TheErrorLeavesOutWhatIsOutOfReach)
 		SCOPED_TRACE(device == SimplifyDevice::Gpu ? "GPU" : "CPU");
 		params.device = device;
 		const SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
+		const float limit = device == SimplifyDevice::Gpu ? 1.0003f : 1.f;
 		EXPECT_EQ(output.faces.size(), input.faces.size());
-		EXPECT_LE(output.maxError, 1.f);
-		EXPECT_LE(*std::max_element(output.vertexError.begin(), output.vertexError.end()), bound[away] * 1.00001f);
+		EXPECT_LE(output.maxError, limit);
+		EXPECT_LE(*std::max_element(output.vertexError.begin(), output.vertexError.end()), bound[away] * limit * limit * 1.00001f);
 	}
 }
 
@@ -2401,7 +2402,9 @@ TEST(SimplifyDistance, AReferenceWithATolerancePastTheCoordinatesTerminates)
 			params.device = device;
 			for (const unsigned partFaces : {1u << 30, 512u}) {
 				params.partFaces = partFaces;
-				EXPECT_LE(SimplifyArrays(moved.vertices, moved.faces, params).maxError, 1.f);
+				// (the GPU measures in floats, which are 1/16 apart here)
+				const float limit = device == SimplifyDevice::Gpu ? 1 + 0.0625f / std::sqrt(boundSq) : 1.f;
+				EXPECT_LE(SimplifyArrays(moved.vertices, moved.faces, params).maxError, limit);
 			}
 		}
 	}
@@ -3364,6 +3367,22 @@ TEST(DecimatePiece, AcceptsAMeshWithoutFaces)
 	}
 }
 
+// a flat grid of unit cells
+static Mesh FlatGrid(unsigned nx, unsigned ny)
+{
+	Mesh mesh;
+	for (unsigned x = 0; x < nx; ++x)
+		for (unsigned y = 0; y < ny; ++y)
+			mesh.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.f);
+	for (unsigned x = 0; x + 1 < nx; ++x)
+		for (unsigned y = 0; y + 1 < ny; ++y) {
+			const Mesh::VIndex a = x * ny + y, b = a + ny;
+			mesh.faces.emplace_back(a, b, b + 1);
+			mesh.faces.emplace_back(a, b + 1, a + 1);
+		}
+	return mesh;
+}
+
 // SimplifyDevice::Gpu. The distances are those of the CPU run, held in another
 // order of collapses, so each test checks the contract and not the mesh.
 static SimplifyArraysResult SimplifyOnGpu(const Mesh& input, SimplifyParams params)
@@ -3373,7 +3392,7 @@ static SimplifyArraysResult SimplifyOnGpu(const Mesh& input, SimplifyParams para
 	params.checkEdgeRecordsForTest = true;
 	EXPECT_EQ(params.Conflict(), nullptr);
 	SimplifyArraysResult output = SimplifyArrays(input.vertices, input.faces, params);
-	EXPECT_LE(output.maxError, 1.f);
+	EXPECT_LE(output.maxError, params.reference.Given() ? 1.0003f : 1.f);
 	EXPECT_EQ(output.numEdgePointsAdrift, 0u);
 	EXPECT_EQ(output.vertexOrigins.size(), output.vertices.size());
 	EXPECT_EQ(output.faceOrigins.size(), output.faces.size());
@@ -3588,6 +3607,60 @@ TEST(SimplifyGpu, DefectiveInputIsRepairedOrRefused)
 	}
 }
 
+// Two closed surfaces with an edge in common are two closed surfaces once its vertices
+// are split: nothing of them is open.
+TEST(SimplifyGpu, AnEdgeOfFourFacesIsTwoEdgesOnceSplit)
+{
+	SKIP_WITHOUT_GPU();
+	const Mesh sphere = BumpySphere(3);
+	Mesh input = sphere;
+	const Mesh::Face on = sphere.faces[0];
+	const Mesh::VIndex base = static_cast<Mesh::VIndex>(sphere.vertices.size());
+	const Mesh::Vertex middle = (sphere.vertices[on[0]] + sphere.vertices[on[1]]) / 2;
+	for (const Mesh::Vertex& v : sphere.vertices) { // half a turn about the edge's middle and the way out
+		const Mesh::Vertex out = middle.normalized(), along = (sphere.vertices[on[1]] - sphere.vertices[on[0]]).normalized();
+		const Mesh::Vertex offset = v - middle;
+		input.vertices.push_back(middle + offset - 2 * out.dot(offset) * out - 2 * along.dot(offset) * along);
+	}
+	for (const Mesh::Face& face : sphere.faces) {
+		Mesh::Face other;
+		for (int c = 0; c < 3; ++c)
+			other[c] = face[c] == on[0] ? on[1] : face[c] == on[1] ? on[0]
+			                                                       : base + face[c];
+		input.faces.push_back(other);
+	}
+	const std::vector<float> bound(input.vertices.size(), 1e-4f);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	const SimplifyArraysResult free = SimplifyOnGpu(input, params);
+	params.lockBoundary = true;
+	const SimplifyArraysResult locked = SimplifyOnGpu(input, params);
+	EXPECT_LT(free.faces.size(), input.faces.size() / 2);
+	EXPECT_EQ(locked.faces, free.faces);
+	EXPECT_EQ(locked.vertices, free.vertices);
+	EXPECT_TRUE(OpenEdges(MeshOf(free)).empty());
+}
+
+// A mesh that came a little beyond the tolerance is not said to be within it.
+TEST(SimplifyGpu, TheErrorAgainstAReferenceIsNotCutOff)
+{
+	SKIP_WITHOUT_GPU();
+	const Mesh reference = FlatGrid(20, 20);
+	Mesh input = reference;
+	for (Mesh::Vertex& vertex : input.vertices)
+		vertex.z() = 1.0001f;
+	const std::vector<float> bound(input.vertices.size(), 1.f);
+	const std::vector<uint8_t> locked(input.vertices.size(), 1);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.locked = locked;
+	params.reference = {reference.vertices, reference.faces, bound};
+	const SimplifyArraysResult output = SimplifyOnGpu(input, params);
+	EXPECT_EQ(output.faces.size(), input.faces.size());
+	EXPECT_GT(output.maxError, 1.00005f);
+	EXPECT_GT(std::sqrt(output.vertexError[0]), 1.00005f);
+}
+
 TEST(SimplifyGpu, SmallAndOddShapes)
 {
 	SKIP_WITHOUT_GPU();
@@ -3699,22 +3772,6 @@ TEST(SimplifyGpu, APieceIsDecimatedThere)
 	EXPECT_EQ(result.vertexMaxError.size(), piece.vertices.size());
 	EXPECT_TRUE(piece.BuildHalfEdges());
 	EXPECT_TRUE(piece.ValidateHalfMesh());
-}
-
-// a flat grid of unit cells
-static Mesh FlatGrid(unsigned nx, unsigned ny)
-{
-	Mesh mesh;
-	for (unsigned x = 0; x < nx; ++x)
-		for (unsigned y = 0; y < ny; ++y)
-			mesh.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), 0.f);
-	for (unsigned x = 0; x + 1 < nx; ++x)
-		for (unsigned y = 0; y + 1 < ny; ++y) {
-			const Mesh::VIndex a = x * ny + y, b = a + ny;
-			mesh.faces.emplace_back(a, b, b + 1);
-			mesh.faces.emplace_back(a, b + 1, a + 1);
-		}
-	return mesh;
 }
 
 static double AreaOf(const Mesh& mesh)

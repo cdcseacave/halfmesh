@@ -20,6 +20,7 @@ namespace gpu {
 
 namespace {
 
+constexpr float kPi = 3.14159265f;
 constexpr int kPicks = 3; // times a round looks for edges beside those it has
 // The rounds end at one with fewer candidates than a share of the faces and also than a
 // share of the largest round: where the costs rise all the way across a mesh, or most of
@@ -366,8 +367,8 @@ void Decimation::TryPlan(int number, uint32_t count, uint32_t numRuns)
 	const Reference input = InputView();
 	const Pieces pieces = PieceView();
 	// (with no limit a face still does not turn over)
-	const float cosTurn = options.maxNormalChange > 0 ? cosf(options.maxNormalChange * float(M_PI) / 180) : 0.f;
-	const float cosAngle = options.minAngle > 0 ? cosf(options.minAngle * float(M_PI) / 180) : 2.f;
+	const float cosTurn = options.maxNormalChange > 0 ? cosf(options.maxNormalChange * kPi / 180) : 0.f;
+	const float cosAngle = options.minAngle > 0 ? cosf(options.minAngle * kPi / 180) : 2.f;
 	{
 		const Candidates all = CandidateView();
 		ForEach(count, [=] __device__(uint32_t i) {
@@ -785,8 +786,10 @@ void Decimation::Measure(DecimateOutput& output)
 			most = ratio = 0;
 		else if (end == kNone) {
 			// held when it was made, but not found again: at most the tolerance
-			for (const uint32_t v : {v0, v1})
-				input.Count(FLT_MAX, input.ToleranceOf(now.home[v]), most, ratio);
+			for (const uint32_t v : {v0, v1}) {
+				const float tolerance = input.ToleranceOf(now.home[v]);
+				input.Count(tolerance * tolerance, tolerance, most, ratio);
+			}
 		}
 		atomicMax(&error[h / 3], __float_as_uint(most));
 		if (now.mesh.twin[h] != kNone)

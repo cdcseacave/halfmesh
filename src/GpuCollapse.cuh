@@ -50,14 +50,14 @@ struct Reference
 	// as it came, each the first side of a face of its own that is no part of the surface.
 	uint32_t outline;
 
-	// Takes the distance of something that is held: no more than the whole tolerance, of
-	// which `tolerance` is the share. `ratio`: the largest squared ratio of the two.
+	// Takes the distance of something that is held, and the tolerance it is held to, a
+	// share of the whole one. `ratio`: the largest squared ratio to that.
 	__device__ void Count(float distanceSq, float tolerance, float& most, float& ratio) const
 	{
-		const float whole = tolerance / (given ? kShareOfGiven : kShare), distance = fminf(sqrtf(distanceSq), whole);
-		most = fmaxf(most, distance);
+		const float whole = tolerance / (given ? kShareOfGiven : kShare);
+		most = fmaxf(most, sqrtf(distanceSq));
 		if (whole > 0)
-			ratio = fmaxf(ratio, fminf(distance * distance / (whole * whole), 1.f));
+			ratio = fmaxf(ratio, distanceSq / (whole * whole));
 	}
 
 	// An open edge of the input is held by an open edge. Those of the caller's reference
@@ -397,11 +397,12 @@ __device__ inline uint32_t Walk(const Reference& input, float3 p, float3 to, uin
 		return kNone;
 	float tolerance = input.Corners(face, corner);
 	const auto Measure = [&](float3 q, const float3* of, float limit) {
-		const float distanceSq = TriangleDistanceSq(q, of), limitSq = limit * limit;
-		if (most) {
+		const float distanceSq = TriangleDistanceSq(q, of);
+		if (!(distanceSq <= limit * limit * 1.0001f))
+			return false;
+		if (most)
 			input.Count(distanceSq, limit, *most, *ratio);
-		}
-		return distanceSq <= limitSq * 1.0001f;
+		return true;
 	};
 	if (!Measure(p, corner, tolerance))
 		return kNone;

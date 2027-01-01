@@ -294,7 +294,8 @@ struct SimplifyArraysResult
 	// collapses done, or with a reference of the whole output. Bounded only as
 	// closely as the tolerance asks: it may be near 1 for surfaces that touch.
 	// On the GPU this and vertexError take the distance to the face that holds
-	// a place, which need not be the nearest one.
+	// a place, which need not be the nearest one, and against a reference up
+	// to 1.0003 passes, and more where a tolerance is near what floats tell apart.
 	float maxError{0};
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only: the chunks the second round of a run in parts was cut

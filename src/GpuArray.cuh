@@ -209,6 +209,48 @@ uint32_t Select(Scratch& scratch, size_t size, Array<uint32_t>& selected, Keep k
 	return count;
 }
 
+// What is joined, by pairs, in any order and at the same time. `parent` starts with each
+// as its own.
+struct Groups
+{
+	uint32_t* parent; // in the same group and no higher
+
+	// The lowest of a group, when all joins are done. Writes nothing, so that each may
+	// put its own in `parent` at the same time.
+	__device__ uint32_t First(uint32_t i) const
+	{
+		while (parent[i] != i)
+			i = parent[i];
+		return i;
+	}
+	__device__ void Join(uint32_t a, uint32_t b) const
+	{
+		while (true) {
+			a = Climb(a);
+			b = Climb(b);
+			if (a == b)
+				return;
+			const uint32_t lower = a < b ? a : b, higher = a < b ? b : a;
+			// (another may have joined the higher one in between)
+			if (atomicCAS(&parent[higher], higher, lower) == higher)
+				return;
+		}
+	}
+
+	private:
+	// First() as of now, with the way there left half as long for who comes next
+	__device__ uint32_t Climb(uint32_t i) const
+	{
+		uint32_t at = parent[i];
+		for (uint32_t above = parent[at]; above != at; above = parent[at]) {
+			parent[i] = above;
+			i = at;
+			at = above;
+		}
+		return at;
+	}
+};
+
 struct AsIs
 {
 	template <typename T>

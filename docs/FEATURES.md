@@ -614,15 +614,18 @@ stretches on its own faces.
   those of the CPU. The order of the collapses is not, so the faces differ.
   `partFaces` and `threads` do not matter. The result is the same each time.
 - `maxError` and `vertexError` are upper bounds: a place is measured to the face
-  that holds it, which need not be the nearest one. `maxError` is still never above 1.
+  that holds it, which need not be the nearest one. `maxError` is still never
+  above 1, or 1.0003 against a `reference`. It is measured in `float`: where a
+  tolerance is not well above what that can tell apart, at the size of a
+  coordinate or of a face, it can be more.
 - A new face at an open edge is measured along its edges only, also where the input
   ends under it.
 - Against a `reference`, each of its edges is held over the stretches that are
   within the tolerance of the input mesh; the rest is out of reach. A vertex of
   the mesh with no face of the reference within the tolerance stays where it is.
   Its open edges are held like any other edge: what an open edge holds is the
-  outline of the input mesh, as without a reference. Up to 0.02 % more than the
-  tolerance passes, for a mesh that an earlier pass left all of it away.
+  outline of the input mesh, as without a reference. Up to 0.03 % more than the
+  tolerance passes, and is reported, for a mesh that an earlier pass left all of it away.
 - With `maxNormalChange = 0` a face still does not turn by more than a right angle.
 - An edge whose two ends have more than 48 faces together stays.
 - Input with a face that repeats a vertex or another face is repaired on the CPU

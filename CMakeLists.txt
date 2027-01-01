@@ -107,7 +107,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Utils.cmake")
 project(halfmesh VERSION 0.6.0 LANGUAGES CXX)
 
 # Sources and headers contain UTF-8 text (directory-scoped, not exported to consumers).
-add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
+add_compile_options("$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>")
 
 # vcpkg.json cannot read the version above, so it carries a manual copy —
 # fail the configure the moment the two drift apart (a version bump must
@@ -374,7 +374,7 @@ if(HALFMESH_SANITIZE)
         # MSVC does not accept the GNU spelling and ships no UBSan; /fsanitize=address
         # is the closest equivalent. Note ASan and /RTC are mutually exclusive, and the
         # Debug CRT is not instrumented, so use a Release-ish config on Windows.
-        set(_san_compile "/fsanitize=address")
+        set(_san_compile "$<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address>")
         set(_san_link "")
         message(STATUS "halfmesh: ASan enabled (MSVC /fsanitize=address; UBSan unavailable)")
     else()
@@ -397,10 +397,10 @@ if(HALFMESH_NATIVE OR HALFMESH_ARCH)
         # MSVC has no -march; HALFMESH_ARCH names the /arch level, and
         # HALFMESH_NATIVE maps to the closest portable analogue, AVX2 (x64 only).
         if(HALFMESH_ARCH)
-            target_compile_options(halfmesh PUBLIC /arch:${HALFMESH_ARCH})
+            target_compile_options(halfmesh PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/arch:${HALFMESH_ARCH}>)
             message(STATUS "halfmesh: SIMD arch enabled (/arch:${HALFMESH_ARCH})")
         elseif(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
-            target_compile_options(halfmesh PUBLIC /arch:AVX2)
+            target_compile_options(halfmesh PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/arch:AVX2>)
             message(STATUS "halfmesh: SIMD arch enabled (/arch:AVX2)")
         else()
             message(STATUS "halfmesh: HALFMESH_NATIVE skipped (/arch:AVX2 needs an x64 target)")
