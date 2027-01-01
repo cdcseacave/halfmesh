@@ -69,7 +69,7 @@ The `Mesh` class is split across several TUs by concern:
     over (`wholeFaces`, turned faces at an open edge), `DistanceBoundSetup.cpp` builds the
     record of a part that comes without one.
   - `DistanceReference.h` / `.cpp` — the surface the distance bound measures against, a
-    part's own or one that parts share.
+    part's own or one that parts share, and its edges by number (`ReferenceEdges`).
   - `EdgeLists.h` — the reference edges that pass over each face, a linked list per face.
   - `IndexUtils.h` — row gathering, faces at vertices, edge keys and the index containers.
     `Morton.h` — the Z-order of points, also of `TriangleBVH.cpp`.

@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,58 @@ namespace halfmesh {
 namespace detail {
 
 struct DecimatorPart;
+
+// The edges of a surface, each once with what its test reads, and those at each
+// vertex. An edge is named by its number here.
+class ReferenceEdges
+{
+	public:
+	// the top bit of Edge::face[1], other than NO_ID: more than two faces have the
+	// edge, and the rest of the number says where they are listed
+	static constexpr uint32_t kMore = uint32_t(1) << 31;
+	struct Edge
+	{
+		uint32_t v[2]; // the lower first
+		uint32_t face[2]; // NO_ID: none; see EachFace()
+		float faceToleranceSq[2]; // of each
+	};
+	// an edge at a vertex, and the vertex at its other end
+	struct Spoke
+	{
+		uint32_t edge, other;
+	};
+
+	ReferenceEdges(const Mesh& mesh, const std::vector<float>& tolerance, const FacesAtVertices& facesAt);
+
+	uint32_t Size() const { return static_cast<uint32_t>(edges.size()); }
+	const Edge& operator[](uint32_t number) const { return edges[number]; }
+	std::span<const Spoke> At(uint32_t r) const { return {spokes.data() + start[r], spokes.data() + start[r + 1]}; }
+	// `fn(face, toleranceSq)` for each face that has an edge, in their order at
+	// its lower vertex
+	template <class Fn>
+	void EachFace(const Edge& edge, const Fn& fn) const
+	{
+		if (edge.face[1] != math::NO_ID && (edge.face[1] & kMore)) {
+			for (const FaceOfEdge& one : more[edge.face[1] & ~kMore])
+				fn(one.face, one.toleranceSq);
+			return;
+		}
+		for (int side = 0; side < 2; ++side)
+			if (edge.face[side] != math::NO_ID)
+				fn(edge.face[side], edge.faceToleranceSq[side]);
+	}
+
+	private:
+	struct FaceOfEdge
+	{
+		uint32_t face;
+		float toleranceSq;
+	};
+	std::vector<Edge> edges;
+	std::vector<std::vector<FaceOfEdge>> more; // the faces of the edges with more than two
+	std::vector<uint32_t> start;
+	std::vector<Spoke> spokes; // those of vertex r from spokes[start[r]] to spokes[start[r + 1] - 1]
+};
 
 // A surface with what the tests ask of it, all set up when it is made. "r" is a
 // vertex of it, "face" one of its faces.
@@ -41,6 +94,7 @@ struct ReferenceSurface
 	const Mesh mesh;
 	const std::vector<float>& tolerance;
 	const FacesAtVertices& facesAt;
+	const ReferenceEdges edges;
 	const TriangleBVH tree;
 	// with `wholeFaces`, else empty: the face across each side of each face,
 	// NO_ID where the side has no single face running the other way
@@ -100,12 +154,12 @@ class DistanceReference
 		const Face& corners = mesh.faces[face];
 		return corners[0] == r || corners[1] == r || corners[2] == r;
 	}
-	// a face with side `c` of `face`, from corner c to the next, the other way
-	// round; NO_ID: none
-	uint32_t Opposite(uint32_t face, int c) const;
-	// Whether an edge is taken at this side of it, once for all its faces: at the
-	// side that runs from its lower end, or that is the only one.
-	bool IsFirstSide(uint32_t face, int c) const { return mesh.faces[face][c] <= mesh.faces[face][(c + 1) % 3] || Opposite(face, c) == math::NO_ID; }
+	// `fn(face, toleranceSq)` for each face that has an edge
+	template <class Fn>
+	void EachFace(const ReferenceEdges::Edge& edge, const Fn& fn) const
+	{
+		edges.EachFace(edge, fn);
+	}
 	// whether a vertex is on an open edge: one of its neighbours shares a single
 	// face with it
 	bool OnOpenEdge(uint32_t r) const;
@@ -131,6 +185,7 @@ class DistanceReference
 	const Mesh& mesh{surface.mesh};
 	const std::vector<float>& tolerance{surface.tolerance};
 	const FacesAtVertices& facesAt{surface.facesAt};
+	const ReferenceEdges& edges{surface.edges};
 	const std::vector<uint32_t>& across{surface.across};
 	const float shortest{surface.shortest}, reach{surface.reach}, smallest{surface.smallest};
 };

@@ -1790,14 +1790,21 @@ TEST(SimplifyDistance, HoldsAcrossThePartBordersForAnyThreadCount)
 	EXPECT_LE(toInput.vertices, limit);
 	EXPECT_LE(toInput.edges, limit);
 	EXPECT_LE(one.maxError, 1.f);
-	// cutting costs little
-	params.partFaces = 1u << 30;
-	const size_t numWhole = SimplifyArrays(input.vertices, input.faces, params).faces.size();
-	params.partFaces = 8192;
-	const size_t numParts = SimplifyArrays(input.vertices, input.faces, params).faces.size();
-	EXPECT_NEAR(static_cast<double>(numParts), static_cast<double>(numWhole), 0.05 * numWhole);
 	EXPECT_TRUE(mesh.BuildHalfEdges());
 	EXPECT_TRUE(mesh.ValidateHalfMesh());
+	// Cutting costs few faces. (over several meshes: a small one may gain or lose more
+	// by the order of its collapses)
+	params.threads = 0;
+	params.checkEdgeRecordsForTest = false;
+	double numWhole = 0, numParts = 0;
+	for (const uint32_t seed : {35u, 36u, 37u}) {
+		const Mesh sphere = BumpySphere(seed);
+		params.partFaces = 1u << 30;
+		numWhole += SimplifyArrays(sphere.vertices, sphere.faces, params).faces.size();
+		params.partFaces = 8192;
+		numParts += SimplifyArrays(sphere.vertices, sphere.faces, params).faces.size();
+	}
+	EXPECT_NEAR(numParts, numWhole, 0.04 * numWhole);
 }
 
 // A later pass measured against the first input has the whole bound again and

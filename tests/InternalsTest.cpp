@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "Decimator.h"
+#include "DistanceReference.h"
 #include "MeshRemeshShared.h"
 #include "ParallelFor.h"
 #include "SurfaceGap.h"
@@ -388,6 +389,34 @@ TEST(InternalsTest, AVertexLeavesItsPlaceOnlyWithinTheTolerance)
 			inPlace = inPlace || (part.vertexId[v] == lifted && !part.moved[v] && part.vertices[v].z() == height);
 		EXPECT_EQ(inPlace, limited);
 	}
+}
+
+// Each edge of a reference is there once, with its faces, also where more than two
+// share it, and what each is held to, also where that has no limit.
+TEST(InternalsTest, TheEdgesOfAReferenceAreThereOnce)
+{
+	const float infinity = std::numeric_limits<float>::infinity();
+	Mesh mesh;
+	mesh.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {1, 1, 0}};
+	mesh.faces = {{0, 1, 2}, {1, 0, 3}, {0, 1, 4}, {2, 1, 5}}; // three at the edge 0-1
+	const std::vector<float> tolerance{5, infinity, infinity, 2, 1, infinity};
+	const halfmesh::detail::FacesAtVertices facesAt(mesh.vertices.size(), mesh.faces);
+	const halfmesh::detail::ReferenceEdges edges(mesh, tolerance, facesAt);
+	ASSERT_EQ(edges.Size(), 9u);
+	EXPECT_EQ(edges.At(0).size(), 4u);
+	EXPECT_EQ(edges.At(4).size(), 2u);
+	using Faces = std::vector<std::pair<uint32_t, float>>;
+	const auto FacesOf = [&](uint32_t ra, uint32_t rb) {
+		Faces faces;
+		for (const auto& [number, other] : edges.At(ra))
+			if (other == rb)
+				edges.EachFace(edges[number], [&](uint32_t face, float toleranceSq) { faces.emplace_back(face, toleranceSq); });
+		return faces;
+	};
+	EXPECT_EQ(FacesOf(0, 1), (Faces{{0, 5.f}, {1, 2.f}, {2, 1.f}}));
+	EXPECT_EQ(FacesOf(1, 0), FacesOf(0, 1));
+	EXPECT_EQ(FacesOf(1, 2), (Faces{{0, 5.f}, {3, infinity}}));
+	EXPECT_EQ(FacesOf(3, 1), (Faces{{1, 2.f}}));
 }
 
 // A part that comes with a reference and no record of how it lies against it
