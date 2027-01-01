@@ -3641,6 +3641,87 @@ TEST(SimplifyGpu, AnEdgeOfFourFacesIsTwoEdgesOnceSplit)
 	EXPECT_TRUE(OpenEdges(MeshOf(free)).empty());
 }
 
+// Two closed surfaces that share a point are two once it is split, with no open edge.
+TEST(SimplifyGpu, TwoClosedSurfacesThroughOnePoint)
+{
+	SKIP_WITHOUT_GPU();
+	const Mesh sphere = BumpySphere(3);
+	Mesh input = sphere;
+	const Mesh::VIndex base = static_cast<Mesh::VIndex>(sphere.vertices.size());
+	for (const Mesh::Vertex& v : sphere.vertices) // through the first vertex, to the other side
+		input.vertices.push_back(2 * sphere.vertices[0] - v);
+	for (const Mesh::Face& face : sphere.faces) {
+		Mesh::Face other;
+		for (int c = 0; c < 3; ++c)
+			other[c] = face[2 - c] == 0 ? 0 : base + face[2 - c];
+		input.faces.push_back(other);
+	}
+	const std::vector<float> bound(input.vertices.size(), 1e-4f);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	const SimplifyArraysResult output = SimplifyOnGpu(input, params);
+	EXPECT_LT(output.faces.size(), input.faces.size() / 2);
+	EXPECT_TRUE(OpenEdges(MeshOf(output)).empty());
+}
+
+// The error is a share of the bound that was given, however much larger than the mesh.
+TEST(SimplifyGpu, TheErrorIsAShareOfAVeryLargeBound)
+{
+	SKIP_WITHOUT_GPU();
+	const Mesh input = BumpySphere(3);
+	for (const float boundSq : {1.f, 100.f, 1e8f, 1e30f}) {
+		SCOPED_TRACE(boundSq);
+		const std::vector<float> bound(input.vertices.size(), boundSq);
+		SimplifyParams params;
+		params.vertexMaxError = bound;
+		const SimplifyArraysResult output = SimplifyOnGpu(input, params);
+		const float largestSq = *std::max_element(output.vertexError.begin(), output.vertexError.end());
+		EXPECT_GT(largestSq, 0.f);
+		EXPECT_NEAR(output.maxError / std::sqrt(largestSq / boundSq), 1.f, 1e-3f);
+	}
+}
+
+// Where the nearest of the reference is too far no new edge ends, whatever else of the
+// reference is within a larger bound there.
+TEST(SimplifyGpu, NothingEndsAtAVertexOutOfReach)
+{
+	SKIP_WITHOUT_GPU();
+	const Mesh input = FlatGrid(40, 40);
+	Mesh reference = input; // below all of it, and nearer but held to less below a corner
+	for (Mesh::Vertex& v : reference.vertices)
+		v.z() = -0.3f;
+	std::vector<float> referenceBound(reference.vertices.size(), 0.25f);
+	const Mesh::VIndex base = static_cast<Mesh::VIndex>(reference.vertices.size());
+	for (const Mesh::Vertex corner : {Mesh::Vertex(-1.f, -1.f, -0.1f), Mesh::Vertex(15.5f, -1.f, -0.1f), Mesh::Vertex(-1.f, 15.5f, -0.1f)}) {
+		reference.vertices.push_back(corner);
+		referenceBound.push_back(0.0025f);
+	}
+	reference.faces.emplace_back(base, base + 1, base + 2);
+	const std::vector<float> bound(input.vertices.size(), 0.25f);
+	SimplifyParams params;
+	params.vertexMaxError = bound;
+	params.reference = {reference.vertices, reference.faces, referenceBound};
+	const SimplifyArraysResult output = SimplifyOnGpu(input, params);
+	EXPECT_LT(output.faces.size(), input.faces.size() * 3 / 4);
+	std::set<std::pair<Mesh::VIndex, Mesh::VIndex>> edges;
+	for (const Mesh::Face& face : input.faces)
+		for (int c = 0; c < 3; ++c) {
+			edges.emplace(face[c], face[(c + 1) % 3]);
+			edges.emplace(face[(c + 1) % 3], face[c]);
+		}
+	size_t numOut = 0;
+	for (const Mesh::Face& face : output.faces)
+		for (int c = 0; c < 3; ++c) {
+			const Mesh::Vertex& v = output.vertices[face[c]];
+			if (v.x() + v.y() > 14)
+				continue;
+			++numOut;
+			for (const int other : {1, 2})
+				EXPECT_TRUE(edges.contains({output.vertexOrigins[face[c]], output.vertexOrigins[face[(c + other) % 3]]}));
+		}
+	EXPECT_GT(numOut, 300u);
+}
+
 // A mesh that came a little beyond the tolerance is not said to be within it.
 TEST(SimplifyGpu, TheErrorAgainstAReferenceIsNotCutOff)
 {
@@ -3880,6 +3961,10 @@ TEST(SimplifyGpu, WhatItCannotDoIsRefused)
 		if (option == 2)
 			params.target = 0.5f;
 		EXPECT_NE(params.Conflict(), nullptr);
+#ifdef NDEBUG // (else it is an assertion)
+		if (option == 3)
+			EXPECT_THROW(SimplifyArrays(input.vertices, input.faces, params), std::runtime_error);
+#endif
 		Mesh refused = input;
 		refused.Simplify(params);
 		ExpectSameMesh(refused, input);

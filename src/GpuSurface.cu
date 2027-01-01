@@ -207,8 +207,8 @@ bool Surface::Load(Scratch& scratch, const DecimateInput& input)
 		// (an edge of more than two faces may be one of two in each fan now)
 		if (numSplit > 0) {
 			Array<uint32_t> sides;
-			Select(scratch, numHalfEdges, sides, [=] __device__(uint32_t h) { return mesh.twin[h] == kNone; });
-			PairSides(scratch, numVertices, mesh, sides);
+			if (Select(scratch, numHalfEdges, sides, [=] __device__(uint32_t h) { return mesh.twin[h] == kNone; }) > 0)
+				PairSides(scratch, numVertices, mesh, sides);
 		}
 		ForEach(numHalfEdges, [=] __device__(uint32_t h) {
 			if (mesh.twin[h] == kNone)
@@ -232,10 +232,10 @@ bool Surface::Load(Scratch& scratch, const DecimateInput& input)
 			const bool locked = (locks && locks[of]) || (open[v] && (allOpen || (locksOpen && locksOpen[of])));
 			to[v] = {p[3 * of], p[3 * of + 1], p[3 * of + 2], !(own > 0) ? 0.f : locked ? -own
 			                                                                            : own};
-			// (an infinite one is out of reach of the arithmetic, and no two points of
-			// the mesh are this far apart)
+			// (no more than WithinRadius() can take the product of with the square of a
+			// length in the mesh)
 			const float across = 4 * __uint_as_float(*most);
-			limit[v] = own > 0 ? fminf(own, across * across) : -1.f;
+			limit[v] = own > 0 ? fminf(own, 1e38f / fmaxf(across * across, 1.f)) : -1.f;
 		});
 	}
 	leaving.Swap(newLeaving);

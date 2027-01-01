@@ -219,31 +219,33 @@ struct Groups
 	// put its own in `parent` at the same time.
 	__device__ uint32_t First(uint32_t i) const
 	{
-		while (parent[i] != i)
-			i = parent[i];
+		for (uint32_t above = Load(i); above != i; above = Load(i))
+			i = above;
 		return i;
 	}
 	__device__ void Join(uint32_t a, uint32_t b) const
 	{
-		while (true) {
-			a = Climb(a);
-			b = Climb(b);
-			if (a == b)
-				return;
+		for (a = Climb(a), b = Climb(b); a != b; a = Climb(a), b = Climb(b)) {
 			const uint32_t lower = a < b ? a : b, higher = a < b ? b : a;
-			// (another may have joined the higher one in between)
-			if (atomicCAS(&parent[higher], higher, lower) == higher)
+			// (another may have joined the higher one in between: on from there, and so
+			// further down each time, however old what Load() sees is)
+			a = atomicCAS(&parent[higher], higher, lower);
+			if (a == higher)
 				return;
+			b = lower;
 		}
 	}
 
 	private:
+	// What others write at the same time, each time from memory. An old value is one of
+	// the group still: all that is ever written is further down.
+	__device__ uint32_t Load(uint32_t i) const { return static_cast<const volatile uint32_t*>(parent)[i]; }
 	// First() as of now, with the way there left half as long for who comes next
 	__device__ uint32_t Climb(uint32_t i) const
 	{
-		uint32_t at = parent[i];
-		for (uint32_t above = parent[at]; above != at; above = parent[at]) {
-			parent[i] = above;
+		uint32_t at = Load(i);
+		for (uint32_t above = Load(at); above != at; above = Load(at)) {
+			static_cast<volatile uint32_t*>(parent)[i] = above;
 			i = at;
 			at = above;
 		}

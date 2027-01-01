@@ -218,7 +218,7 @@ __device__ inline float CostOf(const Current& now, uint32_t h)
 {
 	const uint32_t v0 = now.mesh.vertex[h], v1 = now.mesh.Head(h);
 	const int rank0 = now.Rank(v0), rank1 = now.Rank(v1);
-	if (rank0 == 2 && rank1 == 2)
+	if ((rank0 == 2 && rank1 == 2) || now.home[v0] == kNone || now.home[v1] == kNone)
 		return kNever;
 	const Form &planes0 = now.planes[v0], &planes1 = now.planes[v1];
 	const float weight = planes0.Trace() + planes1.Trace();

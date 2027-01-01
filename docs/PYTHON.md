@@ -357,7 +357,8 @@ v, f, tol = hm.simplify(v, f, vertex_max_error=tol, bound="distance", device=dev
   apart, at the size of a coordinate or of a face, it can be more.
 - Against a reference, each of its edges is held over the stretches that are
   within the tolerance of the input mesh; the rest is out of reach. A vertex of
-  the mesh with no face of the reference within the tolerance stays where it is.
+  the mesh further than its tolerance from the nearest face of the reference stays
+  where it is, and nothing merges onto it.
   The open edges of the reference are held like any other edge, and the outline of
   the mesh stays within its own bound, as without a reference. Up to 0.03 % more
   than the tolerance passes, and is reported, for a mesh that an earlier pass left all of it away.
@@ -404,7 +405,7 @@ A vertex a hole fill adds takes the smallest positive bound of its hole's rim
 `vertex_error`, `max_error`, `holes_closed` and `components_removed`. Bad
 arguments raise `ValueError`.
 
-### `finish_seam(vertices, faces, vertex_max_error, *, vertex_error=None, held=None, bound="quadric", max_hole_edges=30, max_perimeter=None, max_diameter=None, fill="refine_fair", min_angle=5.0, max_normal_change=75.0, max_step=0.0, whole_faces=False, regularize=1e-3, threads=0, reference_vertices=None, reference_faces=None, reference_max_error=None, device="cpu", return_info=False) -> (v, f, vertex_max_error) | (v, f, info)`
+### `finish_seam(vertices, faces, vertex_max_error, *, vertex_error=None, held=None, bound="quadric", max_hole_edges=30, max_perimeter=None, max_diameter=None, fill="refine_fair", min_angle=5.0, max_normal_change=75.0, max_step=0.0, whole_faces=False, regularize=1e-3, threads=0, reference_vertices=None, reference_faces=None, reference_max_error=None, return_info=False, device="cpu") -> (v, f, vertex_max_error) | (v, f, info)`
 
 Finish the seam of pieces that were decimated with their shared cut locked: pass
 the strip of faces around the cut, welded along it, and the cut is decimated

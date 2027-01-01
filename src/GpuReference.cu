@@ -49,7 +49,7 @@ __device__ void EachStretch(const Reference& input, const TreeView& mesh, uint32
 		here.Add(p + d * reach);
 		here.Add(p + d * (reach + slack));
 		uint32_t best = kNone, later = kNone;
-		float furthest = face == kNone ? reach : reach + slack, begins = 0, start = FLT_MAX;
+		float furthest = face == kNone ? -1.f : reach + slack, begins = 0, start = FLT_MAX;
 		const auto SpanOf = [&](uint32_t other) {
 			float3 corner[3];
 			mesh.Corners(other, corner);
@@ -57,7 +57,7 @@ __device__ void EachStretch(const Reference& input, const TreeView& mesh, uint32
 		};
 		mesh.Each([&](const Box& box) { return box.Near(here, around); }, [&](uint32_t other) {
 			const Span span = SpanOf(other);
-			if (!span.Empty() && span.from <= reach + slack && (span.to > furthest || (span.to == furthest && other < best))) {
+			if (!span.Empty() && span.from <= reach + slack && (span.to > furthest || (best != kNone && span.to == furthest && other < best))) {
 				best = other;
 				furthest = span.to;
 				begins = span.from;
@@ -85,10 +85,10 @@ __device__ void EachStretch(const Reference& input, const TreeView& mesh, uint32
 			face = later;
 			if (face == kNone)
 				return;
-			from = fminf(start + end, 1.f);
+			reach = SpanOf(face).to;
+			// (in the middle of what is shorter than the ends left out)
+			from = fminf(start + end, .5f * (start + reach));
 			goesOn = false;
-			// (how far it holds comes with the next look)
-			reach = fmaxf(SpanOf(face).to, from);
 		}
 		if (reach >= 1 - slack) {
 			onPiece(face, from, 1.f, goesOn);

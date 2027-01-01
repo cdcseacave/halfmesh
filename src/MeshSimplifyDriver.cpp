@@ -292,13 +292,15 @@ SimplifyArraysResult SimplifyArrays(std::span<const Vertex> vertices, std::span<
 		return result;
 	}
 	const auto start = std::chrono::steady_clock::now();
-#ifdef HALFMESH_CUDA
 	if (params.device == SimplifyDevice::Gpu) {
+#ifdef HALFMESH_CUDA
 		SimplifyOnGpu(vertices, faces, params, result);
 		REPORT_STATUS("Mesh decimated: {} -> {} faces on the GPU ({:.2f}s)", faces.size(), result.faces.size(), SecondsSince(start));
 		return result;
-	}
+#else
+		throw std::runtime_error("GPU decimation: this build is without HALFMESH_CUDA");
 #endif
+	}
 
 	RepairParams repairParams;
 	repairParams.weldVertices = false;

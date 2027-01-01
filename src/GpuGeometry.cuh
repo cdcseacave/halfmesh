@@ -164,7 +164,12 @@ struct Form
 	}
 	__device__ Form operator+(const Form& o) const { return {xx + o.xx, xy + o.xy, xz + o.xz, yy + o.yy, yz + o.yz, zz + o.zz}; }
 	__device__ float3 operator*(float3 v) const { return {xx * v.x + xy * v.y + xz * v.z, xy * v.x + yy * v.y + yz * v.z, xz * v.x + yz * v.y + zz * v.z}; }
-	__device__ float At(float3 v) const { return fmaxf(Dot(v, *this * v), 0.f); }
+	// (one that is no number stays so)
+	__device__ float At(float3 v) const
+	{
+		const float value = Dot(v, *this * v);
+		return value < 0 ? 0.f : value;
+	}
 	__device__ float Trace() const { return xx + yy + zz; }
 };
 

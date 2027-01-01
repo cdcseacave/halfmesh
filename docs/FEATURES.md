@@ -622,7 +622,8 @@ stretches on its own faces.
   ends under it.
 - Against a `reference`, each of its edges is held over the stretches that are
   within the tolerance of the input mesh; the rest is out of reach. A vertex of
-  the mesh with no face of the reference within the tolerance stays where it is.
+  the mesh further than its tolerance from the nearest face of the reference stays
+  where it is, and nothing merges onto it.
   Its open edges are held like any other edge: what an open edge holds is the
   outline of the input mesh, as without a reference. Up to 0.03 % more than the
   tolerance passes, and is reported, for a mesh that an earlier pass left all of it away.
@@ -631,7 +632,8 @@ stretches on its own faces.
 - Input with a face that repeats a vertex or another face is repaired on the CPU
   first.
 - A run takes device memory from a pool of its own and gives it back when it ends.
-  `std::runtime_error` when the device fails or has no memory left.
+  `std::runtime_error` from `SimplifyArrays` when there is no device, and from any
+  run when it fails or has no memory left.
 
 ### Pieces of a larger mesh
 
