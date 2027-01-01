@@ -54,8 +54,6 @@ class ReferenceEdges
 	uint32_t Size() const { return static_cast<uint32_t>(edges.size()); }
 	const Edge& operator[](uint32_t number) const { return edges[number]; }
 	std::span<const Spoke> At(uint32_t r) const { return {spokes.data() + start[r], spokes.data() + start[r + 1]}; }
-	// the edge between two vertices that share a face
-	uint32_t Find(uint32_t ra, uint32_t rb) const;
 	// `fn(face, toleranceSq)` for each face that has an edge, in their order at
 	// its lower vertex
 	template <class Fn>
