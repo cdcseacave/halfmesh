@@ -14,6 +14,9 @@ endif()
 option(HALFMESH_BUILD_TESTS "Build unit tests" OFF)
 option(HALFMESH_BUILD_TOOLS "Build example CLIs" OFF)
 option(HALFMESH_BUILD_PYTHON "Build the Python bindings module (pybind11)" OFF)
+# The distance bound of Simplify on an NVIDIA GPU, SimplifyParams::device. Needs the
+# CUDA toolkit to build; the library then runs without a GPU too, on the CPU.
+option(HALFMESH_CUDA "Build the GPU decimation (needs the CUDA toolkit)" OFF)
 
 # Performance regression harness (docs/TESTING.md §7 perf).
 # OFF by default — excluded from the fast ctest run.
@@ -104,7 +107,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Utils.cmake")
 project(halfmesh VERSION 0.6.0 LANGUAGES CXX)
 
 # Sources and headers contain UTF-8 text (directory-scoped, not exported to consumers).
-add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
+add_compile_options("$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>")
 
 # vcpkg.json cannot read the version above, so it carries a manual copy —
 # fail the configure the moment the two drift apart (a version bump must
@@ -340,6 +343,24 @@ endif()
 
 halfmesh_set_warnings(halfmesh)
 
+if(HALFMESH_CUDA)
+	# (a later device compiles the last one for itself)
+	set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89" CACHE STRING "GPU architectures to build for")
+	enable_language(CUDA)
+	target_sources(halfmesh PRIVATE src/GpuSurface.cu src/GpuTree.cu src/GpuReference.cu src/GpuDecimator.cu)
+	target_compile_definitions(halfmesh PRIVATE HALFMESH_CUDA)
+	set_target_properties(halfmesh PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Static CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+	target_compile_options(halfmesh PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)
+	if(MSVC)
+		# the headers of newer toolkits refuse the traditional preprocessor
+		target_compile_options(halfmesh PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>)
+	endif()
+	# by name, so that a project without CUDA of its own can link the installed library
+	find_package(CUDAToolkit REQUIRED)
+	target_link_libraries(halfmesh PRIVATE CUDA::cudart_static)
+	message(STATUS "halfmesh: GPU decimation enabled (HALFMESH_CUDA)")
+endif()
+
 # Compile in the verbose atlas diagnostics when HALFMESH_ATLAS_DEBUG=ON. PRIVATE:
 # the HM_ATLAS_DEBUG macro is referenced only inside the library's own .cpp files
 # (AtlasCharting.cpp, Parametrize.cpp), never in a public header, so it must not
@@ -357,7 +378,7 @@ if(HALFMESH_SANITIZE)
         # MSVC does not accept the GNU spelling and ships no UBSan; /fsanitize=address
         # is the closest equivalent. Note ASan and /RTC are mutually exclusive, and the
         # Debug CRT is not instrumented, so use a Release-ish config on Windows.
-        set(_san_compile "/fsanitize=address")
+        set(_san_compile "$<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address>")
         set(_san_link "")
         message(STATUS "halfmesh: ASan enabled (MSVC /fsanitize=address; UBSan unavailable)")
     else()
@@ -380,10 +401,10 @@ if(HALFMESH_NATIVE OR HALFMESH_ARCH)
         # MSVC has no -march; HALFMESH_ARCH names the /arch level, and
         # HALFMESH_NATIVE maps to the closest portable analogue, AVX2 (x64 only).
         if(HALFMESH_ARCH)
-            target_compile_options(halfmesh PUBLIC /arch:${HALFMESH_ARCH})
+            target_compile_options(halfmesh PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/arch:${HALFMESH_ARCH}>)
             message(STATUS "halfmesh: SIMD arch enabled (/arch:${HALFMESH_ARCH})")
         elseif(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
-            target_compile_options(halfmesh PUBLIC /arch:AVX2)
+            target_compile_options(halfmesh PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/arch:AVX2>)
             message(STATUS "halfmesh: SIMD arch enabled (/arch:AVX2)")
         else()
             message(STATUS "halfmesh: HALFMESH_NATIVE skipped (/arch:AVX2 needs an x64 target)")

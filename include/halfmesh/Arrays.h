@@ -113,6 +113,19 @@ struct SimplifyReference
 	bool Valid() const;
 };
 
+// Where a bounded run is done.
+enum class SimplifyDevice : uint8_t {
+	Cpu,
+	// On an NVIDIA GPU, in a build with HALFMESH_CUDA: the distance bound, with
+	// or without a reference of the caller's, and no face target or wholeFaces.
+	// Within the same bounds as on the CPU, by another order of collapses:
+	// another mesh, of about as many faces.
+	Gpu
+};
+
+// whether this build and this machine can run SimplifyDevice::Gpu
+bool GpuAvailable();
+
 // What Simplify may collapse and when it stops. The per-vertex arrays have one
 // entry per input vertex; on input that needs the implicit repair a copy of a
 // split vertex takes its source's entries. Through Mesh::Simplify,
@@ -146,7 +159,7 @@ struct SimplifyParams
 	// output against the reference, whether a collapse touched it or not.
 	// A locked vertex on an open edge is taken for the outline of a piece
 	// cut from a larger mesh, where the reference goes on: no vertex merges onto
-	// it.
+	// it. The GPU does not refuse such a merge.
 	SimplifyReference reference;
 	// vertices that must stay: a locked vertex that a face uses is in the output
 	// at its exact position (one that no face uses goes with the repair, like any
@@ -200,6 +213,7 @@ struct SimplifyParams
 	unsigned partFaces{0};
 	// worker threads, 0 = all; the result does not depend on it
 	unsigned threads{0};
+	SimplifyDevice device{SimplifyDevice::Cpu};
 
 	// Why these options cannot be run together, null when they can: an option of
 	// the other bound, or one whose bound is missing. Mesh::Simplify refuses
@@ -279,6 +293,9 @@ struct SimplifyArraysResult
 	// from above, to the tolerance at its place, never above 1. Of the
 	// collapses done, or with a reference of the whole output. Bounded only as
 	// closely as the tolerance asks: it may be near 1 for surfaces that touch.
+	// On the GPU this and vertexError take the distance to the face that holds
+	// a place, which need not be the nearest one, and against a reference up
+	// to 1.0003 passes, and more where a tolerance is near what floats tell apart.
 	float maxError{0};
 #ifdef HALFMESH_TEST_HOOKS
 	// test builds only: the chunks the second round of a run in parts was cut
@@ -293,7 +310,8 @@ struct SimplifyArraysResult
 	// the points sampled on input edges further than the tolerance from every
 	// face that holds an end of the edge or has it on record; with a reference
 	// given, of those the mesh as it came was within the tolerance of, unless
-	// that of a place that stays
+	// that of a place that stays. On the GPU: what did not fit together in the
+	// connectivity and the record after a round
 	size_t numEdgePointsAdrift{0};
 #endif
 };

@@ -190,13 +190,17 @@ def test_finish_seam_decimates_the_cut_with_what_the_pieces_left():
     assert len(hm.finish_seam(sv, sf, strip_bound, held=held)[1]) < len(of)
 
 
-def test_finish_seam_against_the_pieces_input_has_the_whole_bound():
+DEVICES = ["cpu"] + (["gpu"] if hm.gpu_available() else [])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_finish_seam_against_the_pieces_input_has_the_whole_bound(device):
     v, f = _wavy_grid(49, seed=7)
     full = 1e-6
     bound = np.full(len(v), full, np.float32)
     sv, sf, _, held = _welded_pieces(v, f, bound, "distance")
     strip_bound = np.full(len(sv), full, np.float32)
-    reference = dict(reference_vertices=v, reference_faces=f, reference_max_error=bound)
+    reference = dict(reference_vertices=v, reference_faces=f, reference_max_error=bound, device=device)
     ov, of, info = hm.finish_seam(sv, sf, strip_bound, held=held, bound="distance", return_info=True, **reference)
     assert len(of) < len(sf) and _on_cut(ov) < 49 // 2
     assert np.isin(np.nonzero(held)[0], info["vertex_map"]).all()
@@ -208,28 +212,29 @@ def test_finish_seam_against_the_pieces_input_has_the_whole_bound():
     piece = hm.decimate_piece(sv, sf, strip_bound, locked=held, bound="distance", close_holes=False, **reference)
     plain = hm.simplify(sv, sf, vertex_max_error=strip_bound, locked=held, bound="distance", **reference)
     wide = hm.finish_seam(sv, sf, strip_bound, held=held, bound="distance", reference_vertices=v.astype(np.float64),
-                          reference_faces=f.astype(np.int64), reference_max_error=bound.astype(np.float64))
+                          reference_faces=f.astype(np.int64), reference_max_error=bound.astype(np.float64), device=device)
     for other in (piece, plain, wide):
         assert np.array_equal(other[0], ov) and np.array_equal(other[1], of)
     # the two pieces' inputs side by side, not welded along the cut, are a reference too
     side = v[f][..., 0].mean(axis=1) < 0.5
     halves = hm.finish_seam(sv, sf, strip_bound, held=held, bound="distance", reference_vertices=np.concatenate([v, v]),
                             reference_faces=np.concatenate([f[side], f[~side] + len(v)]),
-                            reference_max_error=np.concatenate([bound, bound]))
+                            reference_max_error=np.concatenate([bound, bound]), device=device)
     assert _on_cut(halves[0]) < 49 // 2
     assert _distance_to_vertices_of(v, halves[0], halves[1]).max() <= limit
     assert _distance_to_vertices_of(halves[0], v, f).max() <= limit
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("rim_bound", [0.0, -1.0, float("nan"), float("inf")])
-def test_any_bound_on_the_rim_of_a_closed_hole_goes_with_a_reference(rim_bound):
+def test_any_bound_on_the_rim_of_a_closed_hole_goes_with_a_reference(rim_bound, device):
     v, f = _piece_with_defects()
     bound = np.full(len(v), 1e-5, np.float32)
     rim = _open_edges(f)
     hole = rim[np.hypot(v[rim[:, 0], 0] - 0.5, v[rim[:, 0], 1] - 0.5) < 0.1]
     uneven = bound.copy()
     uneven[hole[0, 0]] = rim_bound
-    of, info = hm.decimate_piece(v, f, uneven, bound="distance", max_hole_edges=40, return_info=True,
+    of, info = hm.decimate_piece(v, f, uneven, bound="distance", max_hole_edges=40, return_info=True, device=device,
                                  reference_vertices=v, reference_faces=f, reference_max_error=bound)[1:]
     assert info["holes_closed"] == 1
     assert len(of) < len(f) / 2

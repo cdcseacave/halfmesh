@@ -94,7 +94,8 @@ cmake -S . -B make -DHALFMESH_BUILD_TESTS=ON -DHALFMESH_BUILD_TOOLS=ON
 cmake --build make -j8
 ctest --test-dir make --output-on-failure
 ```
-Options: `HALFMESH_BUILD_TESTS`, `HALFMESH_BUILD_TOOLS`, `HALFMESH_BUILD_PERF`
+Options: `HALFMESH_BUILD_TESTS`, `HALFMESH_BUILD_TOOLS`, `HALFMESH_CUDA` (the GPU decimation;
+needs the CUDA toolkit, no CI job has one, so run its tests on a machine with a GPU), `HALFMESH_BUILD_PERF`
 (scaling guards, Release), `HALFMESH_BUILD_CROSSCHECKS` (libigl), `HALFMESH_TEST_HOOKS`
 (test-only counters/stats/validators; forced on by tests, perf and bench), `HALFMESH_SANITIZE`
 (ASan+UBSan, Linux), `HALFMESH_ATLAS_DEBUG` (compile in verbose cone-Lloyd /

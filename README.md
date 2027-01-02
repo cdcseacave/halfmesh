@@ -75,6 +75,7 @@ standard the library was built with.
 |--------|---------|-------------|
 | `HALFMESH_BUILD_TESTS` | `OFF` | Build unit tests (requires `gtest` via vcpkg) |
 | `HALFMESH_BUILD_TOOLS` | `OFF` | Build the example CLIs |
+| `HALFMESH_CUDA` | `OFF` | Build the distance-bounded decimation for NVIDIA GPUs too (needs the CUDA toolkit; not in the published wheels) |
 | `HALFMESH_BUILD_PERF` | `OFF` | Build the performance/scaling harness (Release) |
 | `HALFMESH_BUILD_CROSSCHECKS` | `OFF` | Build the libigl cross-check tests (dev) |
 | `HALFMESH_SANITIZE` | `OFF` | ASan + UBSan instrumentation (MSVC: ASan only — it ships no UBSan) |
