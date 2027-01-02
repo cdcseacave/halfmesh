@@ -100,7 +100,7 @@ git remote add origin https://github.com/microsoft/vcpkg &&
 git fetch --depth 1 origin "$VCPKG_BASELINE" &&
 git checkout -q FETCH_HEAD &&
 /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics &&
-if [ -n "$HALFMESH_CUDA" ]; then
+if [ "$HALFMESH_CUDA" = 1 ]; then
   curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo -o /etc/yum.repos.d/cuda.repo &&
   dnf install -y cuda-nvcc-12-9 cuda-cudart-devel-12-9
 fi

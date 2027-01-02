@@ -346,7 +346,7 @@ halfmesh_set_warnings(halfmesh)
 
 if(HALFMESH_CUDA)
 	# (a later device compiles the last one for itself)
-	set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89" CACHE STRING "GPU architectures to build for")
+	set(CMAKE_CUDA_ARCHITECTURES "75-real;80-real;86-real;89" CACHE STRING "GPU architectures to build for")
 	enable_language(CUDA)
 	target_sources(halfmesh PRIVATE src/GpuSurface.cu src/GpuPiece.cu src/GpuTree.cu src/GpuReference.cu src/GpuDecimator.cu)
 	target_compile_definitions(halfmesh PRIVATE HALFMESH_CUDA)

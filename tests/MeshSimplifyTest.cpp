@@ -4031,15 +4031,24 @@ TEST(SimplifyGpu, APieceInDeviceMemoryIsDecimatedThere)
 		EXPECT_EQ(there.componentsRemoved, expected.componentsRemoved);
 		EXPECT_GT(there.holesClosed, 0u);
 
-		// what does not fit is refused
+		// without faces nothing is left (an empty row has no place)
+		std::vector<Mesh::Face> none;
+		none.reserve(1);
+		const Mesh::GpuPieceResult nothing = Mesh::DecimatePieceOnGpu(vertices, none, params);
+		EXPECT_EQ(nothing.numVertices + nothing.numFaces, 0u);
+		EXPECT_TRUE(nothing.vertices && nothing.faces);
+
+		// what does not fit is refused, with faces and without
 		params.simplify.vertexMaxError = bound;
 		EXPECT_THROW(Mesh::DecimatePieceOnGpu(vertices, faces, params), std::invalid_argument);
+		EXPECT_THROW(Mesh::DecimatePieceOnGpu(vertices, none, params), std::invalid_argument);
 		params.simplify.vertexMaxError = bounds;
 		std::vector<Mesh::Face> outside = input.faces;
 		outside.back()[1] = static_cast<uint32_t>(input.vertices.size());
 		EXPECT_THROW(Mesh::DecimatePieceOnGpu(vertices, DeviceRow(outside), params), std::invalid_argument);
 		params.simplify.repair = false;
 		EXPECT_THROW(Mesh::DecimatePieceOnGpu(vertices, faces, params), std::invalid_argument);
+		EXPECT_THROW(Mesh::DecimatePieceOnGpu(vertices, none, params), std::invalid_argument);
 	}
 }
 #endif

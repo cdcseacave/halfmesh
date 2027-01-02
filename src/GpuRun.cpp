@@ -34,8 +34,8 @@ static_assert(sizeof(Mesh::Vertex) == 3 * sizeof(float) && sizeof(Mesh::Face) ==
 
 template <typename T>
 const T* DataOf(std::span<const T> row) { return row.empty() ? nullptr : row.data(); }
-const float* DataOf(std::span<const Mesh::Vertex> row) { return reinterpret_cast<const float*>(row.data()); }
-const uint32_t* DataOf(std::span<const Mesh::Face> row) { return reinterpret_cast<const uint32_t*>(row.data()); }
+const float* DataOf(std::span<const Mesh::Vertex> row) { return reinterpret_cast<const float*>(DataOf<Mesh::Vertex>(row)); }
+const uint32_t* DataOf(std::span<const Mesh::Face> row) { return reinterpret_cast<const uint32_t*>(DataOf<Mesh::Face>(row)); }
 
 // (the arrays may be in device memory: nothing is read here)
 gpu::DecimateInput TaskOf(std::span<const Mesh::Vertex> vertices, std::span<const Mesh::Face> faces, const SimplifyParams& params)
@@ -253,8 +253,6 @@ Mesh::GpuPieceResult Mesh::DecimatePieceOnGpu(std::span<const Vertex> vertices, 
 	if (!detail::GpuRun::Repairs(params.repair))
 		Refuse("the GPU repairs as PieceParams does by default, and not otherwise");
 	GpuPieceResult result;
-	if (faces.empty() && !reference.Given())
-		return result;
 #ifdef HALFMESH_CUDA
 	gpu::DecimateInput task = PieceOf(vertices, faces, params);
 	task.onDevice = true;

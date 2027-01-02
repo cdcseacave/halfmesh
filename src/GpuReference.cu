@@ -113,13 +113,14 @@ void GivenReference::Load(Scratch& scratch, const DecimateInput& input, const Su
 	Array<float> tolerance, morePositions;
 	Array<uint32_t> moreFaces, kept;
 	tolerance.Upload(input.refMaxError, numVertices);
-	if (surface.faceSource.Size()) {
+	const uint32_t* source = surface.faceSource.Data();
+	Array<uint32_t> fills;
+	const uint32_t numFills = source ? Select(scratch, surface.numFaces, fills, [=] __device__(uint32_t f) { return source[f] == kNone; }) : 0;
+	if (numFills > 0) {
 		// the reference has the holes that were closed: their fills join it, each
 		// vertex with the bound it has
-		const uint32_t* source = surface.faceSource.Data();
 		const uint32_t* vertexOf = surface.vertex.Data();
-		Array<uint32_t> fills, ends, marks(surface.numVertices);
-		const uint32_t numFills = Select(scratch, surface.numFaces, fills, [=] __device__(uint32_t f) { return source[f] == kNone; });
+		Array<uint32_t> ends, marks(surface.numVertices);
 		const uint32_t* fill = fills.Data();
 		uint32_t* mark = marks.Data();
 		ForEach(surface.numVertices, [=] __device__(uint32_t v) { mark[v] = kNone; });

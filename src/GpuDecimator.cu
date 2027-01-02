@@ -888,6 +888,9 @@ void Decimation::Write(DecimateOutput& output)
 	Give(onDevice, numVertices, output.origin, [=] __device__(uint32_t v) { return source[v]; });
 	Give(onDevice, 3 * numFaces, output.faces, [=] __device__(uint32_t h) { return corner[h]; });
 	Give(onDevice, numFaces, output.faceOrigin, [=] __device__(uint32_t f) { return faceSource[f]; });
+	// (no download waits for the last of them, and reports that it failed)
+	if (onDevice)
+		Ensure(cudaDeviceSynchronize(), "run");
 }
 
 // Whether the values are those that the host is asked for as well, in device memory.
@@ -962,8 +965,6 @@ bool Decimate(const DecimateInput& input, DecimateOutput& output)
 	const Pool pool;
 	if (input.onDevice)
 		Check(input);
-	if (input.numFaces == 0)
-		return true;
 	Decimation run(input);
 	if (!run.Load())
 		return false;

@@ -1740,6 +1740,7 @@ unsigned Mesh::CloseHolesImpl(const CloseHolesParams& params, std::vector<std::v
 {
 	std::vector<VIndex> vertexSources;
 	ListHalfEdges(vertexSources);
+	ASSERT(componentAreas.empty() || vertexSources.empty());
 	if (halfMesh.Empty()) {
 		SyncFacesOnPublicExit();
 		return 0;

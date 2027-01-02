@@ -403,7 +403,7 @@ v, f, tol = (torch.from_dlpack(a) for a in (v, f, tol))                   # no c
   gone. `vertex_map` and `face_map` are `int32`, not `int64`; the faces have the type
   of the input.
 - The result is that of the same call with numpy arrays, except that `simplify` of a
-  mesh without faces returns no vertices.
+  mesh without faces returns no vertices, or refuses them with `on_non_manifold="raise"`.
 - None of them takes `vertex_error`, `max_step` or `whole_faces` here, and `simplify`
   no `target` or `aggressiveness`.
 - The memory the caller's library keeps in its own pool is not available to the run

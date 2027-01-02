@@ -72,10 +72,10 @@ Mesh MeshFromArrays(const VertArray& v, const FaceArray& f)
 	// pointer, and memcpy(dst, nullptr, 0) is undefined behavior.
 	m.vertices.resize(static_cast<size_t>(v.shape(0)));
 	if (!m.vertices.empty())
-		std::memcpy(m.vertices.data(), v.data(), sizeof(float) * 3 * m.vertices.size());
+		std::memcpy(static_cast<void*>(m.vertices.data()), v.data(), sizeof(float) * 3 * m.vertices.size());
 	m.faces.resize(static_cast<size_t>(f.shape(0)));
 	if (!m.faces.empty())
-		std::memcpy(m.faces.data(), f.data(), sizeof(uint32_t) * 3 * m.faces.size());
+		std::memcpy(static_cast<void*>(m.faces.data()), f.data(), sizeof(uint32_t) * 3 * m.faces.size());
 	return m;
 }
 
@@ -493,6 +493,7 @@ struct GpuPieceArguments
 	const py::object &locked, &lockBoundaryMask, &exclude, &only, &keep;
 	const py::object &referenceVertices, &referenceFaces, &referenceMaxError;
 	bool repair{true};
+	const char* lockedName{"locked"};
 };
 
 py::dict RunPieceOnGpu(const char* name, const GpuPieceArguments& args)
@@ -506,7 +507,9 @@ py::dict RunPieceOnGpu(const char* name, const GpuPieceArguments& args)
 	if (bounds.Rows() != numVertices)
 		throw py::value_error("vertex_max_error must have shape [N] matching the N vertices");
 	Mesh::PieceParams params = ParamsOf(std::string(name) + " ", args.options);
-	const GpuInput locked(args.locked, "locked", 0), boundaryMask(args.lockBoundaryMask, "lock_boundary_mask", 0), exclude(args.exclude, "exclude", 0), only(args.only, "only", 0), keep(args.keep, "keep", 0);
+	const GpuInput locked(args.locked, args.lockedName, 0), boundaryMask(args.lockBoundaryMask, "lock_boundary_mask", 0), only(args.only, "only", 0), keep(args.keep, "keep", 0);
+	// (finish_seam passes one array as both)
+	const GpuInput exclude = args.exclude.is(args.locked) ? locked : GpuInput(args.exclude, "exclude", 0);
 	params.simplify.vertexMaxError = bounds.Floats<float>();
 	params.simplify.locked = locked.Mask(numVertices);
 	params.simplify.lockBoundaryMask = boundaryMask.Mask(numVertices);
@@ -807,8 +810,7 @@ PYBIND11_MODULE(_halfmesh, m)
 
 	m.def("finish_seam", [](const OnGpu& v, const py::object& f, const py::object& vertexMaxError, const py::object& held, const std::string& bound, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const std::string& fill, float min_angle, float max_normal_change, float regularize, unsigned threads, const py::object& referenceVertices, const py::object& referenceFaces, const py::object& referenceMaxError, bool return_info, const std::string& device) -> py::object {
 		const py::none none;
-		GpuInput(held, "held", 0).Mask(GpuInput(v.array, "vertices", 3).Rows()); // refused by its own name
-		return Returned(RunPieceOnGpu("finish_seam", {.options = {.bound = bound, .minAngle = min_angle, .maxNormalChange = max_normal_change, .maxStep = 0.f, .wholeFaces = false, .regularize = regularize, .threads = threads, .maxHoleEdges = max_hole_edges, .maxPerimeter = max_perimeter, .maxDiameter = max_diameter, .fill = fill, .device = ParseDevice(device)}, .vertices = v, .faces = f, .vertexMaxError = vertexMaxError, .locked = held, .lockBoundaryMask = none, .exclude = held, .only = none, .keep = none, .referenceVertices = referenceVertices, .referenceFaces = referenceFaces, .referenceMaxError = referenceMaxError}), return_info); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_max_error"), py::kw_only(), py::arg("held") = py::none(), py::arg("bound") = "quadric", py::arg("max_hole_edges") = kMaxHoleEdges, py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("fill") = "refine_fair", py::arg("min_angle") = defaults.minAngle, py::arg("max_normal_change") = defaults.maxNormalChange, py::arg("regularize") = defaults.regularize, py::arg("threads") = 0u, py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("return_info") = false, py::arg("device") = "cpu", "The same for arrays that are on a GPU, as in decimate_piece.");
+		return Returned(RunPieceOnGpu("finish_seam", {.options = {.bound = bound, .minAngle = min_angle, .maxNormalChange = max_normal_change, .maxStep = 0.f, .wholeFaces = false, .regularize = regularize, .threads = threads, .maxHoleEdges = max_hole_edges, .maxPerimeter = max_perimeter, .maxDiameter = max_diameter, .fill = fill, .device = ParseDevice(device)}, .vertices = v, .faces = f, .vertexMaxError = vertexMaxError, .locked = held, .lockBoundaryMask = none, .exclude = held, .only = none, .keep = none, .referenceVertices = referenceVertices, .referenceFaces = referenceFaces, .referenceMaxError = referenceMaxError, .lockedName = "held"}), return_info); }, py::arg("vertices"), py::arg("faces"), py::arg("vertex_max_error"), py::kw_only(), py::arg("held") = py::none(), py::arg("bound") = "quadric", py::arg("max_hole_edges") = kMaxHoleEdges, py::arg("max_perimeter") = py::none(), py::arg("max_diameter") = py::none(), py::arg("fill") = "refine_fair", py::arg("min_angle") = defaults.minAngle, py::arg("max_normal_change") = defaults.maxNormalChange, py::arg("regularize") = defaults.regularize, py::arg("threads") = 0u, py::arg("reference_vertices") = py::none(), py::arg("reference_faces") = py::none(), py::arg("reference_max_error") = py::none(), py::arg("return_info") = false, py::arg("device") = "cpu", "The same for arrays that are on a GPU, as in decimate_piece.");
 	m.def("finish_seam", [](const VertArray& v, const FaceArray& f, const BoundArray& vertexMaxError, std::optional<BoundArray> vertexError, const py::object& held, const std::string& bound, std::optional<unsigned> max_hole_edges, std::optional<float> max_perimeter, std::optional<float> max_diameter, const std::string& fill, float min_angle, float max_normal_change, float max_step, bool whole_faces, float regularize, unsigned threads, std::optional<VertArray> referenceVertices, std::optional<FaceArray> referenceFaces, std::optional<BoundArray> referenceMaxError, bool return_info, const std::string& device) -> py::object {
 		// the held vertices stay, and so does a hole with one on its rim
 		std::vector<uint8_t> heldMask = MaskPerVertex(held, Rows(v), "held");

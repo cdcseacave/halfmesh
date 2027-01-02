@@ -455,4 +455,4 @@ def test_arrays_on_the_gpu_that_do_not_fit_are_rejected():
     with pytest.raises(ValueError, match="manifold"):
         hm.simplify(**{**arrays, "faces": bowtie}, bound="distance", device="gpu", on_non_manifold="raise")
     nothing = run(faces=torch.from_numpy(np.zeros((0, 3), np.int32)).cuda())  # its strides are 0
-    assert nothing[0].shape == (0, 3) and nothing[1].shape == (0, 3)
+    assert all(len(torch.from_dlpack(array)) == 0 for array in nothing)
