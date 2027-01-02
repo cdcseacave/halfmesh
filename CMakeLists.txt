@@ -104,7 +104,7 @@ endif()
 # so an absolute path works on all CMake versions >= 3.21.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Utils.cmake")
 
-project(halfmesh VERSION 0.6.0 LANGUAGES CXX)
+project(halfmesh VERSION 0.7.0 LANGUAGES CXX)
 
 # Sources and headers contain UTF-8 text (directory-scoped, not exported to consumers).
 add_compile_options("$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>")
@@ -255,6 +255,7 @@ add_library(halfmesh
 	src/MeshSimplifyDriver.cpp
 	src/MeshSimplify.cpp
 	src/MeshPiece.cpp
+	src/GpuRun.cpp
 	src/MeshRemesh.cpp
 	src/MeshRemeshShared.cpp
 	src/MeshHoles.cpp
@@ -345,9 +346,9 @@ halfmesh_set_warnings(halfmesh)
 
 if(HALFMESH_CUDA)
 	# (a later device compiles the last one for itself)
-	set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89" CACHE STRING "GPU architectures to build for")
+	set(CMAKE_CUDA_ARCHITECTURES "75-real;80-real;86-real;89" CACHE STRING "GPU architectures to build for")
 	enable_language(CUDA)
-	target_sources(halfmesh PRIVATE src/GpuSurface.cu src/GpuTree.cu src/GpuReference.cu src/GpuDecimator.cu)
+	target_sources(halfmesh PRIVATE src/GpuSurface.cu src/GpuPiece.cu src/GpuTree.cu src/GpuReference.cu src/GpuDecimator.cu)
 	target_compile_definitions(halfmesh PRIVATE HALFMESH_CUDA)
 	set_target_properties(halfmesh PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Static CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 	target_compile_options(halfmesh PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)

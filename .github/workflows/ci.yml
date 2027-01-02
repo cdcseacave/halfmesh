@@ -194,9 +194,8 @@ jobs:
         run: cmake --build build-san -j4
 
       # -j3, not -j4: the runner has 4 cores but ASan's redzones multiply the
-      # footprint of every concurrent test process. Five tests are 61% of the
-      # suite's serial time (SegmentQuality/Parametrize on the real mesh), so
-      # the packing win is most of what is available here.
+      # footprint of every concurrent test process. The two tests of
+      # RealMeshAtlas are the longest.
       - name: Test (under ASan/UBSan)
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1

@@ -1599,8 +1599,9 @@ constexpr double OUTLINE_AREA_SHARE = 0.75;
 class OutlineRule
 {
 	public:
-	OutlineRule(const HalfMesh& hm, const std::vector<Mesh::Vertex>& vertices) :
-	    hm(hm), vertices(vertices) {}
+	// `given`: the area of the component of each rim vertex, when it is known
+	OutlineRule(const HalfMesh& hm, const std::vector<Mesh::Vertex>& vertices, std::span<const double> given = {}) :
+	    hm(hm), vertices(vertices), given(given) {}
 	bool Outlines(const BoundaryLoop& loop)
 	{
 		if (loop.oppFace == math::NO_ID)
@@ -1617,7 +1618,7 @@ class OutlineRule
 			vectorArea += 0.5 * p.cross(q);
 		}
 		const double loopArea = vectorArea.norm();
-		const double area = ComponentAreaUpTo(loop.oppFace, loopArea);
+		const double area = given.empty() ? ComponentAreaUpTo(loop.oppFace, loopArea) : given[loop.verts.front()];
 		return area > 0 && loopArea >= OUTLINE_AREA_SHARE * area;
 	}
 
@@ -1661,6 +1662,7 @@ class OutlineRule
 
 	const HalfMesh& hm;
 	const std::vector<Mesh::Vertex>& vertices;
+	std::span<const double> given;
 	std::vector<unsigned> stamp; // per face: the last flood that reached it
 	std::vector<double> componentArea{-1}; // per flood: its component's area, -1 if cut short
 	std::vector<Mesh::FIndex> stack;
@@ -1734,10 +1736,11 @@ unsigned Mesh::CloseHoles(const CloseHolesParams& params, CloseHolesResult* resu
 }
 
 unsigned Mesh::CloseHolesImpl(const CloseHolesParams& params, std::vector<std::vector<FIndex>>* holesFaces,
-                              std::vector<std::vector<VIndex>>* rims)
+                              std::vector<std::vector<VIndex>>* rims, std::span<const double> componentAreas)
 {
 	std::vector<VIndex> vertexSources;
 	ListHalfEdges(vertexSources);
+	ASSERT(componentAreas.empty() || vertexSources.empty());
 	if (halfMesh.Empty()) {
 		SyncFacesOnPublicExit();
 		return 0;
@@ -1796,7 +1799,7 @@ unsigned Mesh::CloseHolesImpl(const CloseHolesParams& params, std::vector<std::v
 	std::vector<unsigned> candidates;
 	candidates.reserve(loops.size());
 	LoopSimplicity simplicity(vertices.size());
-	OutlineRule outline(halfMesh, vertices);
+	OutlineRule outline(halfMesh, vertices, componentAreas);
 	for (unsigned idxLoop = 0; idxLoop < loops.size(); ++idxLoop) {
 		const BoundaryLoop& loop = loops[idxLoop];
 		if (loop.verts.size() < 3 || !Wanted(loop.verts))

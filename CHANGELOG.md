@@ -7,6 +7,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.7.0]
+
+The bounded decimation, of a whole piece too, on an NVIDIA GPU, and wheels that
+have it.
+
 ### Added
 
 - **The distance bound on a GPU.** `SimplifyParams::device = SimplifyDevice::Gpu`
@@ -16,8 +21,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   built with `HALFMESH_CUDA` (off by default); `GpuAvailable()` says whether the
   build and the machine can. A face target, `wholeFaces` and the quadric bound are
   refused there. **Python:** `device="gpu"` in `simplify()`, `decimate_piece()` and
-  `finish_seam()`, with or without the `reference_*` arrays, and `gpu_available()`;
-  the published wheels are without it.
+  `finish_seam()`, with or without the `reference_*` arrays, and `gpu_available()`.
+- **A whole piece on a GPU, without the way through the host.** With
+  `SimplifyDevice::Gpu`, `Mesh::DecimatePiece` also repairs, closes holes and removes
+  small components there. `Mesh::DecimatePieceOnGpu` takes a mesh that is in the
+  memory of the GPU and returns the result there. **Python:** `simplify()`,
+  `decimate_piece()` and `finish_seam()` take arrays on the GPU (PyTorch, CuPy, anything with
+  `__dlpack__`) and return `GpuArray` objects for `from_dlpack`.
+- **Python:** wheels for NVIDIA GPUs, `0.7.0+cu12`, next to those for the CPU. They need a
+  driver for CUDA 12 or later, no toolkit, and run on the CPU where there is no GPU.
+  From source, `HALFMESH_CUDA=1` in the environment builds this variant.
 
 ### Changed
 
@@ -1321,6 +1334,7 @@ Initial release.
   UV-atlas and remeshing benchmarks (`HALFMESH_BUILD_BENCH`), ASan+UBSan
   (`HALFMESH_SANITIZE`), and verbose atlas diagnostics (`HALFMESH_ATLAS_DEBUG`).
 
+[0.7.0]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.7.0
 [0.6.0]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.6.0
 [0.5.3]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.3
 [0.5.2]: https://github.com/cdcseacave/halfmesh/releases/tag/v0.5.2

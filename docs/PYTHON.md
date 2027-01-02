@@ -1,7 +1,8 @@
 # halfmesh — Python bindings
 
 A pip-installable `halfmesh` package over the C++20 library: numpy in, numpy
-out, plus a thin file-based facade for I/O and UV-atlas generation. The native
+out (and [arrays on a GPU](#arrays-that-are-on-the-gpu-already) where the work runs
+there), plus a thin file-based facade for I/O and UV-atlas generation. The native
 extension is `halfmesh._halfmesh` (built from [`python/binding.cpp`](../python/binding.cpp));
 the pure-Python package [`python/halfmesh/__init__.py`](../python/halfmesh/__init__.py)
 re-exports it.
@@ -13,13 +14,24 @@ re-exports it.
 [GitHub Release](https://github.com/cdcseacave/halfmesh/releases):
 
 ```sh
-pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.6.0/halfmesh-0.6.0-cp312-cp312-manylinux_2_28_x86_64.whl
+pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.7.0/halfmesh-0.7.0-cp312-cp312-manylinux_2_28_x86_64.whl
 ```
 
 Pick the `cpXY-cpXY` tag matching your interpreter (`cp310`, `cp311`, `cp312`,
 `cp313`). The wheel bundles every dependency (Eigen, OpenCV, tinyply,
 tinygltf) statically — no `VCPKG_ROOT`, no compiler, no system OpenCV needed
 at install time. Only `numpy>=1.24` is pulled in.
+
+**For NVIDIA GPUs** — the wheels with `+cu12` in their version are the same package
+with [`device="gpu"`](#on-a-gpu):
+
+```sh
+pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.7.0/halfmesh-0.7.0+cu12-cp312-cp312-manylinux_2_28_x86_64.whl
+```
+
+They need an NVIDIA driver for CUDA 12 or later and a GPU of the Turing generation or
+later, and no CUDA toolkit: the runtime is linked in. Without such a GPU they are the
+wheels above, and `gpu_available()` is `False`. Install one or the other, not both.
 
 **From source** — building against a checkout:
 
@@ -73,7 +85,7 @@ any C++ work happens. The GIL is released around all native computation (see
 
 ### `version() -> str`
 
-The halfmesh library version string (`"0.6.0"`), single-sourced from
+The halfmesh library version string (`"0.7.0"`), single-sourced from
 `project(halfmesh VERSION …)` in `CMakeLists.txt`. Also exposed as
 `halfmesh.__version__`.
 
@@ -336,8 +348,8 @@ to it from another thread during the call. The returned arrays own the result.
 
 `device="gpu"` runs the whole decimation on an NVIDIA GPU, from the connectivity
 of the input to the faces that are left. `gpu_available()` says whether this build
-and this machine can. The published wheels cannot: build the package with
-`-DHALFMESH_CUDA=ON`, which needs the CUDA toolkit.
+and this machine can. It takes a `+cu12` wheel (see [Install](#install)), or a build from
+source with `HALFMESH_CUDA=1` in the environment, which needs the CUDA toolkit.
 
 ```python
 device = "gpu" if hm.gpu_available() else "cpu"
@@ -370,6 +382,33 @@ v, f, tol = hm.simplify(v, f, vertex_max_error=tol, bound="distance", device=dev
 - The run takes GPU memory from a pool of its own and gives it back when it ends.
   `RuntimeError` when the GPU fails or has no memory left.
 
+##### Arrays that are on the GPU already
+
+`simplify`, `decimate_piece` and `finish_seam` also take arrays in the memory of the
+GPU, and return theirs there. Neither the mesh nor the result then passes through the host.
+Any object with `__dlpack__` will do (PyTorch, CuPy); none of these libraries is a
+dependency.
+
+```python
+v, f, tol = hm.decimate_piece(v, f, tol, bound="distance", device="gpu")  # torch.cuda tensors
+v, f, tol = (torch.from_dlpack(a) for a in (v, f, tol))                   # no copy
+```
+
+- Every array of the call is then there, on one GPU, and C-contiguous: `float32`,
+  the faces `int32` or `uint32`, the masks boolean. Nothing is converted: another
+  type, or another array left in numpy, raises `ValueError`, and so does
+  `device="cpu"`. (`vertices` in numpy with others on the GPU is a `TypeError`.)
+- What comes back are `GpuArray` objects (`shape`, `dtype`, `len`), for
+  `from_dlpack`. Each holds its own GPU memory until the last array taken from it is
+  gone. `vertex_map` and `face_map` are `int32`, not `int64`; the faces have the type
+  of the input.
+- The result is that of the same call with numpy arrays, except that `simplify` of a
+  mesh without faces returns no vertices, or refuses them with `on_non_manifold="raise"`.
+- None of them takes `vertex_error`, `max_step` or `whole_faces` here, and `simplify`
+  no `target` or `aggressiveness`.
+- The memory the caller's library keeps in its own pool is not available to the run
+  (`torch.cuda.empty_cache()` gives it back).
+
 ### `decimate_piece(vertices, faces, vertex_max_error, *, locked=None, lock_boundary=False, lock_boundary_mask=None, bound="quadric", vertex_error=None, min_angle=5.0, max_normal_change=75.0, max_step=0.0, whole_faces=False, regularize=1e-3, threads=0, close_holes=True, max_hole_edges=30, max_perimeter=None, max_diameter=None, exclude=None, only=None, fill="refine_fair", min_component_faces=0, min_component_area=None, keep=None, reference_vertices=None, reference_faces=None, reference_max_error=None, return_info=False, device="cpu") -> (v, f, vertex_max_error) | (v, f, info)`
 
 The post-process of one piece of a larger mesh (a tile) in one call: `repair`,
@@ -389,8 +428,9 @@ vertices through the stages:
 - `reference_vertices`, `reference_faces`, `reference_max_error`: as in
   `simplify`. The fill of a hole closed here is not in the reference: it joins
   it, each vertex with the bound it has.
-- `device`: as in `simplify`, for the decimation; the stages before it run on the
-  CPU.
+- `device`: as in `simplify`. `"gpu"` runs every stage there; only the faces around
+  the holes to close come to the CPU, to be triangulated. The arrays can be
+  [on the GPU already](#arrays-that-are-on-the-gpu-already).
 - `exclude`, `only`, `max_hole_edges`, `max_perimeter`, `max_diameter`, `fill`:
   as in `close_holes`. `close_holes=False` skips the stage.
 - `min_component_faces`, `min_component_area`, `keep`: as `min_faces`,
@@ -1051,10 +1091,10 @@ Give each thread its own instance.
 The following are recorded as out of scope for this package, not
 oversights:
 
-- **Torch tensor overloads** — the boundary is numpy only, on purpose: it
-  keeps this extension free of any dependency on torch's C++ ABI. If you
-  work in torch, convert at the boundary yourself with
-  `torch.from_numpy(v)` / `v.numpy()`.
+- **Torch tensors on the CPU** — the boundary there is numpy only, on purpose: convert
+  with `torch.from_numpy(v)` / `v.numpy()`, which copies nothing. Arrays
+  [on a GPU](#arrays-that-are-on-the-gpu-already) pass over DLPack, which needs no
+  torch either.
 - **Texture baking** (`BakeAtlas`, `BakeOntoAtlas`, `RebakeTexture`,
   `DefragmentTexture`, `BakeParams::faceMask`, source-image resolvers)
   — not bound yet. It needs image-array marshalling and a

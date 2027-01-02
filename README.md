@@ -75,7 +75,7 @@ standard the library was built with.
 |--------|---------|-------------|
 | `HALFMESH_BUILD_TESTS` | `OFF` | Build unit tests (requires `gtest` via vcpkg) |
 | `HALFMESH_BUILD_TOOLS` | `OFF` | Build the example CLIs |
-| `HALFMESH_CUDA` | `OFF` | Build the distance-bounded decimation for NVIDIA GPUs too (needs the CUDA toolkit; not in the published wheels) |
+| `HALFMESH_CUDA` | `OFF` | Build the distance-bounded decimation for NVIDIA GPUs too (needs the CUDA toolkit) |
 | `HALFMESH_BUILD_PERF` | `OFF` | Build the performance/scaling harness (Release) |
 | `HALFMESH_BUILD_CROSSCHECKS` | `OFF` | Build the libigl cross-check tests (dev) |
 | `HALFMESH_SANITIZE` | `OFF` | ASan + UBSan instrumentation (MSVC: ASan only — it ships no UBSan) |
@@ -193,11 +193,11 @@ simplify, close holes, remove-vertices-and-fill, remesh) plus a `Mesh` facade,
 UV-atlas `unwrap` and the mesh-independent rectangle packer, all numpy in/out:
 
 ```sh
-pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.6.0/halfmesh-0.6.0-cp312-cp312-manylinux_2_28_x86_64.whl
+pip install https://github.com/cdcseacave/halfmesh/releases/download/v0.7.0/halfmesh-0.7.0-cp312-cp312-manylinux_2_28_x86_64.whl
 ```
 
 (replace `cp312-cp312` with your interpreter's tag — wheels are published for
-`cp310` through `cp313`)
+`cp310` through `cp313`; the `0.7.0+cu12` ones also run on NVIDIA GPUs)
 
 ```python
 import halfmesh as hm

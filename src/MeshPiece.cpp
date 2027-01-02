@@ -13,8 +13,10 @@
 #include <halfmesh/Mesh.h>
 #include <halfmesh/Util/Log.h>
 
+#include "FillBound.h"
+#include "GpuRun.h"
+
 #include <algorithm>
-#include <limits>
 
 namespace halfmesh {
 
@@ -33,6 +35,15 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 	}
 	if (!Accepts(simplify, "DecimatePiece"))
 		return;
+#ifdef HALFMESH_CUDA
+	if (simplify.device == SimplifyDevice::Gpu && detail::GpuRun::Repairs(params.repair)) {
+		SyncFaces();
+		if (!faces.empty()) {
+			detail::GpuRun::Decimate(*this, params, result);
+			return;
+		}
+	}
+#endif
 	// The origin maps, restarted here, say which input vertex each vertex is at
 	// every stage; the caller's own maps are put back, composed, at the end.
 	const bool tracked = TracksOrigins();
@@ -67,12 +78,8 @@ void Mesh::DecimatePiece(const PieceParams& params, PieceResult* result)
 		holesClosed = CloseHoles(holes, &closed);
 		fillBounds.assign(closed.faces.size(), 0.f);
 		for (size_t hole = 0; hole < closed.faces.size(); ++hole) {
-			float smallest = std::numeric_limits<float>::max();
 			if (!simplify.vertexMaxError.empty())
-				for (const VIndex v : closed.rims[hole])
-					if (vertexOrigins[v] < numInput && simplify.vertexMaxError[vertexOrigins[v]] > 0)
-						smallest = std::min(smallest, simplify.vertexMaxError[vertexOrigins[v]]);
-			fillBounds[hole] = smallest < std::numeric_limits<float>::max() ? smallest : 0.f;
+				fillBounds[hole] = detail::FillBound(closed.rims[hole], [&](VIndex v) { return vertexOrigins[v] < numInput ? simplify.vertexMaxError[vertexOrigins[v]] : 0.f; });
 			for (const FIndex f : closed.faces[hole]) {
 				const Face face = halfMesh.F(f);
 				for (int c = 0; c < 3; ++c)

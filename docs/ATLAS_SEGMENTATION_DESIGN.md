@@ -171,7 +171,7 @@ The scalable core: a global, simultaneous Lloyd relaxation on cone proxies.
     rescales every candidate's key by the same factor `s^β`, which preserves relative pop order —
     and therefore the segmentation — with no normalization constant needed; at β=0 the factor is
     1 and the ranking is exactly the fit-only order above. Measured on the segment-quality harness
-    (`tests/SegmentQualityTest.cpp`, the evidence for this knob): at β=0.7 an MVS-like scan
+    (`tests/SegmentQualityTest.cpp`; `tests/RealMeshAtlasTest.cpp` bounds it on a scan): at β=0.7 an MVS-like scan
     improves (mesh.ply: charts −12%, seam −3.2%) and a near-tie UV-sphere's seam drops 8.4%, but
     an anisotropically-developable surface can over-split (torus: 2→4 charts) and segmentation
     wall-clock at 200k faces rises ~27% — so the term ships **opt-in** (default β=0, off). Measured

@@ -26,6 +26,10 @@
 
 #include <gtest/gtest.h>
 
+#ifdef HALFMESH_CUDA
+	#include <cuda_runtime.h>
+#endif
+
 #include "Corpus.h"
 #include "Metrics.h"
 
@@ -36,6 +40,8 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
+#include <span>
 #include <tuple>
 #include <random>
 #include <set>
@@ -3802,6 +3808,250 @@ TEST(SimplifyGpu, APieceAgainstAReferenceThatGoesOn)
 		EXPECT_LE(toResult.edges, limit);
 	}
 }
+
+// A sheet with holes, some of them through one vertex, loose parts, repeated faces,
+// vertices without one and, with `threeFaces`, edges of three faces.
+static Mesh PieceWithDefects(uint32_t seed, bool threeFaces)
+{
+	std::mt19937 rng(seed);
+	std::uniform_real_distribution<float> share(0, 1);
+	Mesh mesh = ScatteredGrid(24, 24, 24, 24, rng);
+	for (Mesh::Vertex& vertex : mesh.vertices)
+		vertex.z() = std::sin(0.4f * vertex.x()) + 0.2f * share(rng);
+	const float torn = seed % 2 ? 0.02f : 0.3f;
+	std::erase_if(mesh.faces, [&](const Mesh::Face&) { return share(rng) < torn; });
+	const size_t numFaces = mesh.faces.size();
+	for (int i = 0; i < 12; ++i) {
+		const Mesh::Face face = mesh.faces[rng() % numFaces];
+		const Mesh::VIndex next = static_cast<Mesh::VIndex>(mesh.vertices.size());
+		const Mesh::Vertex away(0.f, 0.f, 3.f + i);
+		switch (i % 4) {
+		case 0: mesh.faces.emplace_back(face[1], face[2], face[0]); break;
+		case 1: mesh.faces.emplace_back(face[0], face[1], face[0]); break;
+		case 2:
+			mesh.vertices.push_back(mesh.vertices[face[2]] + away);
+			if (threeFaces)
+				mesh.faces.emplace_back(face[0], face[1], next);
+			break;
+		default:
+			for (int c = 0; c < 3; ++c)
+				mesh.vertices.push_back(mesh.vertices[face[c]] + away);
+			mesh.faces.emplace_back(next, next + 1, next + 2);
+			mesh.vertices.push_back(away);
+		}
+	}
+	std::shuffle(mesh.faces.begin(), mesh.faces.end(), rng);
+	return mesh;
+}
+
+// What is left of a piece, whatever the order: each face by the places and the sources
+// of its corners and its own source, turned to begin with the least of them.
+static std::vector<std::vector<float>> ContentOf(const Mesh& mesh)
+{
+	std::vector<std::vector<float>> content;
+	for (size_t f = 0; f < mesh.faces.size(); ++f) {
+		std::array<std::array<float, 4>, 3> corners;
+		for (int c = 0; c < 3; ++c) {
+			const Mesh::VIndex v = mesh.faces[f][c];
+			const Mesh::Vertex& at = mesh.vertices[v];
+			corners[c] = {at.x(), at.y(), at.z(), mesh.vertexOrigins[v] == math::NO_ID ? -1.f : static_cast<float>(mesh.vertexOrigins[v])};
+		}
+		std::rotate(corners.begin(), std::min_element(corners.begin(), corners.end()), corners.end());
+		std::vector<float>& row = content.emplace_back();
+		for (const auto& corner : corners)
+			row.insert(row.end(), corner.begin(), corner.end());
+		row.push_back(mesh.faceOrigins[f] == math::NO_ID ? -1.f : static_cast<float>(mesh.faceOrigins[f]));
+	}
+	std::sort(content.begin(), content.end());
+	return content;
+}
+
+// A hole whose rim passes a point twice, as two vertices that are both next to one away
+// from the rim: made one vertex, they would leave an edge of four faces.
+static Mesh HoleThroughOnePointTwice()
+{
+	Mesh input;
+	for (const auto& [x, y, z] : std::initializer_list<std::array<float, 3>>{{0, 0, 0}, {0, 0, 0}, {1, -.5f, 0}, {1, .5f, 0}, {-1, .5f, 0}, {-1, -.5f, 0}, {2, -.7f, .1f}, {2, .7f, .1f}, {3, 0, 1}})
+		input.vertices.emplace_back(x, y, z);
+	for (int i = 0; i < 10; ++i)
+		input.vertices.emplace_back(6 * std::cos(.2f * i * std::numbers::pi_v<float>), 6 * std::sin(.2f * i * std::numbers::pi_v<float>), 0.f);
+	for (const auto& [a, b, c] : std::initializer_list<std::array<uint32_t, 3>>{{0, 2, 6}, {2, 3, 6}, {3, 7, 6}, {3, 1, 7}, {8, 0, 6}, {8, 6, 7}, {8, 7, 1}})
+		input.faces.emplace_back(a, b, c);
+	const uint32_t around[]{8, 1, 4, 5, 0, 8};
+	for (uint32_t i = 0; i < 5; ++i) {
+		const uint32_t out = 9 + 2 * i, next = 9 + (2 * i + 2) % 10;
+		input.faces.emplace_back(around[i], around[i + 1], out + 1);
+		input.faces.emplace_back(around[i], out + 1, out);
+		input.faces.emplace_back(out + 1, around[i + 1], next);
+	}
+	return input;
+}
+
+// With nothing that may be decimated, a piece shows what its other stages made of it.
+// (an edge of three faces may be cut in another way there)
+TEST(SimplifyGpu, TheStagesOfAPieceAreThoseOfTheCpu)
+{
+	SKIP_WITHOUT_GPU();
+	unsigned numClosed = 0, numRemoved = 0;
+	constexpr uint32_t kSeeds = 12, kPoint = kSeeds, kNothingLeft = kSeeds + 1;
+	for (uint32_t seed = 0; seed <= kNothingLeft; ++seed) {
+		SCOPED_TRACE(seed);
+		const Mesh input = seed == kPoint ? HoleThroughOnePointTwice() : PieceWithDefects(seed, false);
+		std::mt19937 rng(seed);
+		const auto Some = [&](unsigned oneIn) {
+			std::vector<uint8_t> mask(input.vertices.size());
+			for (uint8_t& set : mask)
+				set = rng() % oneIn == 0;
+			return mask;
+		};
+		const std::vector<float> bound(input.vertices.size(), 0.f);
+		const std::vector<uint8_t> exclude = Some(60), keep = Some(20);
+		std::vector<uint8_t> only = Some(40);
+		for (uint8_t& set : only)
+			set = !set;
+		Mesh::PieceParams params;
+		params.holes.maxHoleEdges = seed % 3 ? 20 : 0;
+		params.holes.maxPerimeter = seed % 5 == 1 ? 12.f : 0.f;
+		if (seed % 4 == 1)
+			params.holes.exclude = exclude;
+		if (seed % 4 == 2)
+			params.holes.only = only;
+		params.components.minFaces = seed % 3 == 1 ? 0 : 5;
+		params.components.minArea = seed % 3 == 2 ? 0.f : 2.f;
+		if (seed % 4 == 3)
+			params.components.keep = keep;
+		if (seed == kNothingLeft)
+			params.components = {.minFaces = 1u << 30};
+		params.simplify.vertexMaxError = bound;
+		params.simplify.bound = ErrorBound::Distance;
+		std::vector<std::vector<float>> content[2];
+		Mesh::PieceResult result[2];
+		for (const int there : {0, 1}) {
+			params.simplify.device = there ? SimplifyDevice::Gpu : SimplifyDevice::Cpu;
+			Mesh piece = input;
+			piece.TrackOrigins();
+			piece.DecimatePiece(params, &result[there]);
+			EXPECT_TRUE(piece.ValidateInvariants());
+			content[there] = ContentOf(piece);
+		}
+		EXPECT_EQ(result[1].holesClosed, result[0].holesClosed);
+		EXPECT_EQ(result[1].componentsRemoved, result[0].componentsRemoved);
+		EXPECT_TRUE(content[1] == content[0]);
+		EXPECT_EQ(content[1].empty(), seed == kNothingLeft);
+		EXPECT_TRUE(seed != kPoint || result[1].holesClosed == 1);
+		numClosed += result[1].holesClosed;
+		numRemoved += result[1].componentsRemoved;
+	}
+	EXPECT_GT(numClosed, 50u);
+	EXPECT_GT(numRemoved, 50u);
+}
+
+#ifdef HALFMESH_CUDA
+// A row in device memory for the time of a test.
+template <typename T>
+class DeviceRow
+{
+	public:
+	explicit DeviceRow(const std::vector<T>& from) :
+	    size(from.size())
+	{
+		EXPECT_EQ(cudaMalloc(&data, std::max<size_t>(1, size * sizeof(T))), cudaSuccess);
+		EXPECT_EQ(cudaMemcpy(data, static_cast<const void*>(from.data()), size * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
+	}
+	~DeviceRow() { cudaFree(data); }
+	DeviceRow(const DeviceRow&) = delete;
+	DeviceRow& operator=(const DeviceRow&) = delete;
+	operator std::span<const T>() const { return {static_cast<const T*>(data), size}; }
+
+	private:
+	void* data{nullptr};
+	size_t size;
+};
+
+template <typename T>
+static std::vector<T> FromDevice(const std::shared_ptr<T>& row, size_t size)
+{
+	std::vector<T> values(size);
+	EXPECT_EQ(cudaMemcpy(static_cast<void*>(values.data()), row.get(), size * sizeof(T), cudaMemcpyDeviceToHost), cudaSuccess);
+	return values;
+}
+
+// A mesh that is in the memory of the GPU gives what the same mesh gives from the host.
+TEST(SimplifyGpu, APieceInDeviceMemoryIsDecimatedThere)
+{
+	SKIP_WITHOUT_GPU();
+	for (const bool against : {false, true}) {
+		SCOPED_TRACE(against);
+		const Mesh input = PieceWithDefects(7, true), reference = PieceWithDefects(7, true);
+		std::vector<float> bound(input.vertices.size(), 0.01f);
+		std::vector<uint8_t> locked(input.vertices.size(), 0), exclude(locked), keep(locked);
+		for (size_t v = 0; v < bound.size(); v += 17) {
+			bound[v] = -2.f;
+			locked[(v + 5) % bound.size()] = 1;
+			exclude[v / 9] = 1;
+			keep[bound.size() - 1 - v / 40] = 1;
+		}
+		const std::vector<float> refBound(reference.vertices.size(), 0.01f);
+		Mesh::PieceParams params;
+		params.holes.maxHoleEdges = 30;
+		params.holes.exclude = exclude;
+		params.components.minFaces = 6;
+		params.components.keep = keep;
+		params.simplify.vertexMaxError = bound;
+		params.simplify.locked = locked;
+		params.simplify.bound = ErrorBound::Distance;
+		params.simplify.device = SimplifyDevice::Gpu;
+		if (against)
+			params.simplify.reference = {reference.vertices, reference.faces, refBound};
+		Mesh piece = input;
+		piece.TrackOrigins();
+		Mesh::PieceResult expected;
+		piece.DecimatePiece(params, &expected);
+		EXPECT_LT(piece.faces.size(), input.faces.size());
+
+		const DeviceRow vertices(input.vertices), refVertices(reference.vertices);
+		const DeviceRow faces(input.faces), refFaces(reference.faces);
+		const DeviceRow bounds(bound), refBounds(refBound);
+		const DeviceRow lockedThere(locked), excludeThere(exclude), keepThere(keep);
+		params.holes.exclude = excludeThere;
+		params.components.keep = keepThere;
+		params.simplify.vertexMaxError = bounds;
+		params.simplify.locked = lockedThere;
+		if (against)
+			params.simplify.reference = {refVertices, refFaces, refBounds};
+		const Mesh::GpuPieceResult there = Mesh::DecimatePieceOnGpu(vertices, faces, params);
+		EXPECT_TRUE(FromDevice(there.vertices, there.numVertices) == piece.vertices);
+		EXPECT_TRUE(FromDevice(there.faces, there.numFaces) == piece.faces);
+		EXPECT_EQ(FromDevice(there.vertexOrigins, there.numVertices), piece.vertexOrigins);
+		EXPECT_EQ(FromDevice(there.faceOrigins, there.numFaces), piece.faceOrigins);
+		EXPECT_EQ(FromDevice(there.vertexMaxError, there.numVertices), expected.vertexMaxError);
+		EXPECT_EQ(FromDevice(there.vertexError, there.numVertices), expected.vertexError);
+		EXPECT_EQ(there.maxError, expected.maxError);
+		EXPECT_EQ(there.holesClosed, expected.holesClosed);
+		EXPECT_EQ(there.componentsRemoved, expected.componentsRemoved);
+		EXPECT_GT(there.holesClosed, 0u);
+
+		// without faces nothing is left (an empty row has no place)
+		std::vector<Mesh::Face> none;
+		none.reserve(1);
+		const Mesh::GpuPieceResult nothing = Mesh::DecimatePieceOnGpu(vertices, none, params);
+		EXPECT_EQ(nothing.numVertices + nothing.numFaces, 0u);
+		EXPECT_TRUE(nothing.vertices && nothing.faces);
+
+		// what does not fit is refused, with faces and without
+		params.simplify.vertexMaxError = bound;
+		EXPECT_THROW(Mesh::DecimatePieceOnGpu(vertices, faces, params), std::invalid_argument);
+		EXPECT_THROW(Mesh::DecimatePieceOnGpu(vertices, none, params), std::invalid_argument);
+		params.simplify.vertexMaxError = bounds;
+		std::vector<Mesh::Face> outside = input.faces;
+		outside.back()[1] = static_cast<uint32_t>(input.vertices.size());
+		EXPECT_THROW(Mesh::DecimatePieceOnGpu(vertices, DeviceRow(outside), params), std::invalid_argument);
+		params.simplify.repair = false;
+		EXPECT_THROW(Mesh::DecimatePieceOnGpu(vertices, faces, params), std::invalid_argument);
+		EXPECT_THROW(Mesh::DecimatePieceOnGpu(vertices, none, params), std::invalid_argument);
+	}
+}
+#endif
 
 static double AreaOf(const Mesh& mesh)
 {

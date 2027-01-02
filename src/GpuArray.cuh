@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace halfmesh {
 namespace gpu {
@@ -112,12 +113,25 @@ class Array
 		}
 		size = newSize;
 	}
+	// room for so many and no more, with what it holds
+	void Extend(size_t newSize)
+	{
+		Array larger(newSize);
+		Ensure(cudaMemcpy(larger.data, data, size * sizeof(T), cudaMemcpyDeviceToDevice), "copy");
+		Swap(larger);
+	}
+	// from the host or from the device
 	void Upload(const T* from, size_t count)
 	{
 		Resize(count);
-		Ensure(cudaMemcpy(data, from, count * sizeof(T), cudaMemcpyHostToDevice), "upload");
+		Ensure(cudaMemcpy(data, from, count * sizeof(T), cudaMemcpyDefault), "upload");
 	}
 	void Download(T* to, size_t count) const { Ensure(cudaMemcpy(to, data, count * sizeof(T), cudaMemcpyDeviceToHost), "download"); }
+	void Download(std::vector<T>& to) const
+	{
+		to.resize(size);
+		Download(to.data(), size);
+	}
 	void Swap(Array& other)
 	{
 		std::swap(data, other.data);
@@ -137,6 +151,26 @@ class Array
 	private:
 	T* data{nullptr};
 	size_t size{0}, capacity{0};
+};
+
+// A row of the caller's, if given: read where it is on the device, else brought there.
+template <typename T>
+class Given
+{
+	public:
+	Given(const T* from, size_t count, bool onDevice) :
+	    data(from)
+	{
+		if (from && !onDevice) {
+			brought.Upload(from, count);
+			data = brought.Data();
+		}
+	}
+	const T* Data() const { return data; }
+
+	private:
+	Array<T> brought;
+	const T* data;
 };
 
 template <typename Fn>

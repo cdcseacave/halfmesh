@@ -551,12 +551,18 @@ void Mesh::Simplify(const SimplifyParams& params, SimplifyResult* result)
 		SyncFacesOnPublicExit();
 		return;
 	}
+	TakeDecimated(decimated, result);
+}
+
+void Mesh::TakeDecimated(SimplifyArraysResult& decimated, SimplifyResult* result)
+{
 	if (TracksOrigins()) {
 		for (VIndex& origin : decimated.vertexOrigins)
 			if (origin != math::NO_ID)
 				origin = vertexOrigins[origin];
 		for (FIndex& origin : decimated.faceOrigins)
-			origin = faceOrigins[origin];
+			if (origin != math::NO_ID)
+				origin = faceOrigins[origin];
 		vertexOrigins = std::move(decimated.vertexOrigins);
 		faceOrigins = std::move(decimated.faceOrigins);
 	}

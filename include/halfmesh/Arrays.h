@@ -44,6 +44,8 @@ struct RepairParams
 	float displace{0};
 	// worker threads, 0 = all; the result does not depend on it
 	unsigned threads{0};
+
+	friend bool operator==(const RepairParams&, const RepairParams&) = default;
 };
 
 struct RepairStats

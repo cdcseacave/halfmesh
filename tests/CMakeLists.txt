@@ -260,6 +260,11 @@ target_link_libraries(mesh_simplify_test PRIVATE
     halfmesh_metrics
     halfmesh::halfmesh
 )
+if(HALFMESH_CUDA)
+    # (arrays in device memory, as a caller has them)
+    target_compile_definitions(mesh_simplify_test PRIVATE HALFMESH_CUDA)
+    target_link_libraries(mesh_simplify_test PRIVATE CUDA::cudart_static)
+endif()
 halfmesh_discover_tests(mesh_simplify_test)
 
 # mesh_remesh_test: isotropic remeshing + quality-metric regression baselines
@@ -301,10 +306,8 @@ target_link_libraries(mesh_holes_test PRIVATE
 )
 halfmesh_discover_tests(mesh_holes_test)
 
-# parametrize_test: D-Charts chart segmentation (src/ include: the cache-aware
-# detail::SegmentCharts / ParametrizeCharts overloads in ChartFlattenCache.h)
+# parametrize_test: D-Charts chart segmentation
 add_executable(parametrize_test ParametrizeTest.cpp)
-target_include_directories(parametrize_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(parametrize_test PRIVATE
     GTest::gtest
     GTest::gtest_main
@@ -334,15 +337,14 @@ target_link_libraries(atlas_test PRIVATE
     GTest::gtest_main
     opencv_imgproc
     halfmesh_corpus
+    halfmesh_metrics
     halfmesh::halfmesh
 )
 halfmesh_discover_tests(atlas_test)
 
 # segment_quality_test: segmentation-quality harness — seam length, chart
 # compactness, packed occupancy over the corpus (D-Charts distance-term plan).
-# src/ include: AtlasSegmentStats in ChartFlattenCache.h (carve-vs-bisect test).
 add_executable(segment_quality_test SegmentQualityTest.cpp)
-target_include_directories(segment_quality_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(segment_quality_test PRIVATE
     GTest::gtest
     GTest::gtest_main
@@ -351,6 +353,19 @@ target_link_libraries(segment_quality_test PRIVATE
     halfmesh_corpus
 )
 halfmesh_discover_tests(segment_quality_test)
+
+# real_mesh_atlas_test: the whole UV pipeline on tests/data/mesh.ply (src/ include:
+# the cache-aware overloads and AtlasSegmentStats in ChartFlattenCache.h)
+add_executable(real_mesh_atlas_test RealMeshAtlasTest.cpp)
+target_include_directories(real_mesh_atlas_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(real_mesh_atlas_test PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    halfmesh::halfmesh
+    halfmesh_metrics
+    halfmesh_corpus
+)
+halfmesh_discover_tests(real_mesh_atlas_test)
 
 # internals_test: src/-internal units (halfmesh::detail) with no public
 # header — FairMesh (MeshRemeshShared.h) + ParallelForPool (ParallelFor.h).

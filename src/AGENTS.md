@@ -64,7 +64,12 @@ The `Mesh` class is split across several TUs by concern:
     (the nearest face, all faces near a segment), `GpuCollapse.cuh` is one collapse:
     cost, placement, topology, guards, and both distance tests. `GpuGeometry.cuh` has the
     closed forms, `GpuMesh.cuh` the connectivity, `GpuArray.cuh` memory and parallel
-    primitives. A rule changed in the CPU kernel has to be changed here too.
+    primitives. `GpuPiece.cuh` / `.cu` are the stages of `DecimatePiece` between the
+    repair and the decimation: holes (found here, filled on the host by
+    `GpuRun::FillStrip`) and small components. `GpuRun.h` / `.cpp` is the host's side: parameters to
+    a task, the fill of the holes, and back to a result, for arrays of the host or of
+    the GPU. `FillBound.h` is the bound of a fill, for both. A rule changed
+    in the CPU code has to be changed here too.
   - `DecimatePart.h` / `.cpp` — one part: pinched outline vertices split, and the two
     phases of the distance bound (a run under the quadric bound at a share of each
     tolerance, then measured whole and continued).

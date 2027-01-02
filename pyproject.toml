@@ -37,6 +37,19 @@ provider = "scikit_build_core.metadata.regex"
 input = "CMakeLists.txt"
 regex = 'project\(halfmesh VERSION (?P<value>[0-9]+\.[0-9]+\.[0-9]+)'
 
+# HALFMESH_CUDA=1 in the environment builds the variant for NVIDIA GPUs, told apart
+# by its version. It runs without a GPU too: the CUDA runtime is linked in.
+[[tool.scikit-build.overrides]]
+if.env.HALFMESH_CUDA = true
+inherit.cmake.args = "append"
+cmake.args = ["-DHALFMESH_CUDA=ON"]
+# (an override replaces the whole table)
+metadata.version.provider = "scikit_build_core.metadata.regex"
+metadata.version.input = "CMakeLists.txt"
+metadata.version.regex = 'project\(halfmesh VERSION (?P<value>[0-9]+\.[0-9]+\.[0-9]+)'
+metadata.version.result = "{value}+cu12"
+build-dir = "build/{wheel_tag}-cu12"
+
 [tool.cibuildwheel]
 build = ["cp310-manylinux_x86_64", "cp311-manylinux_x86_64", "cp312-manylinux_x86_64", "cp313-manylinux_x86_64"]
 manylinux-x86_64-image = "manylinux_2_28"
@@ -86,6 +99,12 @@ mkdir -p /opt/vcpkg && cd /opt/vcpkg && git init -q &&
 git remote add origin https://github.com/microsoft/vcpkg &&
 git fetch --depth 1 origin "$VCPKG_BASELINE" &&
 git checkout -q FETCH_HEAD &&
-/opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+/opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics &&
+if [ "$HALFMESH_CUDA" = 1 ]; then
+  curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo -o /etc/yum.repos.d/cuda.repo &&
+  dnf install -y cuda-nvcc-12-9 cuda-cudart-devel-12-9
+fi
 '''
-environment = { VCPKG_ROOT = "/opt/vcpkg", CC = "/opt/rh/gcc-toolset-13/root/usr/bin/gcc", CXX = "/opt/rh/gcc-toolset-13/root/usr/bin/g++" }
+# wheels.yml sets it for the variant with the GPU code
+environment-pass = ["HALFMESH_CUDA"]
+environment = { VCPKG_ROOT = "/opt/vcpkg", CC = "/opt/rh/gcc-toolset-13/root/usr/bin/gcc", CXX = "/opt/rh/gcc-toolset-13/root/usr/bin/g++", CUDACXX = "/usr/local/cuda-12.9/bin/nvcc", CUDAHOSTCXX = "/opt/rh/gcc-toolset-13/root/usr/bin/g++" }
